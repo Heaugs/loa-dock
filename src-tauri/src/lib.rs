@@ -689,6 +689,15 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
             };
             save_config(&dir, &cfg);
         }
+        TrayAction::ToggleCloseToTray => {
+            let (dir, cfg) = {
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                st.config.close_to_tray = !st.config.close_to_tray;
+                (st.config_dir.clone(), st.config.clone())
+            };
+            save_config(&dir, &cfg);
+        }
         TrayAction::OpenConfigFolder => {
             let dir = {
                 let shared = app.state::<SharedState>();
@@ -1273,6 +1282,7 @@ pub fn run() {
                 cfg.hibernate_after_secs > 0 || cfg.minimized_hibernate_after_secs > 0;
             let tray_apps = cfg.apps.clone();
             let tray_minimize = cfg.minimize_to_tray;
+            let tray_close = cfg.close_to_tray;
 
             app.manage(SharedState {
                 inner: Mutex::new(AppState {
@@ -1341,7 +1351,13 @@ pub fn run() {
             )?;
             attach_shortcut_hook(app.handle(), &sidebar, app_count, execute_shortcut);
 
-            let _ = setup_tray(app.handle(), &tray_apps, tray_minimize, handle_tray_action);
+            let _ = setup_tray(
+                app.handle(),
+                &tray_apps,
+                tray_minimize,
+                tray_close,
+                handle_tray_action,
+            );
 
             let menu_app_handle = app.handle().clone();
             window.on_menu_event(move |_win, event| {

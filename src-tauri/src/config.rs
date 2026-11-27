@@ -42,7 +42,7 @@ pub struct AppConfig {
     pub minimized_hibernate_after_secs: u64,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
-    #[serde(default)]
+    #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
@@ -115,13 +115,17 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+fn default_close_to_tray() -> bool {
+    true
+}
+
 pub fn default_config() -> AppConfig {
     AppConfig {
         version: 1,
         hibernate_after_secs: DEFAULT_HIBERNATE_AFTER_SECS,
         minimized_hibernate_after_secs: DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS,
         minimize_to_tray: true,
-        close_to_tray: false,
+        close_to_tray: true,
         apps: vec![
             AppConfigEntry {
                 id: "lostark-bible".to_string(),
@@ -347,6 +351,7 @@ mod tests {
         assert!(parse_config_str(r#"{"version": 1, "apps": []}"#).is_none());
         let defaults = default_config();
         assert_eq!(defaults.apps.len(), 7);
+        assert!(defaults.close_to_tray);
         assert!(defaults.apps.iter().any(|a| a.id == "neria" && a.keep_alive));
     }
 

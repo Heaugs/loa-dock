@@ -10,6 +10,7 @@ pub enum TrayAction {
     ToggleWindow,
     SwitchApp(String),
     ToggleMinimizeToTray,
+    ToggleCloseToTray,
     OpenConfigFolder,
     Quit,
 }
@@ -19,6 +20,7 @@ pub fn format_tray_menu_id(action: &TrayAction) -> String {
         TrayAction::ToggleWindow => "tray:toggle-window".to_string(),
         TrayAction::SwitchApp(id) => format!("tray:app:{id}"),
         TrayAction::ToggleMinimizeToTray => "tray:toggle-minimize".to_string(),
+        TrayAction::ToggleCloseToTray => "tray:toggle-close".to_string(),
         TrayAction::OpenConfigFolder => "tray:open-config".to_string(),
         TrayAction::Quit => "tray:quit".to_string(),
     }
@@ -28,6 +30,7 @@ pub fn parse_tray_menu_id(apps: &[AppConfigEntry], raw: &str) -> Option<TrayActi
     match raw {
         "tray:toggle-window" => Some(TrayAction::ToggleWindow),
         "tray:toggle-minimize" => Some(TrayAction::ToggleMinimizeToTray),
+        "tray:toggle-close" => Some(TrayAction::ToggleCloseToTray),
         "tray:open-config" => Some(TrayAction::OpenConfigFolder),
         "tray:quit" => Some(TrayAction::Quit),
         _ => {
@@ -43,6 +46,7 @@ pub fn setup_tray<F>(
     app: &AppHandle,
     apps: &[AppConfigEntry],
     minimize_to_tray: bool,
+    close_to_tray: bool,
     on_action: F,
 ) -> tauri::Result<()>
 where
@@ -76,6 +80,13 @@ where
     .checked(minimize_to_tray)
     .build(app)?;
 
+    let close_item = CheckMenuItemBuilder::with_id(
+        format_tray_menu_id(&TrayAction::ToggleCloseToTray),
+        "Close to tray",
+    )
+    .checked(close_to_tray)
+    .build(app)?;
+
     let config_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::OpenConfigFolder),
         "Open config folder",
@@ -89,6 +100,7 @@ where
     let menu = menu_builder
         .separator()
         .item(&minimize_item)
+        .item(&close_item)
         .item(&config_item)
         .separator()
         .item(&quit_item)
@@ -158,6 +170,10 @@ mod tests {
         assert_eq!(
             parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::ToggleMinimizeToTray)),
             Some(TrayAction::ToggleMinimizeToTray)
+        );
+        assert_eq!(
+            parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::ToggleCloseToTray)),
+            Some(TrayAction::ToggleCloseToTray)
         );
         assert_eq!(
             parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::OpenConfigFolder)),
