@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Arkesia</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="sidebar.js" defer></script>
+</head>
+<body>
+  <nav class="rail" aria-label="Arkesia app navigation">
+    <div class="nav-controls" role="group" aria-label="History navigation">
+      <button
+        id="back-btn"
+        type="button"
+        class="nav-btn"
+        title="Go back (Alt+Left)"
+        aria-label="Go back"
+        disabled
+      >
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.5L5.5 8 10 12.5" />
+        </svg>
+      </button>
+      <button
+        id="forward-btn"
+        type="button"
+        class="nav-btn"
+        title="Go forward (Alt+Right)"
+        aria-label="Go forward"
+        disabled
+      >
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 3.5L10.5 8 6 12.5" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="divider" role="separator" aria-orientation="horizontal"></div>
+
+    <ul id="apps" class="apps" aria-label="Apps"></ul>
+
+    <div class="divider" role="separator" aria-orientation="horizontal"></div>
+
+    <button
+      id="reload-btn"
+      type="button"
+      class="action-btn"
+      title="Reload active app (F5 or Ctrl+R)"
+      aria-label="Reload active app"
+    >
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M16.25 10a6.25 6.25 0 1 1-1.63-4.22" />
+        <path d="M16.25 3.75v3.5h-3.5" />
+      </svg>
+    </button>
+
+    <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  </nav>
+</body>
+</html>

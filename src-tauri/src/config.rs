@@ -1,0 +1,422 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+use tauri::Url;
+
+pub const CONFIG_FILE_NAME: &str = "config.json";
+pub const STATE_FILE_NAME: &str = "state.json";
+
+pub const DEFAULT_HIBERNATE_AFTER_SECS: u64 = 60;
+pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 30;
+pub const MAX_HIBERNATE_SECS: u64 = 86_400;
+
+pub const INITIAL_WIDTH: f64 = 1400.0;
+pub const INITIAL_HEIGHT: f64 = 900.0;
+pub const MIN_WINDOW_WIDTH: u32 = 480;
+pub const MIN_WINDOW_HEIGHT: u32 = 360;
+const MAX_WINDOW_DIM: u32 = 16_384;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfigEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub keep_alive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default = "default_hibernate_after_secs")]
+    pub hibernate_after_secs: u64,
+    #[serde(default = "default_minimized_hibernate_after_secs")]
+    pub minimized_hibernate_after_secs: u64,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub apps: Vec<AppConfigEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl WindowBounds {
+    pub fn sanitized(self) -> Option<Self> {
+        // Reject Windows minimized sentinel coordinates (-32000) or absurd values.
+        if self.x <= -10_000 || self.y <= -10_000 || self.x >= 32_000 || self.y >= 32_000 {
+            return None;
+        }
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        Some(Self {
+            x: self.x,
+            y: self.y,
+            width: self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_DIM),
+            height: self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIM),
+            maximized: self.maximized,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionState {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub last_active_app_id: Option<String>,
+    #[serde(default)]
+    pub window: Option<WindowBounds>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            version: default_schema_version(),
+            last_active_app_id: None,
+            window: None,
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_hibernate_after_secs() -> u64 {
+    DEFAULT_HIBERNATE_AFTER_SECS
+}
+
+fn default_minimized_hibernate_after_secs() -> u64 {
+    DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
+pub fn default_config() -> AppConfig {
+    AppConfig {
+        version: 1,
+        hibernate_after_secs: DEFAULT_HIBERNATE_AFTER_SECS,
+        minimized_hibernate_after_secs: DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS,
+        minimize_to_tray: true,
+        close_to_tray: false,
+        apps: vec![
+            AppConfigEntry {
+                id: "lostark-bible".to_string(),
+                name: "Lost Ark Bible".to_string(),
+                url: "https://lostark.bible/".to_string(),
+                icon: "icons/app1.png".to_string(),
+                keep_alive: false,
+            },
+            AppConfigEntry {
+                id: "neria".to_string(),
+                name: "Neria".to_string(),
+                url: "https://neria.lol/".to_string(),
+                icon: "icons/app2.png".to_string(),
+                keep_alive: true,
+            },
+            AppConfigEntry {
+                id: "loa-sim".to_string(),
+                name: "LOA Sim".to_string(),
+                url: "https://loa-sim.pages.dev/".to_string(),
+                icon: "icons/app3.png".to_string(),
+                keep_alive: false,
+            },
+            AppConfigEntry {
+                id: "loseii".to_string(),
+                name: "Loseii".to_string(),
+                url: "https://www.loseii.com/".to_string(),
+                icon: "icons/app4.png".to_string(),
+                keep_alive: false,
+            },
+            AppConfigEntry {
+                id: "maxroll".to_string(),
+                name: "Maxroll Upgrade Calculator".to_string(),
+                url: "https://maxroll.gg/lost-ark/upgrade-calculator".to_string(),
+                icon: "icons/app5.png".to_string(),
+                keep_alive: false,
+            },
+            AppConfigEntry {
+                id: "honing-forecast".to_string(),
+                name: "Honing Forecast".to_string(),
+                url: "https://honing-forecast.com/".to_string(),
+                icon: "icons/app6.png".to_string(),
+                keep_alive: false,
+            },
+            AppConfigEntry {
+                id: "bid-calc".to_string(),
+                name: "Bid Calculator".to_string(),
+                url: "https://lostarkstuff.vercel.app/bid-calculator".to_string(),
+                icon: "icons/app7.png".to_string(),
+                keep_alive: false,
+            },
+        ],
+    }
+}
+
+fn is_valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_local_icon(icon: &str) -> bool {
+    let Some(filename) = icon.strip_prefix("icons/") else {
+        return false;
+    };
+    !filename.is_empty()
+        && !filename.contains("..")
+        && filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
+    let parsed: AppConfig = serde_json::from_str(raw).ok()?;
+    let mut seen_ids = HashSet::new();
+    let mut valid_apps = Vec::new();
+
+    for entry in parsed.apps {
+        let id = entry.id.trim().to_string();
+        let name = entry.name.trim().to_string();
+        if !is_valid_app_id(&id) || name.is_empty() || name.len() > 80 {
+            continue;
+        }
+        let Ok(url) = entry.url.trim().parse::<Url>() else {
+            continue;
+        };
+        if (url.scheme() != "http" && url.scheme() != "https") || url.host_str().is_none() {
+            continue;
+        }
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let icon = if is_valid_local_icon(entry.icon.trim()) {
+            entry.icon.trim().to_string()
+        } else {
+            String::new()
+        };
+        valid_apps.push(AppConfigEntry {
+            id,
+            name,
+            url: url.into(),
+            icon,
+            keep_alive: entry.keep_alive,
+        });
+    }
+
+    if valid_apps.is_empty() {
+        return None;
+    }
+
+    Some(AppConfig {
+        version: 1,
+        hibernate_after_secs: parsed.hibernate_after_secs.min(MAX_HIBERNATE_SECS),
+        minimized_hibernate_after_secs: parsed
+            .minimized_hibernate_after_secs
+            .min(MAX_HIBERNATE_SECS),
+        minimize_to_tray: parsed.minimize_to_tray,
+        close_to_tray: parsed.close_to_tray,
+        apps: valid_apps,
+    })
+}
+
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    let tmp_path: PathBuf = path.with_extension("json.tmp");
+    if fs::write(&tmp_path, json).is_err() {
+        return;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        // On Windows rename fails if destination already exists on older FS semantics; replace safely.
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+pub fn load_or_init_config(dir: &Path) -> AppConfig {
+    let path = dir.join(CONFIG_FILE_NAME);
+    if path.exists() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(cfg) = parse_config_str(&raw) {
+                return cfg;
+            }
+        }
+        // Keep broken user file untouched so edits aren't lost; run with safe defaults.
+        return default_config();
+    }
+
+    let defaults = default_config();
+    atomic_write_json(&path, &defaults);
+    defaults
+}
+
+pub fn save_config(dir: &Path, cfg: &AppConfig) {
+    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg);
+}
+
+pub fn load_session_state(dir: &Path) -> SessionState {
+    let path = dir.join(STATE_FILE_NAME);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return SessionState::default();
+    };
+    let Ok(mut state) = serde_json::from_str::<SessionState>(&raw) else {
+        return SessionState::default();
+    };
+    state.window = state.window.and_then(WindowBounds::sanitized);
+    state
+}
+
+pub fn save_session_state(dir: &Path, state: &SessionState) {
+    atomic_write_json(&dir.join(STATE_FILE_NAME), state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_validation_accepts_valid_entries_and_filters_unsafe_ones() {
+        let raw = r#"{
+            "version": 1,
+            "hibernateAfterSecs": 120,
+            "minimizedHibernateAfterSecs": 999999,
+            "minimizeToTray": false,
+            "closeToTray": true,
+            "apps": [
+                { "id": "custom-1", "name": "Custom Tool", "url": "https://example.com/tool", "icon": "icons/app1.png", "keepAlive": false },
+                { "id": "custom-1", "name": "Duplicate ID", "url": "https://dup.example.com/", "icon": "", "keepAlive": false },
+                { "id": "bad-scheme", "name": "Evil", "url": "javascript:alert(1)", "icon": "", "keepAlive": false },
+                { "id": "bad-file", "name": "Local", "url": "file:///C:/Windows/win.ini", "icon": "", "keepAlive": false },
+                { "id": "bad-icon", "name": "Traversal", "url": "https://safe.example.com/", "icon": "../secret.png", "keepAlive": true },
+                { "id": "bad id!", "name": "Bad ID", "url": "https://safe2.example.com/", "icon": "", "keepAlive": false }
+            ]
+        }"#;
+
+        let cfg = parse_config_str(raw).expect("should parse valid subset");
+        assert_eq!(cfg.hibernate_after_secs, 120);
+        assert_eq!(cfg.minimized_hibernate_after_secs, MAX_HIBERNATE_SECS);
+        assert!(!cfg.minimize_to_tray);
+        assert!(cfg.close_to_tray);
+        assert_eq!(cfg.apps.len(), 2);
+        assert_eq!(cfg.apps[0].id, "custom-1");
+        assert_eq!(cfg.apps[0].icon, "icons/app1.png");
+        // Traversal icon must be stripped to "" rather than preserved
+        assert_eq!(cfg.apps[1].id, "bad-icon");
+        assert_eq!(cfg.apps[1].icon, "");
+        assert!(cfg.apps[1].keep_alive);
+    }
+
+    #[test]
+    fn config_falls_back_when_json_invalid_or_empty_apps() {
+        assert!(parse_config_str("not valid json").is_none());
+        assert!(parse_config_str(r#"{"version": 1, "apps": []}"#).is_none());
+        let defaults = default_config();
+        assert_eq!(defaults.apps.len(), 7);
+        assert!(defaults.apps.iter().any(|a| a.id == "neria" && a.keep_alive));
+    }
+
+    #[test]
+    fn session_state_sanitizes_invalid_bounds_and_preserves_multimonitor_coords() {
+        let minimized_garbage = WindowBounds {
+            x: -32000,
+            y: -32000,
+            width: 160,
+            height: 28,
+            maximized: false,
+        };
+        assert!(minimized_garbage.sanitized().is_none());
+
+        // Negative x on a left-of-primary monitor is valid
+        let left_monitor = WindowBounds {
+            x: -1600,
+            y: 40,
+            width: 1280,
+            height: 820,
+            maximized: false,
+        };
+        assert_eq!(left_monitor.sanitized(), Some(left_monitor));
+
+        // Too-small dimensions clamp to safe minimums
+        let tiny = WindowBounds {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 150,
+            maximized: true,
+        };
+        let sanitized = tiny.sanitized().unwrap();
+        assert_eq!(sanitized.width, MIN_WINDOW_WIDTH);
+        assert_eq!(sanitized.height, MIN_WINDOW_HEIGHT);
+        assert!(sanitized.maximized);
+    }
+
+    #[test]
+    fn config_and_session_state_roundtrip_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkesia-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = load_or_init_config(&dir);
+        assert_eq!(cfg.apps.len(), 7);
+        assert!(dir.join(CONFIG_FILE_NAME).exists());
+
+        let state = SessionState {
+            version: 1,
+            last_active_app_id: Some("neria".to_string()),
+            window: Some(WindowBounds {
+                x: 120,
+                y: 80,
+                width: 1440,
+                height: 900,
+                maximized: false,
+            }),
+        };
+        save_session_state(&dir, &state);
+        let loaded = load_session_state(&dir);
+        assert_eq!(loaded.last_active_app_id.as_deref(), Some("neria"));
+        assert_eq!(loaded.window, state.window);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

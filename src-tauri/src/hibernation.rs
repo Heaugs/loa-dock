@@ -1,0 +1,540 @@
+use crate::config::{AppConfig, AppConfigEntry, WindowBounds};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tauri::Url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupTabSpec {
+    pub id: String,
+    pub url: String,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppInfo {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TabPowerStatus {
+    Active,
+    Awake,
+    Suspended,
+    Hibernated,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabStateInfo {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub keep_alive: bool,
+    pub status: TabPowerStatus,
+    pub loading: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RailState {
+    pub active_id: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub tabs: Vec<TabStateInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    SwitchIndex(usize),
+    CycleTab { forward: bool },
+    GoBack,
+    GoForward,
+    Reload,
+    ResetHome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    Reload,
+    ResetHome,
+    CopyUrl,
+    OpenBrowser,
+    HibernateNow,
+    ToggleKeepAlive,
+}
+
+pub struct AppState {
+    pub config: AppConfig,
+    pub config_dir: PathBuf,
+    pub active_id: String,
+    pub next_gen: u64,
+    pub minimized: bool,
+    pub shutting_down: bool,
+    pub quitting: bool,
+    pub window_bounds: Option<WindowBounds>,
+    // app_id -> active WebView label (only present while awake)
+    pub live_labels: HashMap<String, String>,
+    // app_id -> when the tab became eligible for hibernation
+    pub inactive_since: HashMap<String, Instant>,
+    // app_id -> last visited URL saved before suspending/hibernating
+    pub last_urls: HashMap<String, Url>,
+    // WebView labels currently in low-power state (suspended for regular/sidebar, LOW memory for keep_alive)
+    pub power_low: HashSet<String>,
+    // Runtime keep-alive app IDs (seeded from config.apps, toggleable via context menu)
+    pub keep_alive_ids: HashSet<String>,
+    // app_ids currently loading a page
+    pub loading_tabs: HashSet<String>,
+    // app_id -> (can_go_back, can_go_forward) reported by WebView2
+    pub nav_history: HashMap<String, (bool, bool)>,
+}
+
+pub struct SharedState {
+    pub inner: Mutex<AppState>,
+    pub hibernate_cvar: Condvar,
+}
+
+pub fn lock_state(shared: &SharedState) -> MutexGuard<'_, AppState> {
+    shared.inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn keep_alive_ids_from_apps(apps: &[AppConfigEntry]) -> HashSet<String> {
+    apps.iter()
+        .filter(|a| a.keep_alive)
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+pub fn is_keep_alive_state(st: &AppState, id: &str) -> bool {
+    st.keep_alive_ids.contains(id)
+}
+
+pub fn plan_startup_tabs(
+    apps: &[AppConfigEntry],
+    preferred_active_id: Option<&str>,
+) -> Vec<StartupTabSpec> {
+    let mut plan = Vec::new();
+    let Some(initial) = preferred_active_id
+        .and_then(|wanted| apps.iter().find(|a| a.id == wanted))
+        .or_else(|| apps.first())
+    else {
+        return plan;
+    };
+
+    plan.push(StartupTabSpec {
+        id: initial.id.clone(),
+        url: initial.url.clone(),
+        visible: true,
+    });
+
+    for app in apps {
+        if app.id != initial.id && app.keep_alive {
+            plan.push(StartupTabSpec {
+                id: app.id.clone(),
+                url: app.url.clone(),
+                visible: false,
+            });
+        }
+    }
+    plan
+}
+
+pub fn build_rail_state(st: &AppState) -> RailState {
+    let (can_go_back, can_go_forward) = st
+        .nav_history
+        .get(&st.active_id)
+        .copied()
+        .unwrap_or((false, false));
+
+    let tabs = st
+        .config
+        .apps
+        .iter()
+        .map(|app| {
+            let keep_alive = st.keep_alive_ids.contains(&app.id);
+            let status = if let Some(label) = st.live_labels.get(&app.id) {
+                if !st.minimized && st.active_id == app.id {
+                    TabPowerStatus::Active
+                } else if keep_alive || !st.power_low.contains(label) {
+                    TabPowerStatus::Awake
+                } else {
+                    TabPowerStatus::Suspended
+                }
+            } else {
+                TabPowerStatus::Hibernated
+            };
+
+            TabStateInfo {
+                id: app.id.clone(),
+                name: app.name.clone(),
+                icon: app.icon.clone(),
+                keep_alive,
+                status,
+                loading: st.loading_tabs.contains(&app.id),
+            }
+        })
+        .collect();
+
+    RailState {
+        active_id: st.active_id.clone(),
+        can_go_back,
+        can_go_forward,
+        tabs,
+    }
+}
+
+pub fn hibernate_timeout_for(st: &AppState) -> Duration {
+    Duration::from_secs(if st.minimized {
+        st.config.minimized_hibernate_after_secs
+    } else {
+        st.config.hibernate_after_secs
+    })
+}
+
+pub fn collect_due_hibernations(st: &AppState, now: Instant) -> Vec<String> {
+    let timeout = hibernate_timeout_for(st);
+    st.inactive_since
+        .iter()
+        .filter(|(id, since)| {
+            !is_keep_alive_state(st, id)
+                && (st.minimized || *id != &st.active_id)
+                && now.saturating_duration_since(**since) >= timeout
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+pub fn next_hibernate_wait(st: &AppState, now: Instant) -> Option<Duration> {
+    let timeout = hibernate_timeout_for(st);
+    st.inactive_since
+        .iter()
+        .filter(|(id, _)| !is_keep_alive_state(st, id) && (st.minimized || *id != &st.active_id))
+        .map(|(_, since)| timeout.saturating_sub(now.saturating_duration_since(*since)))
+        .min()
+}
+
+pub fn resolve_shortcut(
+    app_count: usize,
+    vk: u32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<ShortcutAction> {
+    match vk {
+        0x31..=0x39 if ctrl && !alt && !shift => {
+            let idx = (vk - 0x31) as usize;
+            (idx < app_count).then_some(ShortcutAction::SwitchIndex(idx))
+        }
+        0x09 if ctrl && !alt => Some(ShortcutAction::CycleTab { forward: !shift }),
+        0x25 if alt && !ctrl && !shift => Some(ShortcutAction::GoBack),
+        0x27 if alt && !ctrl && !shift => Some(ShortcutAction::GoForward),
+        0x24 if alt && !ctrl && !shift => Some(ShortcutAction::ResetHome),
+        0x74 if !alt => Some(ShortcutAction::Reload),
+        0x52 if ctrl && !alt => Some(ShortcutAction::Reload),
+        _ => None,
+    }
+}
+
+pub fn next_tab_id(apps: &[AppConfigEntry], active_id: &str, forward: bool) -> Option<String> {
+    if apps.is_empty() {
+        return None;
+    }
+    let Some(idx) = apps.iter().position(|a| a.id == active_id) else {
+        return apps.first().map(|a| a.id.clone());
+    };
+    let next = if forward {
+        (idx + 1) % apps.len()
+    } else {
+        (idx + apps.len() - 1) % apps.len()
+    };
+    Some(apps[next].id.clone())
+}
+
+pub fn format_context_menu_id(action: ContextMenuAction, app_id: &str) -> String {
+    let verb = match action {
+        ContextMenuAction::Reload => "reload",
+        ContextMenuAction::ResetHome => "home",
+        ContextMenuAction::CopyUrl => "copy-url",
+        ContextMenuAction::OpenBrowser => "open-browser",
+        ContextMenuAction::HibernateNow => "hibernate",
+        ContextMenuAction::ToggleKeepAlive => "toggle-keep-alive",
+    };
+    format!("ctx:{verb}:{app_id}")
+}
+
+pub fn parse_context_menu_id(
+    apps: &[AppConfigEntry],
+    raw: &str,
+) -> Option<(ContextMenuAction, String)> {
+    let mut parts = raw.splitn(3, ':');
+    if parts.next()? != "ctx" {
+        return None;
+    }
+    let verb = parts.next()?;
+    let app_id = parts.next()?;
+    let entry = apps.iter().find(|a| a.id == app_id)?;
+    let action = match verb {
+        "reload" => ContextMenuAction::Reload,
+        "home" => ContextMenuAction::ResetHome,
+        "copy-url" => ContextMenuAction::CopyUrl,
+        "open-browser" => ContextMenuAction::OpenBrowser,
+        "hibernate" => ContextMenuAction::HibernateNow,
+        "toggle-keep-alive" => ContextMenuAction::ToggleKeepAlive,
+        _ => return None,
+    };
+    Some((action, entry.id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{default_config, DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS};
+    use std::{sync::Arc, thread};
+
+    fn make_test_state(active_id: &str) -> AppState {
+        let config = default_config();
+        let keep_alive_ids = keep_alive_ids_from_apps(&config.apps);
+        AppState {
+            config,
+            config_dir: PathBuf::new(),
+            active_id: active_id.to_string(),
+            next_gen: 3,
+            minimized: false,
+            shutting_down: false,
+            quitting: false,
+            window_bounds: None,
+            live_labels: HashMap::new(),
+            inactive_since: HashMap::new(),
+            last_urls: HashMap::new(),
+            power_low: HashSet::new(),
+            keep_alive_ids,
+            loading_tabs: HashSet::new(),
+            nav_history: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn hibernate_scheduler_respects_keep_alive_and_minimized_timeout() {
+        let now = Instant::now();
+        let mut st = make_test_state("maxroll");
+
+        st.inactive_since
+            .insert("neria".to_string(), now - Duration::from_secs(3600));
+        assert!(collect_due_hibernations(&st, now).is_empty());
+        assert_eq!(next_hibernate_wait(&st, now), None);
+
+        st.inactive_since
+            .insert("maxroll".to_string(), now - Duration::from_secs(40));
+        assert!(collect_due_hibernations(&st, now).is_empty());
+
+        st.minimized = true;
+        assert_eq!(
+            collect_due_hibernations(&st, now),
+            vec!["maxroll".to_string()]
+        );
+
+        st.inactive_since
+            .insert("maxroll".to_string(), now - Duration::from_secs(10));
+        assert_eq!(
+            next_hibernate_wait(&st, now),
+            Some(Duration::from_secs(
+                DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS - 10
+            ))
+        );
+    }
+
+    #[test]
+    fn startup_plan_respects_persisted_active_app_and_spawns_keep_alive_hidden() {
+        let apps = default_config().apps;
+
+        assert_eq!(
+            plan_startup_tabs(&apps, None),
+            vec![
+                StartupTabSpec {
+                    id: "lostark-bible".to_string(),
+                    url: "https://lostark.bible/".to_string(),
+                    visible: true,
+                },
+                StartupTabSpec {
+                    id: "neria".to_string(),
+                    url: "https://neria.lol/".to_string(),
+                    visible: false,
+                },
+            ]
+        );
+
+        // Persisted last active app is maxroll -> maxroll visible, neria hidden
+        assert_eq!(
+            plan_startup_tabs(&apps, Some("maxroll")),
+            vec![
+                StartupTabSpec {
+                    id: "maxroll".to_string(),
+                    url: "https://maxroll.gg/lost-ark/upgrade-calculator".to_string(),
+                    visible: true,
+                },
+                StartupTabSpec {
+                    id: "neria".to_string(),
+                    url: "https://neria.lol/".to_string(),
+                    visible: false,
+                },
+            ]
+        );
+
+        // Persisted last active app is neria itself -> no duplicate
+        assert_eq!(
+            plan_startup_tabs(&apps, Some("neria")),
+            vec![StartupTabSpec {
+                id: "neria".to_string(),
+                url: "https://neria.lol/".to_string(),
+                visible: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn lock_state_recovers_from_poisoned_mutex_and_respects_shutdown() {
+        let shared = Arc::new(SharedState {
+            inner: Mutex::new(make_test_state("lostark-bible")),
+            hibernate_cvar: Condvar::new(),
+        });
+
+        let cloned = shared.clone();
+        let _ = thread::spawn(move || {
+            let mut guard = cloned.inner.lock().unwrap();
+            guard.shutting_down = true;
+            panic!("simulated panic while holding lock");
+        })
+        .join();
+
+        let guard = lock_state(&shared);
+        assert!(guard.shutting_down);
+    }
+
+    #[test]
+    fn rail_state_reports_active_awake_suspended_hibernated_and_loading_tabs() {
+        let mut st = make_test_state("lostark-bible");
+        st.live_labels
+            .insert("lostark-bible".to_string(), "lostark-bible-1".to_string());
+        st.live_labels
+            .insert("neria".to_string(), "neria-2".to_string());
+        st.live_labels
+            .insert("loa-sim".to_string(), "loa-sim-3".to_string());
+        st.power_low.insert("neria-2".to_string());
+        st.power_low.insert("loa-sim-3".to_string());
+        st.loading_tabs.insert("lostark-bible".to_string());
+        st.nav_history
+            .insert("lostark-bible".to_string(), (true, false));
+
+        let rail = build_rail_state(&st);
+        assert_eq!(rail.active_id, "lostark-bible");
+        assert!(rail.can_go_back);
+        assert!(!rail.can_go_forward);
+
+        let by_id = |id: &str| rail.tabs.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(by_id("lostark-bible").status, TabPowerStatus::Active);
+        assert!(by_id("lostark-bible").loading);
+        assert_eq!(by_id("neria").status, TabPowerStatus::Awake);
+        assert!(by_id("neria").keep_alive);
+        assert_eq!(by_id("loa-sim").status, TabPowerStatus::Suspended);
+        assert_eq!(by_id("maxroll").status, TabPowerStatus::Hibernated);
+    }
+
+    #[test]
+    fn shortcut_resolver_maps_app_switches_navigation_and_ignores_plain_keys() {
+        assert_eq!(
+            resolve_shortcut(7, 0x31, true, false, false),
+            Some(ShortcutAction::SwitchIndex(0))
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x37, true, false, false),
+            Some(ShortcutAction::SwitchIndex(6))
+        );
+        assert_eq!(resolve_shortcut(7, 0x39, true, false, false), None);
+        assert_eq!(
+            resolve_shortcut(7, 0x09, true, false, false),
+            Some(ShortcutAction::CycleTab { forward: true })
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x09, true, false, true),
+            Some(ShortcutAction::CycleTab { forward: false })
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x25, false, true, false),
+            Some(ShortcutAction::GoBack)
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x27, false, true, false),
+            Some(ShortcutAction::GoForward)
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x24, false, true, false),
+            Some(ShortcutAction::ResetHome)
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x74, false, false, false),
+            Some(ShortcutAction::Reload)
+        );
+        assert_eq!(
+            resolve_shortcut(7, 0x52, true, false, false),
+            Some(ShortcutAction::Reload)
+        );
+        assert_eq!(resolve_shortcut(7, 0x31, false, false, false), None);
+        assert_eq!(resolve_shortcut(7, 0x52, false, false, false), None);
+        assert_eq!(resolve_shortcut(7, 0x43, true, false, false), None);
+    }
+
+    #[test]
+    fn tab_cycling_wraps_forward_and_backward() {
+        let apps = default_config().apps;
+        assert_eq!(next_tab_id(&apps, "lostark-bible", true).as_deref(), Some("neria"));
+        assert_eq!(next_tab_id(&apps, "bid-calc", true).as_deref(), Some("lostark-bible"));
+        assert_eq!(next_tab_id(&apps, "lostark-bible", false).as_deref(), Some("bid-calc"));
+        assert_eq!(next_tab_id(&apps, "neria", false).as_deref(), Some("lostark-bible"));
+        assert_eq!(next_tab_id(&apps, "unknown-id", true).as_deref(), Some("lostark-bible"));
+    }
+
+    #[test]
+    fn context_menu_id_roundtrips_and_rejects_invalid_ids() {
+        let apps = default_config().apps;
+        let reload = format_context_menu_id(ContextMenuAction::Reload, "neria");
+        assert_eq!(
+            parse_context_menu_id(&apps, &reload),
+            Some((ContextMenuAction::Reload, "neria".to_string()))
+        );
+
+        let toggle = format_context_menu_id(ContextMenuAction::ToggleKeepAlive, "maxroll");
+        assert_eq!(
+            parse_context_menu_id(&apps, &toggle),
+            Some((ContextMenuAction::ToggleKeepAlive, "maxroll".to_string()))
+        );
+
+        assert_eq!(parse_context_menu_id(&apps, "ctx:reload:evil-app"), None);
+        assert_eq!(parse_context_menu_id(&apps, "ctx:unknown:neria"), None);
+        assert_eq!(parse_context_menu_id(&apps, "garbage"), None);
+    }
+
+    #[test]
+    fn hibernate_scheduler_respects_runtime_keep_alive_toggle() {
+        let now = Instant::now();
+        let mut st = make_test_state("lostark-bible");
+
+        st.inactive_since
+            .insert("maxroll".to_string(), now - Duration::from_secs(3600));
+        st.keep_alive_ids.insert("maxroll".to_string());
+        assert!(collect_due_hibernations(&st, now).is_empty());
+
+        st.keep_alive_ids.remove("maxroll");
+        assert_eq!(
+            collect_due_hibernations(&st, now),
+            vec!["maxroll".to_string()]
+        );
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "sidebar",
+  "description": "Minimal Tauri event permissions scoped strictly to the local sidebar rail webview.",
+  "windows": ["main"],
+  "webviews": ["sidebar"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

@@ -1,0 +1,322 @@
+use crate::config::AppConfigEntry;
+use tauri::{
+    webview::{PermissionKind, PermissionResponse},
+    Url,
+};
+
+// Compile-time trusted origins permitted silent File System Access (for encounters.db auto-sync).
+// Keeping this separate from user-editable keepAlive ensures pinning another app never silently
+// grants it filesystem permissions.
+const TRUSTED_FS_ACCESS_HOSTS: &[&str] = &["neria.lol"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NewWindowDecision {
+    AllowInAppPopup,
+    RouteToApp(String),
+    OpenInSystemBrowser,
+    Deny,
+}
+
+fn normalize_host(host: &str) -> &str {
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+pub fn find_app_for_url<'a>(apps: &'a [AppConfigEntry], url: &Url) -> Option<&'a AppConfigEntry> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    let target_host = normalize_host(url.host_str()?).to_ascii_lowercase();
+
+    apps.iter().find(|entry| {
+        let Ok(app_url) = entry.url.parse::<Url>() else {
+            return false;
+        };
+        let Some(app_host) = app_url.host_str() else {
+            return false;
+        };
+        let app_host = normalize_host(app_host).to_ascii_lowercase();
+        target_host == app_host || target_host.ends_with(&format!(".{app_host}"))
+    })
+}
+
+fn is_trusted_fs_origin(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = normalize_host(host).to_ascii_lowercase();
+    TRUSTED_FS_ACCESS_HOSTS
+        .iter()
+        .any(|trusted| normalized == *trusted || normalized.ends_with(&format!(".{trusted}")))
+}
+
+pub fn evaluate_permission_request(
+    apps: &[AppConfigEntry],
+    url: Option<&Url>,
+    kind: PermissionKind,
+) -> PermissionResponse {
+    let Some(url) = url else {
+        return PermissionResponse::Deny;
+    };
+    if url.scheme() != "https" {
+        return PermissionResponse::Deny;
+    }
+
+    let matched_app = find_app_for_url(apps, url);
+    match kind {
+        PermissionKind::FileSystemAccess => {
+            if matched_app.is_some() && is_trusted_fs_origin(url) {
+                PermissionResponse::Allow
+            } else {
+                PermissionResponse::Deny
+            }
+        }
+        PermissionKind::ClipboardRead
+        | PermissionKind::Notifications
+        | PermissionKind::Autoplay => {
+            if matched_app.is_some() {
+                PermissionResponse::Default
+            } else {
+                PermissionResponse::Deny
+            }
+        }
+        _ => PermissionResponse::Deny,
+    }
+}
+
+fn is_oauth_url(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let path = url.path();
+
+    match host.as_str() {
+        "accounts.google.com" | "login.microsoftonline.com" | "id.twitch.tv" => true,
+        "discord.com" => path.starts_with("/oauth2") || path.starts_with("/login"),
+        "steamcommunity.com" => path.starts_with("/openid") || path.starts_with("/login"),
+        "github.com" => path.starts_with("/login"),
+        _ => false,
+    }
+}
+
+pub fn decide_new_window(
+    apps: &[AppConfigEntry],
+    url: &Url,
+    has_explicit_size: bool,
+) -> NewWindowDecision {
+    if has_explicit_size {
+        if url.scheme() == "https" || url.scheme() == "http" || url.as_str() == "about:blank" {
+            return NewWindowDecision::AllowInAppPopup;
+        }
+        return NewWindowDecision::Deny;
+    }
+
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return NewWindowDecision::Deny;
+    }
+
+    if let Some(target_app) = find_app_for_url(apps, url) {
+        return NewWindowDecision::RouteToApp(target_app.id.clone());
+    }
+
+    if is_oauth_url(url) {
+        return NewWindowDecision::AllowInAppPopup;
+    }
+
+    NewWindowDecision::OpenInSystemBrowser
+}
+
+pub fn is_safe_external_browser_url(url: &Url) -> bool {
+    (url.scheme() == "http" || url.scheme() == "https")
+        && url.host_str().is_some()
+        && !url
+            .as_str()
+            .bytes()
+            .any(|b| b == 0 || b < 0x20 || b == 0x7f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_config;
+
+    #[test]
+    fn matches_configured_apps_by_host() {
+        let apps = default_config().apps;
+        let cases = [
+            ("https://lostark.bible/logs/abc123", Some("lostark-bible")),
+            ("https://www.lostark.bible/character/foo", Some("lostark-bible")),
+            ("https://sub.lostark.bible/test", Some("lostark-bible")),
+            ("https://neria.lol/dashboard", Some("neria")),
+            ("https://loseii.com/tools", Some("loseii")),
+            ("https://www.loseii.com/tools", Some("loseii")),
+            ("https://notlostark.bible/logs", None),
+            ("https://discord.com/oauth2/authorize", None),
+            ("about:blank", None),
+        ];
+
+        for (raw_url, expected_id) in cases {
+            let url = raw_url.parse::<Url>().unwrap();
+            let actual = find_app_for_url(&apps, &url).map(|a| a.id.as_str());
+            assert_eq!(actual, expected_id, "URL: {raw_url}");
+        }
+    }
+
+    #[test]
+    fn permission_policy_scopes_file_system_access_to_https_trusted_origin_only() {
+        let mut apps = default_config().apps;
+        // Even if maxroll is marked keep_alive in user config, it must NOT get silent FS access.
+        if let Some(maxroll) = apps.iter_mut().find(|a| a.id == "maxroll") {
+            maxroll.keep_alive = true;
+        }
+
+        let neria_https = Url::parse("https://neria.lol/sync").unwrap();
+        let neria_http = Url::parse("http://neria.lol/sync").unwrap();
+        let maxroll_https = Url::parse("https://maxroll.gg/lost-ark").unwrap();
+        let evil_https = Url::parse("https://evil.example/").unwrap();
+
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&neria_https), PermissionKind::FileSystemAccess),
+            PermissionResponse::Allow
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&neria_http), PermissionKind::FileSystemAccess),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(
+                &apps,
+                Some(&maxroll_https),
+                PermissionKind::FileSystemAccess
+            ),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&evil_https), PermissionKind::FileSystemAccess),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, None, PermissionKind::FileSystemAccess),
+            PermissionResponse::Deny
+        );
+    }
+
+    #[test]
+    fn permission_policy_denies_sensitive_hardware_and_untrusted_origins() {
+        let apps = default_config().apps;
+        let neria = Url::parse("https://neria.lol/").unwrap();
+        let bible = Url::parse("https://lostark.bible/").unwrap();
+        let untrusted = Url::parse("https://untrusted.example/").unwrap();
+
+        for kind in [
+            PermissionKind::Camera,
+            PermissionKind::Microphone,
+            PermissionKind::Geolocation,
+            PermissionKind::DisplayCapture,
+            PermissionKind::Midi,
+            PermissionKind::Sensors,
+            PermissionKind::LocalFonts,
+            PermissionKind::WindowManagement,
+            PermissionKind::AutomaticDownloads,
+        ] {
+            assert_eq!(
+                evaluate_permission_request(&apps, Some(&neria), kind),
+                PermissionResponse::Deny,
+                "neria should be denied {kind}"
+            );
+            assert_eq!(
+                evaluate_permission_request(&apps, Some(&bible), kind),
+                PermissionResponse::Deny,
+                "bible should be denied {kind}"
+            );
+        }
+
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&bible), PermissionKind::ClipboardRead),
+            PermissionResponse::Default
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&bible), PermissionKind::Notifications),
+            PermissionResponse::Default
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&untrusted), PermissionKind::ClipboardRead),
+            PermissionResponse::Deny
+        );
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&untrusted), PermissionKind::Notifications),
+            PermissionResponse::Deny
+        );
+    }
+
+    #[test]
+    fn new_window_policy_routes_apps_allows_oauth_and_blocks_dangerous_schemes() {
+        let apps = default_config().apps;
+        let cases = [
+            (
+                "https://maxroll.gg/lost-ark/upgrade-calculator",
+                false,
+                NewWindowDecision::RouteToApp("maxroll".to_string()),
+            ),
+            (
+                "https://discord.com/oauth2/authorize?client_id=123",
+                false,
+                NewWindowDecision::AllowInAppPopup,
+            ),
+            (
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                true,
+                NewWindowDecision::AllowInAppPopup,
+            ),
+            ("about:blank", true, NewWindowDecision::AllowInAppPopup),
+            ("about:blank", false, NewWindowDecision::Deny),
+            (
+                "https://github.com/tauri-apps/tauri",
+                false,
+                NewWindowDecision::OpenInSystemBrowser,
+            ),
+            (
+                "file:///C:/Windows/System32/calc.exe",
+                true,
+                NewWindowDecision::Deny,
+            ),
+            (
+                "file:///C:/Windows/System32/calc.exe",
+                false,
+                NewWindowDecision::Deny,
+            ),
+            ("javascript:alert(1)", true, NewWindowDecision::Deny),
+            ("ms-msdt:/id%20PCWDiagnostic", false, NewWindowDecision::Deny),
+        ];
+
+        for (raw_url, has_size, expected) in cases {
+            let url = Url::parse(raw_url).unwrap();
+            assert_eq!(
+                decide_new_window(&apps, &url, has_size),
+                expected,
+                "URL: {raw_url}, has_size: {has_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_url_validation_allows_only_http_and_https() {
+        assert!(is_safe_external_browser_url(
+            &Url::parse("https://github.com/foo/bar?x=1").unwrap()
+        ));
+        assert!(is_safe_external_browser_url(
+            &Url::parse("http://example.com").unwrap()
+        ));
+        assert!(!is_safe_external_browser_url(
+            &Url::parse("file:///C:/Windows/System32/cmd.exe").unwrap()
+        ));
+        assert!(!is_safe_external_browser_url(
+            &Url::parse("javascript:alert(1)").unwrap()
+        ));
+    }
+}
