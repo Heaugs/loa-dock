@@ -1,0 +1,65 @@
+name: Release LOA Dock
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Verify frontend JavaScript
+        shell: pwsh
+        run: |
+          node --check dist/sidebar.js
+          node --check dist/editor.js
+
+      - name: Run tests and Clippy
+        shell: pwsh
+        working-directory: src-tauri
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Build LOA Dock release binary
+        shell: pwsh
+        working-directory: src-tauri
+        run: cargo build --release --bin loa-dock
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Copy-Item "src-tauri/target/release/loa-dock.exe" "release-assets/LOA Dock.exe" -Force
+          $hash = (Get-FileHash "release-assets/LOA Dock.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  LOA Dock.exe" | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag `
+            "release-assets/LOA Dock.exe" `
+            "release-assets/SHA256SUMS.txt" `
+            --title "LOA Dock $tag" `
+            --generate-notes
