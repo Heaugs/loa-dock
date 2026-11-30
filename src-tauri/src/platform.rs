@@ -223,6 +223,13 @@ pub fn acquire_single_instance(mutex_name: &str, _window_title: &str) -> Option<
         fn CloseHandle(hobject: *mut std::ffi::c_void) -> i32;
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
+
     let name = to_wide_null(mutex_name);
     let wake_name = to_wide_null(&wake_event_name(mutex_name));
     unsafe {
@@ -235,8 +242,9 @@ pub fn acquire_single_instance(mutex_name: &str, _window_title: &str) -> Option<
             });
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Wake the primary instance via a named Win32 event so Tauri/tao shows the window
-            // cleanly and never desyncs tao's cached WindowFlags::VISIBLE state.
+            // Grant foreground activation rights before waking the primary instance so Windows
+            // brings the restored window straight to the front (e.g. from a pinned taskbar click).
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wake_name.as_ptr());
             if !ev.is_null() {
                 let _ = SetEvent(ev);
@@ -315,8 +323,10 @@ pub fn show_window_reliable(window: &Window) {
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
 
-    let _ = window.unminimize();
+    // Must call show() BEFORE unminimize(): in tao on Windows, unminimize() re-applies
+    // WindowFlags::VISIBLE and calls ShowWindow(SW_HIDE) if VISIBLE is still false.
     let _ = window.show();
+    let _ = window.unminimize();
     if let Ok(hwnd) = window.hwnd() {
         unsafe {
             if IsWindowVisible(hwnd.0) == 0 {
@@ -333,8 +343,8 @@ pub fn show_window_reliable(window: &Window) {
 
 #[cfg(not(windows))]
 pub fn show_window_reliable(window: &Window) {
-    let _ = window.unminimize();
     let _ = window.show();
+    let _ = window.unminimize();
     let _ = window.set_focus();
 }
 

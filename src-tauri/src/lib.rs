@@ -745,16 +745,28 @@ fn show_main_window(app: &AppHandle) {
         prev
     };
 
-    show_window_reliable(&window);
-
-    if was_minimized {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_window_reliable(&window);
+        let visible_after = is_window_really_visible(&window);
         let scale = window.scale_factor().unwrap_or(1.0);
         let height = window
             .inner_size()
+            .ok()
+            .filter(|s| s.width > 0 && s.height > 0)
             .map(|s| s.to_logical::<f64>(scale).height)
             .unwrap_or(INITIAL_HEIGHT);
-        on_window_restored(app, height);
-    }
+        log_info(format!(
+            "show_main_window (was_minimized={was_minimized}, visible_after={visible_after}, height={height:.0})"
+        ));
+
+        if was_minimized {
+            let restore_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                on_window_restored(&restore_handle, height);
+            });
+        }
+    });
 }
 
 fn hide_main_window_to_tray(app: &AppHandle) {
@@ -2016,8 +2028,12 @@ fn handle_window_resize(
         ResizeAction::Ignore => {}
         ResizeAction::Minimize => {
             if minimize_to_tray {
-                let _ = window.hide();
+                hide_window_reliable(window);
             }
+            log_info(format!(
+                "Resize -> Minimize (minimize_to_tray={minimize_to_tray}, os_visible_after={})",
+                is_window_really_visible(window)
+            ));
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 on_window_minimized(&handle, false);
