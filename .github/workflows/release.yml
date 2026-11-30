@@ -62,7 +62,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $tagNotes = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()
+          git fetch --tags --force 2>$null | Out-Null
+          $objType = (git for-each-ref "refs/tags/$tag" --format="%(objecttype)" | Out-String).Trim()
+          $tagNotes = ""
+          if ($objType -eq "tag") {
+            $tagNotes = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()
+          }
           if ([string]::IsNullOrWhiteSpace($tagNotes)) {
             $prevTag = (git describe --tags --abbrev=0 "$tag^" 2>$null | Out-String).Trim()
             if ($prevTag) {
