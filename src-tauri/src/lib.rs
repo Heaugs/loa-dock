@@ -30,9 +30,10 @@ use crate::{
     },
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
-        attach_shortcut_hook, copy_text_to_clipboard, open_folder_in_file_manager,
-        open_in_system_browser, perform_webview_navigation, resume_webview,
-        set_keep_alive_low_memory, suspend_webview, trim_process_working_set, NavAction,
+        attach_shortcut_hook, copy_text_to_clipboard, hide_window_reliable,
+        is_window_really_visible, open_folder_in_file_manager, open_in_system_browser,
+        perform_webview_navigation, resume_webview, set_keep_alive_low_memory,
+        show_window_reliable, suspend_webview, trim_process_working_set, NavAction,
         ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
@@ -681,7 +682,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
 
     if hide_to_tray {
         if let Some(window) = app.get_window("main") {
-            let _ = window.hide();
+            hide_window_reliable(&window);
         }
     }
 
@@ -744,9 +745,7 @@ fn show_main_window(app: &AppHandle) {
         prev
     };
 
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    show_window_reliable(&window);
 
     if was_minimized {
         let scale = window.scale_factor().unwrap_or(1.0);
@@ -759,6 +758,9 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn hide_main_window_to_tray(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        hide_window_reliable(&window);
+    }
     let should_minimize = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
@@ -770,9 +772,7 @@ fn hide_main_window_to_tray(app: &AppHandle) {
         }
     };
     if should_minimize {
-        on_window_minimized(app, true);
-    } else if let Some(window) = app.get_window("main") {
-        let _ = window.hide();
+        on_window_minimized(app, false);
     }
 }
 
@@ -784,8 +784,7 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
                 let min = lock_state(&shared).minimized;
                 min || app
                     .get_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .is_some_and(|v| !v)
+                    .is_some_and(|w| !is_window_really_visible(&w))
             };
             if is_hidden_or_min {
                 show_main_window(app);
@@ -1994,7 +1993,7 @@ fn handle_window_resize(
     physical_size: PhysicalSize<u32>,
     scale: f64,
 ) {
-    let is_visible = window.is_visible().unwrap_or(false);
+    let is_visible = is_window_really_visible(window);
 
     let (action, minimize_to_tray) = {
         let shared = app.state::<SharedState>();
@@ -2075,9 +2074,10 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
         return;
     }
 
-    let Some(_instance_guard) = acquire_single_instance(branding.mutex_name, branding.name) else {
+    let Some(instance_guard) = acquire_single_instance(branding.mutex_name, branding.name) else {
         return;
     };
+    let wake_listener = instance_guard.take_wake_listener();
 
     tauri::Builder::default()
         .register_uri_scheme_protocol("appicon", |ctx, request| {
@@ -2273,6 +2273,13 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 handle_tray_action,
             );
 
+            if let Some(listener) = wake_listener {
+                listener.start(app.handle().clone(), |handle| {
+                    log_info("Woken by second instance launch");
+                    show_main_window(handle);
+                });
+            }
+
             let menu_app_handle = app.handle().clone();
             window.on_menu_event(move |_win, event| {
                 let parsed = {
@@ -2380,9 +2387,13 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                             lock_state(&shared).window_bounds = Some(bounds);
                         }
                         api.prevent_close();
-                        // Hide the OS window synchronously BEFORE suspending child webviews so the
-                        // user never sees a blank white window and can't spam-click Close.
-                        let _ = win_handle.hide();
+                        // Hide the OS window synchronously BEFORE suspending child webviews,
+                        // enforcing Win32 SW_HIDE even if tao's cached visibility flag drifted.
+                        hide_window_reliable(&win_handle);
+                        log_info(format!(
+                            "CloseRequested -> hid to tray (should_minimize={should_minimize}, os_visible_after={})",
+                            is_window_really_visible(&win_handle)
+                        ));
                         if should_minimize {
                             let handle = app_handle.clone();
                             tauri::async_runtime::spawn(async move {

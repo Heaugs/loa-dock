@@ -3,7 +3,12 @@ use crate::{
     security::is_safe_external_browser_url,
 };
 use std::path::Path;
-use tauri::{AppHandle, Url, Webview};
+#[cfg(windows)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tauri::{AppHandle, Url, Webview, Window};
 
 #[cfg(windows)]
 use webview2_com::{
@@ -40,18 +45,125 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-pub struct SingleInstanceGuard(*mut std::ffi::c_void);
+struct SendHandle(*mut std::ffi::c_void);
+#[cfg(windows)]
+unsafe impl Send for SendHandle {}
+
+#[cfg(windows)]
+pub struct SingleInstanceGuard {
+    mutex: *mut std::ffi::c_void,
+    wake_event: *mut std::ffi::c_void,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+pub struct SingleInstanceWake {
+    event: SendHandle,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl SingleInstanceWake {
+    pub fn start<F>(self, app: AppHandle, on_wake: F)
+    where
+        F: Fn(&AppHandle) + Send + Sync + 'static,
+    {
+        if self.event.0.is_null() {
+            return;
+        }
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(h_handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(hobject: *mut std::ffi::c_void) -> i32;
+        }
+
+        let cb = Arc::new(on_wake);
+        std::thread::spawn(move || {
+            let h = self.event;
+            let stop = self.stop;
+            loop {
+                let res = unsafe { WaitForSingleObject(h.0, INFINITE) };
+                if stop.load(Ordering::Acquire) || res != WAIT_OBJECT_0 {
+                    break;
+                }
+                let app_clone = app.clone();
+                let cb_clone = Arc::clone(&cb);
+                tauri::async_runtime::spawn(async move {
+                    cb_clone(&app_clone);
+                });
+            }
+            unsafe {
+                let _ = CloseHandle(h.0);
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    pub fn take_wake_listener(&self) -> Option<SingleInstanceWake> {
+        if self.wake_event.is_null() {
+            return None;
+        }
+        const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DuplicateHandle(
+                h_source_process: *mut std::ffi::c_void,
+                h_source_handle: *mut std::ffi::c_void,
+                h_target_process: *mut std::ffi::c_void,
+                lp_target_handle: *mut *mut std::ffi::c_void,
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_options: u32,
+            ) -> i32;
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        }
+
+        let mut dup: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            let proc = GetCurrentProcess();
+            DuplicateHandle(
+                proc,
+                self.wake_event,
+                proc,
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) != 0
+        };
+        if !ok || dup.is_null() {
+            return None;
+        }
+        Some(SingleInstanceWake {
+            event: SendHandle(dup),
+            stop: Arc::clone(&self.stop),
+        })
+    }
+}
 
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
         extern "system" {
+            fn SetEvent(h_event: *mut std::ffi::c_void) -> i32;
             fn CloseHandle(hobject: *mut std::ffi::c_void) -> i32;
         }
-        if !self.0.is_null() {
+        self.stop.store(true, Ordering::Release);
+        if !self.wake_event.is_null() {
             unsafe {
-                let _ = CloseHandle(self.0);
+                let _ = SetEvent(self.wake_event);
+                let _ = CloseHandle(self.wake_event);
+            }
+        }
+        if !self.mutex.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.mutex);
             }
         }
     }
@@ -60,11 +172,33 @@ impl Drop for SingleInstanceGuard {
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;
 
+#[cfg(not(windows))]
+pub struct SingleInstanceWake;
+
+#[cfg(not(windows))]
+impl SingleInstanceWake {
+    pub fn start<F>(self, _app: AppHandle, _on_wake: F)
+    where
+        F: Fn(&AppHandle) + Send + Sync + 'static,
+    {
+    }
+}
+
+#[cfg(not(windows))]
+impl SingleInstanceGuard {
+    pub fn take_wake_listener(&self) -> Option<SingleInstanceWake> {
+        None
+    }
+}
+
+fn wake_event_name(mutex_name: &str) -> String {
+    format!("{mutex_name}_WakeEvent")
+}
+
 #[cfg(windows)]
-pub fn acquire_single_instance(mutex_name: &str, window_title: &str) -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(mutex_name: &str, _window_title: &str) -> Option<SingleInstanceGuard> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
-    const SW_SHOW: i32 = 5;
-    const SW_RESTORE: i32 = 9;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -73,42 +207,135 @@ pub fn acquire_single_instance(mutex_name: &str, window_title: &str) -> Option<S
             binitialowner: i32,
             lpname: *const u16,
         ) -> *mut std::ffi::c_void;
+        fn CreateEventW(
+            lp_event_attributes: *mut std::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn SetEvent(h_event: *mut std::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
         fn CloseHandle(hobject: *mut std::ffi::c_void) -> i32;
     }
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowW(lpclassname: *const u16, lpwindowname: *const u16) -> *mut std::ffi::c_void;
-        fn ShowWindow(hwnd: *mut std::ffi::c_void, ncmdshow: i32) -> i32;
-        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
-    }
-
     let name = to_wide_null(mutex_name);
+    let wake_name = to_wide_null(&wake_event_name(mutex_name));
     unsafe {
         let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         if handle.is_null() {
-            return Some(SingleInstanceGuard(std::ptr::null_mut()));
+            return Some(SingleInstanceGuard {
+                mutex: std::ptr::null_mut(),
+                wake_event: std::ptr::null_mut(),
+                stop: Arc::new(AtomicBool::new(false)),
+            });
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let title = to_wide_null(window_title);
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if !hwnd.is_null() {
-                // Works even when hidden in system tray.
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+            // Wake the primary instance via a named Win32 event so Tauri/tao shows the window
+            // cleanly and never desyncs tao's cached WindowFlags::VISIBLE state.
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wake_name.as_ptr());
+            if !ev.is_null() {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
             }
             let _ = CloseHandle(handle);
             return None;
         }
-        Some(SingleInstanceGuard(handle))
+        let wake_event = CreateEventW(std::ptr::null_mut(), 0, 0, wake_name.as_ptr());
+        Some(SingleInstanceGuard {
+            mutex: handle,
+            wake_event,
+            stop: Arc::new(AtomicBool::new(false)),
+        })
     }
 }
 
 #[cfg(not(windows))]
 pub fn acquire_single_instance(_mutex_name: &str, _window_title: &str) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
+}
+
+#[cfg(windows)]
+pub fn is_window_really_visible(window: &Window) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe { IsWindowVisible(hwnd.0) != 0 }
+    } else {
+        window.is_visible().unwrap_or(false)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_really_visible(window: &Window) -> bool {
+    window.is_visible().unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub fn hide_window_reliable(window: &Window) {
+    const SW_HIDE: i32 = 0;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, ncmdshow: i32) -> i32;
+    }
+
+    let _ = window.hide();
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            if IsWindowVisible(hwnd.0) != 0 {
+                let _ = ShowWindow(hwnd.0, SW_HIDE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_window_reliable(window: &Window) {
+    let _ = window.hide();
+}
+
+#[cfg(windows)]
+pub fn show_window_reliable(window: &Window) {
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+        fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, ncmdshow: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let _ = window.unminimize();
+    let _ = window.show();
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            if IsWindowVisible(hwnd.0) == 0 {
+                let _ = ShowWindow(hwnd.0, SW_SHOW);
+            }
+            if IsIconic(hwnd.0) != 0 {
+                let _ = ShowWindow(hwnd.0, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd.0);
+        }
+    }
+    let _ = window.set_focus();
+}
+
+#[cfg(not(windows))]
+pub fn show_window_reliable(window: &Window) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 #[cfg(windows)]
