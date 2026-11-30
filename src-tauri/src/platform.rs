@@ -8,11 +8,21 @@ use tauri::{AppHandle, Url, Webview};
 #[cfg(windows)]
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
+        ICoreWebView2ProcessFailedEventArgs2, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     },
-    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler, TrySuspendCompletedHandler,
+    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler, ProcessFailedEventHandler,
+    TrySuspendCompletedHandler,
 };
 #[cfg(windows)]
 use windows_core::{Interface, BOOL};
@@ -51,7 +61,7 @@ impl Drop for SingleInstanceGuard {
 pub struct SingleInstanceGuard;
 
 #[cfg(windows)]
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(mutex_name: &str, window_title: &str) -> Option<SingleInstanceGuard> {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
@@ -74,14 +84,14 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
     }
 
-    let name = to_wide_null("Local\\ArkesiaDualWebViewSingleInstance");
+    let name = to_wide_null(mutex_name);
     unsafe {
         let handle = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         if handle.is_null() {
             return Some(SingleInstanceGuard(std::ptr::null_mut()));
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let title = to_wide_null("Arkesia");
+            let title = to_wide_null(window_title);
             let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
             if !hwnd.is_null() {
                 // Works even when hidden in system tray.
@@ -97,7 +107,7 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 }
 
 #[cfg(not(windows))]
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+pub fn acquire_single_instance(_mutex_name: &str, _window_title: &str) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
@@ -361,8 +371,13 @@ pub fn trim_process_working_set() {
 pub fn trim_process_working_set() {}
 
 #[cfg(windows)]
-pub fn attach_shortcut_hook<F>(app: &AppHandle, wv: &Webview, app_count: usize, on_shortcut: F)
-where
+pub fn attach_shortcut_hook<C, F>(
+    app: &AppHandle,
+    wv: &Webview,
+    app_count_fn: C,
+    on_shortcut: F,
+) where
+    C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
     F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
 {
     #[link(name = "user32")]
@@ -375,6 +390,7 @@ where
     const VK_MENU: i32 = 0x12;
 
     let app_handle = app.clone();
+    let count_cb = std::sync::Arc::new(app_count_fn);
     let callback = std::sync::Arc::new(on_shortcut);
     let _ = wv.with_webview(move |pw| unsafe {
         let controller = pw.controller();
@@ -398,6 +414,7 @@ where
             let ctrl = GetKeyState(VK_CONTROL) < 0;
             let alt = GetKeyState(VK_MENU) < 0;
             let shift = GetKeyState(VK_SHIFT) < 0;
+            let app_count = count_cb(&app_handle);
 
             if let Some(action) = resolve_shortcut(app_count, vk, ctrl, alt, shift) {
                 let _ = args.SetHandled(true);
@@ -415,8 +432,13 @@ where
 }
 
 #[cfg(not(windows))]
-pub fn attach_shortcut_hook<F>(_app: &AppHandle, _wv: &Webview, _app_count: usize, _on_shortcut: F)
-where
+pub fn attach_shortcut_hook<C, F>(
+    _app: &AppHandle,
+    _wv: &Webview,
+    _app_count_fn: C,
+    _on_shortcut: F,
+) where
+    C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
     F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
 {
 }
@@ -449,5 +471,110 @@ where
 pub fn attach_history_hook<F>(_app: &AppHandle, _app_id: String, _wv: &Webview, _on_history: F)
 where
     F: Fn(&AppHandle, &str, bool, bool) + Send + Sync + 'static,
+{
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessFailedReport {
+    pub kind_name: String,
+    pub reason: Option<i32>,
+    pub exit_code: Option<i32>,
+    pub is_browser_process: bool,
+    pub is_render_process: bool,
+}
+
+#[cfg(windows)]
+fn describe_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> (&'static str, bool, bool) {
+    match kind {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            ("BrowserProcessExited", true, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            ("RenderProcessExited", false, true)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            ("RenderProcessUnresponsive", false, true)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+            ("FrameRenderProcessExited", false, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
+            ("UtilityProcessExited", false, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED => {
+            ("SandboxHelperProcessExited", false, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => {
+            ("GpuProcessExited", false, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED => {
+            ("PpapiPluginProcessExited", false, false)
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED => {
+            ("PpapiBrokerProcessExited", false, false)
+        }
+        _ => ("UnknownProcessExited", false, false),
+    }
+}
+
+#[cfg(windows)]
+pub fn attach_process_failed_hook<F>(app: &AppHandle, target_id: String, wv: &Webview, on_failed: F)
+where
+    F: Fn(&AppHandle, &str, ProcessFailedReport) + Send + Sync + 'static,
+{
+    let app_handle = app.clone();
+    let callback = std::sync::Arc::new(on_failed);
+    let _ = wv.with_webview(move |pw| unsafe {
+        if let Ok(core) = pw.controller().CoreWebView2() {
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = Default::default();
+                let _ = args.ProcessFailedKind(&mut kind);
+                let (kind_name, is_browser_process, is_render_process) =
+                    describe_process_failed_kind(kind);
+
+                let (reason, exit_code) = if let Ok(args2) =
+                    args.cast::<ICoreWebView2ProcessFailedEventArgs2>()
+                {
+                    let mut r = Default::default();
+                    let r_val = args2.Reason(&mut r).ok().map(|()| r.0);
+                    let mut code = 0i32;
+                    let c_val = args2.ExitCode(&mut code).ok().map(|()| code);
+                    (r_val, c_val)
+                } else {
+                    (None, None)
+                };
+
+                let report = ProcessFailedReport {
+                    kind_name: kind_name.to_string(),
+                    reason,
+                    exit_code,
+                    is_browser_process,
+                    is_render_process,
+                };
+                let handle = app_handle.clone();
+                let id = target_id.clone();
+                let cb = callback.clone();
+                tauri::async_runtime::spawn(async move {
+                    cb(&handle, &id, report);
+                });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            let _ = core.add_ProcessFailed(&handler, &mut token);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn attach_process_failed_hook<F>(
+    _app: &AppHandle,
+    _target_id: String,
+    _wv: &Webview,
+    _on_failed: F,
+) where
+    F: Fn(&AppHandle, &str, ProcessFailedReport) + Send + Sync + 'static,
 {
 }

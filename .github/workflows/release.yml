@@ -42,6 +42,8 @@ jobs:
       - name: Build LOA Dock release binary
         shell: pwsh
         working-directory: src-tauri
+        env:
+          LOA_DOCK_VERSION: ${{ github.ref_name }}
         run: cargo build --release --bin loa-dock
 
       - name: Prepare release assets

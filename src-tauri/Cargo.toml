@@ -1,11 +1,19 @@
 [package]
 name = "arkesia"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 [lib]
 name = "dual_webview_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "arkesia"
+path = "src/main.rs"
+
+[[bin]]
+name = "loa-dock"
+path = "src/bin/loa_dock.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -70,11 +70,48 @@ pub enum ContextMenuAction {
     OpenBrowser,
     HibernateNow,
     ToggleKeepAlive,
+    MoveUp,
+    MoveDown,
+    EditApp,
+    RemoveApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeAction {
+    Ignore,
+    Minimize,
+    Restore,
+    Layout,
+}
+
+pub fn classify_window_resize(
+    is_visible: bool,
+    physical_w: u32,
+    physical_h: u32,
+    is_minimized: bool,
+) -> ResizeAction {
+    if !is_visible {
+        return ResizeAction::Ignore;
+    }
+    if physical_w == 0 || physical_h == 0 {
+        if is_minimized {
+            ResizeAction::Ignore
+        } else {
+            ResizeAction::Minimize
+        }
+    } else if is_minimized {
+        ResizeAction::Restore
+    } else {
+        ResizeAction::Layout
+    }
 }
 
 pub struct AppState {
+    pub app_name: &'static str,
     pub config: AppConfig,
     pub config_dir: PathBuf,
+    pub editor_open: bool,
+    pub editor_target_id: Option<String>,
     pub active_id: String,
     pub next_gen: u64,
     pub minimized: bool,
@@ -266,6 +303,10 @@ pub fn format_context_menu_id(action: ContextMenuAction, app_id: &str) -> String
         ContextMenuAction::OpenBrowser => "open-browser",
         ContextMenuAction::HibernateNow => "hibernate",
         ContextMenuAction::ToggleKeepAlive => "toggle-keep-alive",
+        ContextMenuAction::MoveUp => "move-up",
+        ContextMenuAction::MoveDown => "move-down",
+        ContextMenuAction::EditApp => "edit",
+        ContextMenuAction::RemoveApp => "remove",
     };
     format!("ctx:{verb}:{app_id}")
 }
@@ -288,6 +329,10 @@ pub fn parse_context_menu_id(
         "open-browser" => ContextMenuAction::OpenBrowser,
         "hibernate" => ContextMenuAction::HibernateNow,
         "toggle-keep-alive" => ContextMenuAction::ToggleKeepAlive,
+        "move-up" => ContextMenuAction::MoveUp,
+        "move-down" => ContextMenuAction::MoveDown,
+        "edit" => ContextMenuAction::EditApp,
+        "remove" => ContextMenuAction::RemoveApp,
         _ => return None,
     };
     Some((action, entry.id.clone()))
@@ -303,8 +348,11 @@ mod tests {
         let config = default_config();
         let keep_alive_ids = keep_alive_ids_from_apps(&config.apps);
         AppState {
+            app_name: "Arkesia",
             config,
             config_dir: PathBuf::new(),
+            editor_open: false,
+            editor_target_id: None,
             active_id: active_id.to_string(),
             next_gen: 3,
             minimized: false,
@@ -355,20 +403,14 @@ mod tests {
     fn startup_plan_respects_persisted_active_app_and_spawns_keep_alive_hidden() {
         let apps = default_config().apps;
 
+        // With neria first by default, cold start opens neria directly (no duplicate hidden tab)
         assert_eq!(
             plan_startup_tabs(&apps, None),
-            vec![
-                StartupTabSpec {
-                    id: "lostark-bible".to_string(),
-                    url: "https://lostark.bible/".to_string(),
-                    visible: true,
-                },
-                StartupTabSpec {
-                    id: "neria".to_string(),
-                    url: "https://neria.lol/".to_string(),
-                    visible: false,
-                },
-            ]
+            vec![StartupTabSpec {
+                id: "neria".to_string(),
+                url: "https://neria.lol/".to_string(),
+                visible: true,
+            }]
         );
 
         // Persisted last active app is maxroll -> maxroll visible, neria hidden
@@ -494,11 +536,11 @@ mod tests {
     #[test]
     fn tab_cycling_wraps_forward_and_backward() {
         let apps = default_config().apps;
-        assert_eq!(next_tab_id(&apps, "lostark-bible", true).as_deref(), Some("neria"));
-        assert_eq!(next_tab_id(&apps, "bid-calc", true).as_deref(), Some("lostark-bible"));
-        assert_eq!(next_tab_id(&apps, "lostark-bible", false).as_deref(), Some("bid-calc"));
-        assert_eq!(next_tab_id(&apps, "neria", false).as_deref(), Some("lostark-bible"));
-        assert_eq!(next_tab_id(&apps, "unknown-id", true).as_deref(), Some("lostark-bible"));
+        assert_eq!(next_tab_id(&apps, "neria", true).as_deref(), Some("lostark-bible"));
+        assert_eq!(next_tab_id(&apps, "bid-calc", true).as_deref(), Some("neria"));
+        assert_eq!(next_tab_id(&apps, "neria", false).as_deref(), Some("bid-calc"));
+        assert_eq!(next_tab_id(&apps, "lostark-bible", false).as_deref(), Some("neria"));
+        assert_eq!(next_tab_id(&apps, "unknown-id", true).as_deref(), Some("neria"));
     }
 
     #[test]
@@ -515,6 +557,19 @@ mod tests {
             parse_context_menu_id(&apps, &toggle),
             Some((ContextMenuAction::ToggleKeepAlive, "maxroll".to_string()))
         );
+
+        for action in [
+            ContextMenuAction::MoveUp,
+            ContextMenuAction::MoveDown,
+            ContextMenuAction::EditApp,
+            ContextMenuAction::RemoveApp,
+        ] {
+            let encoded = format_context_menu_id(action, "maxroll");
+            assert_eq!(
+                parse_context_menu_id(&apps, &encoded),
+                Some((action, "maxroll".to_string()))
+            );
+        }
 
         assert_eq!(parse_context_menu_id(&apps, "ctx:reload:evil-app"), None);
         assert_eq!(parse_context_menu_id(&apps, "ctx:unknown:neria"), None);
@@ -535,6 +590,45 @@ mod tests {
         assert_eq!(
             collect_due_hibernations(&st, now),
             vec!["maxroll".to_string()]
+        );
+    }
+
+    #[test]
+    fn resize_classifier_ignores_hidden_window_events_and_prevents_restore_ping_pong() {
+        // Hidden window receiving non-zero WM_SIZE from SetWindowPos(SWP_FRAMECHANGED) must NOT restore!
+        assert_eq!(
+            classify_window_resize(false, 1400, 900, true),
+            ResizeAction::Ignore
+        );
+        assert_eq!(
+            classify_window_resize(false, 1400, 900, false),
+            ResizeAction::Ignore
+        );
+        assert_eq!(
+            classify_window_resize(false, 0, 0, true),
+            ResizeAction::Ignore
+        );
+
+        // Visible window minimizing to 0x0 triggers Minimize once
+        assert_eq!(
+            classify_window_resize(true, 0, 0, false),
+            ResizeAction::Minimize
+        );
+        assert_eq!(
+            classify_window_resize(true, 0, 0, true),
+            ResizeAction::Ignore
+        );
+
+        // Visible window restoring from minimized state triggers Restore
+        assert_eq!(
+            classify_window_resize(true, 1400, 900, true),
+            ResizeAction::Restore
+        );
+
+        // Normal visible resize triggers Layout
+        assert_eq!(
+            classify_window_resize(true, 1280, 720, false),
+            ResizeAction::Layout
         );
     }
 }

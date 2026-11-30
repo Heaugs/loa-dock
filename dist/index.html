@@ -7,7 +7,7 @@
   <script src="sidebar.js" defer></script>
 </head>
 <body>
-  <nav class="rail" aria-label="Arkesia app navigation">
+  <nav class="rail" aria-label="App navigation">
     <div class="nav-controls" role="group" aria-label="History navigation">
       <button
         id="back-btn"
@@ -41,18 +41,46 @@
 
     <div class="divider" role="separator" aria-orientation="horizontal"></div>
 
-    <button
-      id="reload-btn"
-      type="button"
-      class="action-btn"
-      title="Reload active app (F5 or Ctrl+R)"
-      aria-label="Reload active app"
-    >
-      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M16.25 10a6.25 6.25 0 1 1-1.63-4.22" />
-        <path d="M16.25 3.75v3.5h-3.5" />
-      </svg>
-    </button>
+    <div class="rail-actions" role="group" aria-label="App actions">
+      <button
+        id="add-app-btn"
+        type="button"
+        class="action-btn"
+        title="Add website"
+        aria-label="Add website"
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 4.5v11M4.5 10h11" />
+        </svg>
+      </button>
+
+      <button
+        id="reload-btn"
+        type="button"
+        class="action-btn"
+        title="Reload active app (F5 or Ctrl+R)"
+        aria-label="Reload active app"
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M16.25 10a6.25 6.25 0 1 1-1.63-4.22" />
+          <path d="M16.25 3.75v3.5h-3.5" />
+        </svg>
+      </button>
+
+      <button
+        id="update-btn"
+        type="button"
+        class="action-btn update-btn"
+        title="Check for updates"
+        aria-label="Check for updates"
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10 3.75v8.5" />
+          <path d="M6.75 9.25 10 12.5l3.25-3.25" />
+          <path d="M4.5 14.5v1a1.25 1.25 0 0 0 1.25 1.25h8.5a1.25 1.25 0 0 0 1.25-1.25v-1" />
+        </svg>
+      </button>
+    </div>
 
     <div id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   </nav>

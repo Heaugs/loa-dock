@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Add Website</title>
+    <link rel="stylesheet" href="editor.css" />
+  </head>
+  <body>
+    <div id="backdrop" class="backdrop">
+      <div
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="editor-title"
+      >
+        <header class="modal-header">
+          <h1 id="editor-title">Add Website</h1>
+          <button
+            type="button"
+            id="close-btn"
+            class="icon-close-btn"
+            aria-label="Close"
+            title="Close (Esc)"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path
+                d="M4 4l8 8M12 4l-8 8"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </header>
+
+        <form id="editor-form" novalidate>
+          <div class="url-row">
+            <button
+              type="button"
+              id="icon-dropzone"
+              class="icon-preview"
+              title="Click or drop a PNG/JPEG to set a custom icon"
+              aria-label="Website icon preview. Click or drop a PNG or JPEG image to upload a custom icon."
+            >
+              <img id="icon-img" alt="" hidden />
+              <span id="icon-initials" class="icon-initials">?</span>
+              <span class="icon-hover-badge" aria-hidden="true">
+                <svg viewBox="0 0 16 16">
+                  <path
+                    d="M8 3v10M3 8h10"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </span>
+            </button>
+
+            <div class="url-field">
+              <label for="url-input">Website URL</label>
+              <input
+                id="url-input"
+                type="url"
+                placeholder="https://example.com"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+            </div>
+          </div>
+
+          <input
+            id="icon-file-input"
+            type="file"
+            accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+            hidden
+          />
+
+          <div class="icon-bar">
+            <span id="icon-status" class="icon-status" aria-live="polite"
+              >Fetches icon directly from site</span
+            >
+            <div class="icon-links">
+              <button type="button" id="fetch-icon-btn" class="link-btn">
+                Fetch
+              </button>
+              <button type="button" id="upload-icon-btn" class="link-btn">
+                Upload PNG/JPG
+              </button>
+              <button
+                type="button"
+                id="clear-icon-btn"
+                class="link-btn"
+                hidden
+              >
+                Initials
+              </button>
+            </div>
+          </div>
+
+          <details id="customize-details" class="customize-details">
+            <summary>Customize name &amp; options</summary>
+            <div class="customize-body">
+              <div class="field">
+                <label for="name-input"
+                  >Display name <span class="muted">(optional)</span></label
+                >
+                <input
+                  id="name-input"
+                  type="text"
+                  maxlength="40"
+                  placeholder="Auto-filled from URL"
+                  autocomplete="off"
+                />
+              </div>
+
+              <label class="checkbox-field">
+                <input id="keep-alive-input" type="checkbox" />
+                <span>Keep alive in background</span>
+              </label>
+
+              <div class="secondary-actions">
+                <button
+                  type="button"
+                  id="delete-btn"
+                  class="link-btn link-danger"
+                  hidden
+                >
+                  Remove website
+                </button>
+                <button
+                  type="button"
+                  id="reset-defaults-btn"
+                  class="link-btn"
+                >
+                  Reset defaults
+                </button>
+              </div>
+            </div>
+          </details>
+
+          <p id="form-error" class="form-error" role="alert" hidden></p>
+
+          <div class="modal-footer">
+            <button type="button" id="cancel-btn" class="btn btn-secondary">
+              Cancel
+            </button>
+            <button type="submit" id="save-btn" class="btn btn-primary">
+              Add Website
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script src="editor.js"></script>
+  </body>
+</html>

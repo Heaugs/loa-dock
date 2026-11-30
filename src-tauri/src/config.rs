@@ -128,18 +128,18 @@ pub fn default_config() -> AppConfig {
         close_to_tray: true,
         apps: vec![
             AppConfigEntry {
-                id: "lostark-bible".to_string(),
-                name: "Lost Ark Bible".to_string(),
-                url: "https://lostark.bible/".to_string(),
-                icon: "icons/app1.png".to_string(),
-                keep_alive: false,
-            },
-            AppConfigEntry {
                 id: "neria".to_string(),
                 name: "Neria".to_string(),
                 url: "https://neria.lol/".to_string(),
                 icon: "icons/app2.png".to_string(),
                 keep_alive: true,
+            },
+            AppConfigEntry {
+                id: "lostark-bible".to_string(),
+                name: "Lost Ark Bible".to_string(),
+                url: "https://lostark.bible/".to_string(),
+                icon: "icons/app1.png".to_string(),
+                keep_alive: false,
             },
             AppConfigEntry {
                 id: "loa-sim".to_string(),
@@ -188,15 +188,119 @@ fn is_valid_app_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn is_valid_local_icon(icon: &str) -> bool {
-    let Some(filename) = icon.strip_prefix("icons/") else {
+pub fn is_valid_icon_ref(icon: &str) -> bool {
+    let filename = icon
+        .strip_prefix("icons/")
+        .or_else(|| icon.strip_prefix("custom-icons/"));
+    let Some(filename) = filename else {
         return false;
     };
     !filename.is_empty()
+        && filename.len() <= 96
         && !filename.contains("..")
         && filename
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn normalize_user_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Website URL is required.".to_string());
+    }
+    let with_scheme =
+        if trimmed.contains("://") || (trimmed.contains(':') && !trimmed.contains('/')) {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+
+    let url = Url::parse(&with_scheme).map_err(|_| "Enter a valid website URL.".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("Only http:// and https:// websites are allowed.".to_string());
+    }
+    let Some(host) = url.host_str() else {
+        return Err("URL must include a valid domain.".to_string());
+    };
+    if host.is_empty() || !host.contains('.') && host != "localhost" {
+        return Err("Enter a valid domain name.".to_string());
+    }
+    Ok(url)
+}
+
+pub fn slugify_unique_id(name: &str, url: &Url, existing: &[AppConfigEntry]) -> String {
+    let source = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        url.host_str().unwrap_or("site")
+    };
+
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in source.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+        if base.len() >= 36 {
+            break;
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() {
+        "site".to_string()
+    } else {
+        base
+    };
+
+    let existing_ids: HashSet<&str> = existing.iter().map(|a| a.id.as_str()).collect();
+    if !existing_ids.contains(base.as_str()) {
+        return base;
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{base}-{n}");
+        if !existing_ids.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    format!("{base}-custom")
+}
+
+pub fn reorder_apps_in_place(apps: &mut Vec<AppConfigEntry>, ordered_ids: &[String]) -> bool {
+    if apps.len() != ordered_ids.len() {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(ordered_ids.len());
+    for id in ordered_ids {
+        if !seen.insert(id.as_str()) {
+            return false;
+        }
+    }
+    let mut by_id: std::collections::HashMap<String, AppConfigEntry> =
+        apps.iter().cloned().map(|a| (a.id.clone(), a)).collect();
+    let mut reordered = Vec::with_capacity(apps.len());
+    for id in ordered_ids {
+        let Some(entry) = by_id.remove(id) else {
+            return false;
+        };
+        reordered.push(entry);
+    }
+    *apps = reordered;
+    true
+}
+
+pub fn move_app_by_offset(apps: &mut [AppConfigEntry], id: &str, delta: isize) -> Option<usize> {
+    let idx = apps.iter().position(|a| a.id == id)?;
+    let target = idx as isize + delta;
+    if target < 0 || target >= apps.len() as isize || target as usize == idx {
+        return None;
+    }
+    let target = target as usize;
+    apps.swap(idx, target);
+    Some(target)
 }
 
 pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
@@ -219,7 +323,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
         if !seen_ids.insert(id.clone()) {
             continue;
         }
-        let icon = if is_valid_local_icon(entry.icon.trim()) {
+        let icon = if is_valid_icon_ref(entry.icon.trim()) {
             entry.icon.trim().to_string()
         } else {
             String::new()
@@ -352,7 +456,48 @@ mod tests {
         let defaults = default_config();
         assert_eq!(defaults.apps.len(), 7);
         assert!(defaults.close_to_tray);
-        assert!(defaults.apps.iter().any(|a| a.id == "neria" && a.keep_alive));
+        assert_eq!(defaults.apps[0].id, "neria");
+        assert!(defaults.apps[0].keep_alive);
+    }
+
+    #[test]
+    fn reorder_and_move_helpers_validate_permutations_and_clamp_bounds() {
+        let mut apps = default_config().apps;
+        let ids: Vec<String> = apps.iter().map(|a| a.id.clone()).collect();
+
+        // Reverse order is a valid permutation
+        let mut reversed = ids.clone();
+        reversed.reverse();
+        assert!(reorder_apps_in_place(&mut apps, &reversed));
+        assert_eq!(apps[0].id, "bid-calc");
+        assert_eq!(apps.last().unwrap().id, "neria");
+
+        // Duplicate or unknown IDs must be rejected without mutating
+        assert!(!reorder_apps_in_place(&mut apps, &["neria".to_string()]));
+        let mut bad = reversed.clone();
+        bad[0] = "unknown-id".to_string();
+        assert!(!reorder_apps_in_place(&mut apps, &bad));
+
+        // Move up/down clamps cleanly at bounds
+        assert_eq!(move_app_by_offset(&mut apps, "bid-calc", -1), None);
+        assert_eq!(move_app_by_offset(&mut apps, "bid-calc", 1), Some(1));
+        assert_eq!(apps[1].id, "bid-calc");
+    }
+
+    #[test]
+    fn normalize_url_and_slugify_handle_bare_domains_and_dedupe() {
+        assert_eq!(
+            normalize_user_url("youtube.com/watch?v=1").unwrap().as_str(),
+            "https://youtube.com/watch?v=1"
+        );
+        assert!(normalize_user_url("javascript:alert(1)").is_err());
+        assert!(normalize_user_url("file:///C:/Windows/win.ini").is_err());
+
+        let existing = default_config().apps;
+        let url = normalize_user_url("https://neria.lol/custom").unwrap();
+        let slug = slugify_unique_id("Neria", &url, &existing);
+        assert_ne!(slug, "neria");
+        assert!(slug.starts_with("neria-"));
     }
 
     #[test]

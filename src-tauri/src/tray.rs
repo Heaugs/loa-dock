@@ -12,6 +12,8 @@ pub enum TrayAction {
     ToggleMinimizeToTray,
     ToggleCloseToTray,
     OpenConfigFolder,
+    OpenLogsFolder,
+    CheckForUpdates,
     Quit,
 }
 
@@ -22,6 +24,8 @@ pub fn format_tray_menu_id(action: &TrayAction) -> String {
         TrayAction::ToggleMinimizeToTray => "tray:toggle-minimize".to_string(),
         TrayAction::ToggleCloseToTray => "tray:toggle-close".to_string(),
         TrayAction::OpenConfigFolder => "tray:open-config".to_string(),
+        TrayAction::OpenLogsFolder => "tray:open-logs".to_string(),
+        TrayAction::CheckForUpdates => "tray:check-updates".to_string(),
         TrayAction::Quit => "tray:quit".to_string(),
     }
 }
@@ -32,6 +36,8 @@ pub fn parse_tray_menu_id(apps: &[AppConfigEntry], raw: &str) -> Option<TrayActi
         "tray:toggle-minimize" => Some(TrayAction::ToggleMinimizeToTray),
         "tray:toggle-close" => Some(TrayAction::ToggleCloseToTray),
         "tray:open-config" => Some(TrayAction::OpenConfigFolder),
+        "tray:open-logs" => Some(TrayAction::OpenLogsFolder),
+        "tray:check-updates" => Some(TrayAction::CheckForUpdates),
         "tray:quit" => Some(TrayAction::Quit),
         _ => {
             let app_id = raw.strip_prefix("tray:app:")?;
@@ -42,21 +48,20 @@ pub fn parse_tray_menu_id(apps: &[AppConfigEntry], raw: &str) -> Option<TrayActi
     }
 }
 
-pub fn setup_tray<F>(
+pub fn build_tray_menu(
     app: &AppHandle,
+    app_name: &str,
     apps: &[AppConfigEntry],
     minimize_to_tray: bool,
     close_to_tray: bool,
-    on_action: F,
-) -> tauri::Result<()>
-where
-    F: Fn(&AppHandle, TrayAction) + Send + Sync + 'static,
-{
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let mut menu_builder = MenuBuilder::new(app);
 
-    let toggle_item =
-        MenuItemBuilder::with_id(format_tray_menu_id(&TrayAction::ToggleWindow), "Show / Hide Arkesia")
-            .build(app)?;
+    let toggle_item = MenuItemBuilder::with_id(
+        format_tray_menu_id(&TrayAction::ToggleWindow),
+        format!("Show / Hide {app_name}"),
+    )
+    .build(app)?;
     menu_builder = menu_builder.item(&toggle_item).separator();
 
     for entry in apps {
@@ -93,30 +98,77 @@ where
     )
     .build(app)?;
 
-    let quit_item =
-        MenuItemBuilder::with_id(format_tray_menu_id(&TrayAction::Quit), "Quit Arkesia")
-            .build(app)?;
+    let logs_item = MenuItemBuilder::with_id(
+        format_tray_menu_id(&TrayAction::OpenLogsFolder),
+        "Open crash logs",
+    )
+    .build(app)?;
 
-    let menu = menu_builder
+    let updates_item = MenuItemBuilder::with_id(
+        format_tray_menu_id(&TrayAction::CheckForUpdates),
+        "Check for updates",
+    )
+    .build(app)?;
+
+    let quit_item = MenuItemBuilder::with_id(
+        format_tray_menu_id(&TrayAction::Quit),
+        format!("Quit {app_name}"),
+    )
+    .build(app)?;
+
+    menu_builder
         .separator()
         .item(&minimize_item)
         .item(&close_item)
         .item(&config_item)
+        .item(&logs_item)
+        .item(&updates_item)
         .separator()
         .item(&quit_item)
-        .build()?;
+        .build()
+}
+
+pub fn refresh_tray_menu(
+    app: &AppHandle,
+    app_name: &str,
+    apps: &[AppConfigEntry],
+    minimize_to_tray: bool,
+    close_to_tray: bool,
+) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        if let Ok(menu) = build_tray_menu(app, app_name, apps, minimize_to_tray, close_to_tray) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
+pub fn setup_tray<G, F>(
+    app: &AppHandle,
+    app_name: &str,
+    apps: &[AppConfigEntry],
+    minimize_to_tray: bool,
+    close_to_tray: bool,
+    get_apps: G,
+    on_action: F,
+) -> tauri::Result<()>
+where
+    G: Fn(&AppHandle) -> Vec<AppConfigEntry> + Send + Sync + 'static,
+    F: Fn(&AppHandle, TrayAction) + Send + Sync + 'static,
+{
+    let menu = build_tray_menu(app, app_name, apps, minimize_to_tray, close_to_tray)?;
 
     let action_cb = std::sync::Arc::new(on_action);
-    let apps_for_menu = apps.to_vec();
+    let get_apps_cb = std::sync::Arc::new(get_apps);
     let menu_cb = action_cb.clone();
     let click_cb = action_cb;
 
     let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Arkesia")
+        .tooltip(app_name)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
-            if let Some(action) = parse_tray_menu_id(&apps_for_menu, event.id().as_ref()) {
+            let current_apps = get_apps_cb(app_handle);
+            if let Some(action) = parse_tray_menu_id(&current_apps, event.id().as_ref()) {
                 let handle = app_handle.clone();
                 let cb = menu_cb.clone();
                 tauri::async_runtime::spawn(async move {
@@ -178,6 +230,14 @@ mod tests {
         assert_eq!(
             parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::OpenConfigFolder)),
             Some(TrayAction::OpenConfigFolder)
+        );
+        assert_eq!(
+            parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::OpenLogsFolder)),
+            Some(TrayAction::OpenLogsFolder)
+        );
+        assert_eq!(
+            parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::CheckForUpdates)),
+            Some(TrayAction::CheckForUpdates)
         );
         assert_eq!(
             parse_tray_menu_id(&apps, &format_tray_menu_id(&TrayAction::Quit)),
