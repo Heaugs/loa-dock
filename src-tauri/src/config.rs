@@ -495,6 +495,32 @@ mod tests {
     }
 
     #[test]
+    fn qa_captured_bounds_without_previous_never_persists_maximized_frame() {
+        let maximized_frame = WindowBounds {
+            x: -8,
+            y: -8,
+            width: 1920,
+            height: 1040,
+            maximized: true,
+        };
+        assert_eq!(WindowBounds::captured(None, Some(maximized_frame), true), None);
+        assert_eq!(WindowBounds::captured(None, None, true), None);
+
+        // Negative-Y monitor above primary (e.g. stacked display at 2.0 scale)
+        let above = tauri::PhysicalPosition::new(0, -2160);
+        let uhd = tauri::PhysicalSize::new(3840, 2160);
+        let on_upper = WindowBounds {
+            x: 100,
+            y: -900,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert!(on_upper.intersects_monitor(above, uhd, 2.0));
+        assert!(!on_upper.intersects_monitor(tauri::PhysicalPosition::new(0, 0), uhd, 2.0));
+    }
+
+    #[test]
     fn config_validation_accepts_valid_entries_and_filters_unsafe_ones() {
         let raw = r#"{
             "version": 1,

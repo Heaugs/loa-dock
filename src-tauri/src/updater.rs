@@ -868,6 +868,32 @@ mod tests {
     }
 
     #[test]
+    fn qa_parse_sha256sums_rejects_truncated_overlong_nonhex_and_spoofed_names() {
+        let valid_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let valid_lower = valid_upper.to_ascii_lowercase();
+        let short_63 = &valid_lower[..63];
+        let long_65 = format!("{valid_lower}a");
+        let non_hex = format!("g{}", &valid_lower[1..]);
+
+        let body = format!(
+            "\r\n\
+             HeaderWithoutSpaces\r\n\
+             {short_63}  LOA Dock.exe\r\n\
+             {long_65}  LOA Dock.exe\r\n\
+             {non_hex}  LOA Dock.exe\r\n\
+             {valid_lower}  LOA Dock.exe.sig\r\n\
+             {valid_lower}  evil-LOA Dock.exe\r\n\
+             {valid_upper} *LOA Dock.exe\r\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&body, &["LOA.Dock.exe", "LOA Dock.exe"]),
+            Some(valid_lower)
+        );
+        assert_eq!(parse_sha256sums("", &["LOA Dock.exe"]), None);
+        assert_eq!(parse_sha256sums("onlyoneword\nanother", &["LOA Dock.exe"]), None);
+    }
+
+    #[test]
     fn parse_latest_release_json_detects_update_and_fallback_conditions() {
         let json = br#"{
             "tag_name": "v1.0.1",

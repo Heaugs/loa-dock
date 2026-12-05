@@ -374,4 +374,32 @@ mod tests {
             assert!(capability.get("remote").is_none());
         }
     }
+
+    #[test]
+    fn qa_decide_new_window_blocks_sized_popup_bypasses_and_malformed_schemes() {
+        use NewWindowDecision::{AllowInAppPopup, Deny, OpenInSystemBrowser};
+
+        let apps = default_config().apps;
+        for (raw_url, has_size, expected) in [
+            ("https://neria.lol.evil.com/popup", true, OpenInSystemBrowser),
+            ("https://sub.neria.lol/popup", true, OpenInSystemBrowser),
+            ("http://neria.lol/popup", true, OpenInSystemBrowser),
+            ("https://neria.lol:8443/popup", true, OpenInSystemBrowser),
+            ("https://neria.lol/popup", true, AllowInAppPopup),
+            ("about:blank?next=https://evil.example", true, Deny),
+            ("about:blank#frag", true, Deny),
+            ("blob:https://neria.lol/550e8400-e29b-41d4-a716-446655440000", true, Deny),
+            ("data:text/html,<script>alert(1)</script>", true, Deny),
+            ("http://127.0.0.1:8080/local", true, OpenInSystemBrowser),
+            ("https://discord.com/channels/123/456", true, OpenInSystemBrowser),
+            ("https://discord.com/oauth2/authorize?client_id=1", true, AllowInAppPopup),
+        ] {
+            let url = Url::parse(raw_url).unwrap();
+            assert_eq!(
+                decide_new_window(&apps, &url, has_size),
+                expected,
+                "URL: {raw_url} (has_size={has_size})"
+            );
+        }
+    }
 }

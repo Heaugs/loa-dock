@@ -532,6 +532,26 @@ mod tests {
     }
 
     #[test]
+    fn qa_keep_alive_unknown_id_is_noop_and_zero_timers_hibernate_multiple_tabs() {
+        let now = Instant::now();
+        let mut st = make_test_state("lostark-bible");
+        assert!(set_keep_alive_state(&mut st, "nonexistent", Some(true), now).is_none());
+
+        st.config.hibernate_after_secs = 0;
+        st.config.minimized_hibernate_after_secs = 0;
+        st.live_labels.insert("lostark-bible".into(), "lostark-bible-1".into());
+        st.live_labels.insert("maxroll".into(), "maxroll-2".into());
+        st.live_labels.insert("neria".into(), "neria-3".into());
+        st.inactive_since.insert("maxroll".into(), now);
+        st.minimized = true;
+        mark_minimized_active_tab(&mut st, now);
+
+        let mut due = collect_due_hibernations(&st, now);
+        due.sort();
+        assert_eq!(due, vec!["lostark-bible".to_string(), "maxroll".to_string()]);
+    }
+
+    #[test]
     fn startup_plan_respects_persisted_active_app_and_spawns_keep_alive_hidden() {
         let apps = default_config().apps;
 
