@@ -60,6 +60,32 @@ pub struct WindowBounds {
 }
 
 impl WindowBounds {
+    pub fn captured(previous: Option<Self>, normal: Option<Self>, maximized: bool) -> Option<Self> {
+        if maximized {
+            return previous.map(|bounds| Self {
+                maximized: true,
+                ..bounds
+            });
+        }
+        normal.or(previous)
+    }
+
+    pub fn intersects_monitor(
+        self,
+        position: tauri::PhysicalPosition<i32>,
+        size: tauri::PhysicalSize<u32>,
+        scale: f64,
+    ) -> bool {
+        let origin = position.to_logical::<f64>(scale);
+        let size = size.to_logical::<f64>(scale);
+        let x = f64::from(self.x);
+        let y = f64::from(self.y);
+        x < origin.x + size.width
+            && x + f64::from(self.width) > origin.x
+            && y < origin.y + size.height
+            && y + f64::from(self.height) > origin.y
+    }
+
     pub fn sanitized(self) -> Option<Self> {
         // Reject Windows minimized sentinel coordinates (-32000) or absurd values.
         if self.x <= -10_000 || self.y <= -10_000 || self.x >= 32_000 || self.y >= 32_000 {
@@ -416,6 +442,57 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximizing_preserves_the_previous_normal_rectangle() {
+        let normal = WindowBounds {
+            x: 240,
+            y: 120,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        let maximized_frame = WindowBounds {
+            x: -8,
+            y: -8,
+            width: 1920,
+            height: 1040,
+            maximized: true,
+        };
+        let captured = WindowBounds::captured(Some(normal), Some(maximized_frame), true);
+        assert_eq!(
+            captured,
+            Some(WindowBounds {
+                maximized: true,
+                ..normal
+            })
+        );
+        assert_eq!(
+            WindowBounds::captured(captured, Some(normal), false),
+            Some(normal)
+        );
+    }
+
+    #[test]
+    fn startup_bounds_require_overlap_with_a_connected_monitor() {
+        let bounds = WindowBounds {
+            x: -1250,
+            y: 20,
+            width: 1200,
+            height: 800,
+            maximized: true,
+        };
+        let size = tauri::PhysicalSize::new(1920, 1080);
+        let primary = tauri::PhysicalPosition::new(0, 0);
+        let secondary = tauri::PhysicalPosition::new(-1920, 0);
+        assert_eq!(
+            Some(bounds).filter(|b| b.intersects_monitor(primary, size, 1.0)),
+            None
+        );
+        assert!(bounds.intersects_monitor(secondary, size, 1.5));
+        assert!(!WindowBounds { x: -1200, ..bounds }.intersects_monitor(primary, size, 1.0));
+        assert!(WindowBounds { x: -1199, ..bounds }.intersects_monitor(primary, size, 1.0));
+    }
 
     #[test]
     fn config_validation_accepts_valid_entries_and_filters_unsafe_ones() {

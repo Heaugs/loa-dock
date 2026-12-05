@@ -84,6 +84,11 @@ pub enum ResizeAction {
     Layout,
 }
 
+pub enum PostRestoreAction {
+    SwitchApp(String),
+    CheckForUpdates,
+}
+
 pub fn classify_window_resize(
     is_visible: bool,
     physical_w: u32,
@@ -118,6 +123,8 @@ pub struct AppState {
     pub shutting_down: bool,
     pub quitting: bool,
     pub window_bounds: Option<WindowBounds>,
+    pub chrome_recovery_attempts: HashMap<String, u8>,
+    pub pending_restore_actions: Vec<PostRestoreAction>,
     // app_id -> active WebView label (only present while awake)
     pub live_labels: HashMap<String, String>,
     // app_id -> when the tab became eligible for hibernation
@@ -152,6 +159,51 @@ pub fn keep_alive_ids_from_apps(apps: &[AppConfigEntry]) -> HashSet<String> {
 
 pub fn is_keep_alive_state(st: &AppState, id: &str) -> bool {
     st.keep_alive_ids.contains(id)
+}
+
+pub fn set_keep_alive_state(
+    st: &mut AppState,
+    id: &str,
+    enabled: Option<bool>,
+    now: Instant,
+) -> Option<AppConfigEntry> {
+    let entry = st.config.apps.iter_mut().find(|entry| entry.id == id)?;
+    let enabled = enabled.unwrap_or(!entry.keep_alive);
+    entry.keep_alive = enabled;
+    if enabled {
+        st.keep_alive_ids.insert(id.to_owned());
+    } else {
+        st.keep_alive_ids.remove(id);
+    }
+
+    if !enabled && (st.minimized || st.active_id != id) && st.live_labels.contains_key(id) {
+        st.inactive_since.entry(id.to_owned()).or_insert(now);
+    } else {
+        st.inactive_since.remove(id);
+    }
+
+    Some(entry.clone())
+}
+
+pub fn mark_minimized_active_tab(st: &mut AppState, now: Instant) {
+    let id = &st.active_id;
+    if !is_keep_alive_state(st, id) && st.live_labels.contains_key(id) {
+        st.inactive_since.entry(id.clone()).or_insert(now);
+    }
+}
+
+pub fn is_suspended_background_tab(st: &AppState, id: &str, label: &str) -> bool {
+    (st.minimized || st.active_id != id)
+        && !is_keep_alive_state(st, id)
+        && st.power_low.contains(label)
+}
+
+pub fn take_post_restore_actions(st: &mut AppState, sidebar_ready: bool) -> Vec<PostRestoreAction> {
+    if sidebar_ready && !st.minimized && !st.power_low.contains("sidebar") {
+        std::mem::take(&mut st.pending_restore_actions)
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn plan_startup_tabs(
@@ -359,6 +411,8 @@ mod tests {
             shutting_down: false,
             quitting: false,
             window_bounds: None,
+            chrome_recovery_attempts: HashMap::new(),
+            pending_restore_actions: Vec::new(),
             live_labels: HashMap::new(),
             inactive_since: HashMap::new(),
             last_urls: HashMap::new(),
@@ -397,6 +451,84 @@ mod tests {
                 DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS - 10
             ))
         );
+    }
+
+    #[test]
+    fn keep_alive_changes_update_persisted_preferences_and_live_idle_timers() {
+        let now = Instant::now();
+        let mut st = make_test_state("lostark-bible");
+        st.live_labels.insert("maxroll".into(), "maxroll-1".into());
+        st.inactive_since.insert("maxroll".into(), now);
+
+        let entry = set_keep_alive_state(&mut st, "maxroll", None, now).unwrap();
+        assert!(entry.keep_alive);
+        assert!(keep_alive_ids_from_apps(&st.config.apps).contains("maxroll"));
+        assert!(is_keep_alive_state(&st, "maxroll"));
+        assert!(!st.inactive_since.contains_key("maxroll"));
+
+        let entry = set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert!(!entry.keep_alive);
+        assert!(!keep_alive_ids_from_apps(&st.config.apps).contains("maxroll"));
+        assert!(!is_keep_alive_state(&st, "maxroll"));
+        assert_eq!(st.inactive_since.get("maxroll"), Some(&now));
+
+        st.active_id = "maxroll".into();
+        set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert!(!st.inactive_since.contains_key("maxroll"));
+        st.minimized = true;
+        set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert_eq!(st.inactive_since.get("maxroll"), Some(&now));
+    }
+
+    #[test]
+    fn tray_actions_wait_for_sidebar_and_drain_in_order() {
+        let mut st = make_test_state("lostark-bible");
+        st.minimized = true;
+        st.power_low.insert("sidebar".into());
+        st.pending_restore_actions
+            .push(PostRestoreAction::CheckForUpdates);
+        st.pending_restore_actions
+            .push(PostRestoreAction::SwitchApp("maxroll".into()));
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+
+        st.minimized = false;
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+        st.power_low.remove("sidebar");
+        assert!(take_post_restore_actions(&mut st, false).is_empty());
+        let actions = take_post_restore_actions(&mut st, true);
+        assert!(matches!(
+            actions.as_slice(),
+            [PostRestoreAction::CheckForUpdates, PostRestoreAction::SwitchApp(id)] if id == "maxroll"
+        ));
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+    }
+
+    #[test]
+    fn zero_timers_hibernate_the_active_tab_when_minimized() {
+        let now = Instant::now();
+        let mut st = make_test_state("maxroll");
+        st.config.hibernate_after_secs = 0;
+        st.config.minimized_hibernate_after_secs = 0;
+        st.live_labels.insert("maxroll".into(), "maxroll-1".into());
+        st.live_labels.insert("neria".into(), "neria-2".into());
+        assert_eq!(next_hibernate_wait(&st, now), None);
+
+        st.minimized = true;
+        mark_minimized_active_tab(&mut st, now);
+        assert_eq!(collect_due_hibernations(&st, now), ["maxroll"]);
+        st.active_id = "neria".into();
+        mark_minimized_active_tab(&mut st, now);
+        assert_eq!(collect_due_hibernations(&st, now), ["maxroll"]);
+    }
+
+    #[test]
+    fn background_reload_requires_activation_only_for_suspended_tabs() {
+        let mut st = make_test_state("lostark-bible");
+        assert!(!is_suspended_background_tab(&st, "maxroll", "maxroll-1"));
+        st.power_low.insert("maxroll-1".into());
+        st.power_low.insert("neria-2".into());
+        assert!(is_suspended_background_tab(&st, "maxroll", "maxroll-1"));
+        assert!(!is_suspended_background_tab(&st, "neria", "neria-2"));
     }
 
     #[test]

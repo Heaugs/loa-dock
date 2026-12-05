@@ -114,8 +114,10 @@ pub fn parse_sha256sums(contents: &str, candidate_names: &[&str]) -> Option<Stri
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim().trim_start_matches('*');
+        let (Some(hash), Some(rest)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let rest = rest.trim().trim_start_matches('*');
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -853,6 +855,8 @@ mod tests {
         let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let body = format!(
             "# comment\n\
+             Checksums\n\
+             {valid_hash}\n\
              deadbeef  wrong.exe\n\
              {valid_hash}  LOA Dock.exe\n"
         );
