@@ -1466,6 +1466,16 @@ mod webview_preview_tests {
         jpeg[MAX_PREVIEW_BYTES - 1..].copy_from_slice(&[0xff, 0xd9]);
         assert!(!is_jpeg_preview(&jpeg));
     }
+
+    #[test]
+    fn qa_preview_bounds_reject_u64_max_and_non_jpeg_magic() {
+        assert_eq!(preview_length(u64::MAX, usize::MAX), None);
+        assert_eq!(preview_length(4, 100), None);
+        assert_eq!(preview_length(5, 5), Some(5));
+        assert!(!is_jpeg_preview(&[0x89, b'P', b'N', b'G', 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(&[0xff, 0xd8, 0x00, 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(b"<html>\xff\xd9"));
+    }
 }
 
 #[cfg(windows)]

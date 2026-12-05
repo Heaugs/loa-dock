@@ -376,6 +376,36 @@ mod tests {
     }
 
     #[test]
+    fn qa_csp_allows_blob_only_in_img_src_without_weakening_other_directives() {
+        for (name, source) in [
+            ("tauri.conf.json", include_str!("../tauri.conf.json")),
+            (
+                "tauri.loadock.conf.json",
+                include_str!("../tauri.loadock.conf.json"),
+            ),
+        ] {
+            let conf: serde_json::Value = serde_json::from_str(source).unwrap();
+            let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+            let mut saw_img_src = false;
+            for directive in csp.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                let mut tokens = directive.split_whitespace();
+                let key = tokens.next().unwrap();
+                let values: Vec<&str> = tokens.collect();
+                if key == "img-src" {
+                    saw_img_src = true;
+                    assert!(values.contains(&"blob:"), "{name}: img-src missing blob:");
+                } else {
+                    assert!(
+                        !values.contains(&"blob:"),
+                        "{name}: unexpected blob: in {key}"
+                    );
+                }
+            }
+            assert!(saw_img_src, "{name}: missing img-src directive");
+        }
+    }
+
+    #[test]
     fn qa_decide_new_window_blocks_sized_popup_bypasses_and_malformed_schemes() {
         use NewWindowDecision::{AllowInAppPopup, Deny, OpenInSystemBrowser};
 
