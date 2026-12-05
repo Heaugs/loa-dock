@@ -682,6 +682,44 @@ mod tests {
     }
 
     #[test]
+    fn qa_settings_clamps_extremes_and_rejects_invalid_hotkey_before_apply() {
+        let clamped = AppSettings {
+            hibernate_after_secs: i64::MIN,
+            minimized_hibernate_after_secs: i64::MAX,
+            minimize_to_tray: false,
+            close_to_tray: true,
+            global_hotkey: Some("  none  ".to_string()),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(clamped.hibernate_after_secs, 0);
+        assert_eq!(clamped.minimized_hibernate_after_secs, MAX_HIBERNATE_SECS as i64);
+        assert_eq!(clamped.global_hotkey, None);
+        assert_eq!(clamped.preset(), None);
+
+        let asymmetric = AppSettings {
+            hibernate_after_secs: 15,
+            minimized_hibernate_after_secs: 60,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            global_hotkey: Some("Ctrl+Shift+L".to_string()),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(asymmetric.preset(), None);
+
+        let invalid = AppSettings {
+            hibernate_after_secs: 60,
+            minimized_hibernate_after_secs: 60,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            global_hotkey: Some("Ctrl+Escape".to_string()),
+        }
+        .validated();
+        assert!(invalid.is_err());
+    }
+
+    #[test]
     fn maximizing_preserves_the_previous_normal_rectangle() {
         let normal = WindowBounds {
             x: 240,

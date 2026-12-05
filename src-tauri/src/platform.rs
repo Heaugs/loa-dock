@@ -404,6 +404,24 @@ mod startup_command_tests {
             assert!(!startup_command_matches(&data, &command), "{other:?}");
         }
     }
+
+    #[test]
+    fn qa_startup_command_rejects_device_namespaces_slashes_and_extra_nuls() {
+        for unsafe_path in [
+            r"\\?\GlobalRoot\Device\HarddiskVolume1\loa-dock.exe",
+            r"\\.\PhysicalDrive0",
+            r"\\?\CON",
+            "C:/Program Files/LOA Dock/loa-dock.exe",
+            r"C:\Program Files\LOA Dock\loa-dock.exe.",
+            r#"\\server\share\a"b.exe"#,
+        ] {
+            assert!(quote_startup_executable(unsafe_path).is_err(), "{unsafe_path:?}");
+        }
+
+        let command = quote_startup_executable(r"C:\Tools\loa-dock.exe").unwrap();
+        let double_nul: Vec<u16> = command.encode_utf16().chain([0, 0]).collect();
+        assert!(!startup_command_matches(&double_nul, &command));
+    }
 }
 
 #[cfg(windows)]
