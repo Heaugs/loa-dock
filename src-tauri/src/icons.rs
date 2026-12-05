@@ -756,4 +756,81 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn qa_upload_enforces_exact_2mib_boundary_and_rejects_ico_and_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkesia-qa-upload-boundary-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Empty payload rejected
+        assert!(save_uploaded_icon(&dir, b"", "empty").is_err());
+
+        // ICO magic bytes allowed for favicon fetch, but must be rejected for custom upload
+        let fake_ico = [0x00, 0x00, 0x01, 0x00, 1, 2, 3, 4];
+        assert!(detect_image_format(&fake_ico) == Some(ImageFormat::Ico));
+        assert!(save_uploaded_icon(&dir, &fake_ico, "ico").is_err());
+
+        // Exact 2 MiB PNG succeeds
+        let mut exact_png = vec![0u8; MAX_UPLOAD_ICON_BYTES];
+        exact_png[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let saved = save_uploaded_icon(&dir, &exact_png, "../../evil\\name")
+            .expect("exact 2 MiB PNG should succeed");
+        assert!(saved.starts_with("custom-icons/evil-name-"));
+        assert!(saved.ends_with(".png"));
+
+        // 2 MiB + 1 byte PNG rejected before writing
+        let mut over_png = vec![0u8; MAX_UPLOAD_ICON_BYTES + 1];
+        over_png[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(save_uploaded_icon(&dir, &over_png, "over").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_orphan_sweep_ignores_traversal_config_paths_and_deletes_only_unreferenced_children() {
+        use crate::config::{default_config, save_config};
+        let dir = std::env::temp_dir().join(format!(
+            "arkesia-qa-sweep-traversal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let icons = dir.join(CUSTOM_ICONS_DIR);
+        fs::create_dir_all(&icons).unwrap();
+        let outside_file = dir.join("secret.txt");
+        fs::write(&outside_file, b"keep-me").unwrap();
+        fs::write(icons.join("orphan.png"), b"orphan").unwrap();
+
+        let mut cfg = default_config();
+        cfg.apps[0].icon = "custom-icons/../secret.txt".to_string();
+        save_config(&dir, &cfg);
+
+        sweep_orphan_icons(&dir, &cfg.apps);
+        assert!(outside_file.is_file(), "outside file must never be deleted");
+        assert!(!icons.join("orphan.png").exists(), "orphan inside custom-icons must be swept");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_redirect_loop_terminates_at_hop_limit() {
+        let start = Url::parse("https://1.1.1.1/loop").unwrap();
+        let mut hops = 0usize;
+        let err = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |_, _| {
+            hops += 1;
+            Ok((302, Some("https://1.1.1.1/loop".to_string()), Vec::new()))
+        })
+        .unwrap_err();
+        assert_eq!(err, "Too many redirects.");
+        assert_eq!(hops, 4);
+    }
 }
