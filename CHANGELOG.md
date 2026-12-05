@@ -4,6 +4,8 @@ All notable changes to **LOA Dock** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-05
+
 ### Added
 - **Custom dark titlebar & quick controls:** Added an integrated dark custom titlebar with an **Always-on-Top Pin** toggle (`Ctrl+Shift+P`), a reactive **Tab Power & RAM Status Pill** (`awake · sleeping` counts, hover working-set MB tooltip, and one-click **Sleep All Inactive** with working-set trim), and a hover **Copy URL** chip for the active tab.
 - **Global Quick Summon / Hide Hotkey:** Added a system-wide `Ctrl+Shift+L` shortcut (configurable or disableable via Settings or `globalHotkey` in `config.json`) that shows or hides LOA Dock even when minimized to the system tray.
