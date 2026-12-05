@@ -31,14 +31,34 @@ jobs:
       - name: Verify frontend JavaScript
         shell: pwsh
         run: |
-          node --check dist/sidebar.js
-          node --check dist/editor.js
+          foreach ($script in Get-ChildItem dist -Filter *.js -File) {
+            node --check $script.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --check scripts/ed25519-release.mjs
+
+      - name: Resolve release signing public key
+        shell: pwsh
+        env:
+          CONFIGURED_UPDATE_PUBKEY: ${{ vars.LOA_DOCK_UPDATE_PUBKEY }}
+        run: |
+          $key = $env:CONFIGURED_UPDATE_PUBKEY
+          if (-not $key) {
+            $source = Get-Content -Raw src-tauri/src/updater.rs
+            $embedded = [regex]::Match($source, '(?m)^const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str\s*=\s*"([0-9a-fA-F]*)";\r?$')
+            $key = $embedded.Groups[1].Value
+          }
+          if ($key -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+            throw "Set LOA_DOCK_UPDATE_PUBKEY or the embedded release signing key to the 64-digit Ed25519 public key."
+          }
+          "LOA_DOCK_UPDATE_PUBKEY=$key" >> $env:GITHUB_ENV
 
       - name: Run tests and Clippy
         shell: pwsh
         working-directory: src-tauri
         run: |
           cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --all-targets -- -D warnings
 
       - name: Build LOA Dock release binary
@@ -55,6 +75,18 @@ jobs:
           Copy-Item "src-tauri/target/release/loa-dock.exe" "release-assets/loa-dock.exe" -Force
           $hash = (Get-FileHash "release-assets/loa-dock.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  loa-dock.exe" | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ascii
+
+      - name: Sign and verify release checksums
+        shell: pwsh
+        env:
+          LOA_DOCK_SIGNING_KEY: ${{ secrets.LOA_DOCK_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:LOA_DOCK_SIGNING_KEY)) {
+            throw "Set the LOA_DOCK_SIGNING_KEY Actions secret to the private Ed25519 PEM."
+          }
+          node scripts/ed25519-release.mjs sign --in release-assets/SHA256SUMS.txt --out release-assets/SHA256SUMS.txt.sig
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ed25519-release.mjs verify --in release-assets/SHA256SUMS.txt --sig release-assets/SHA256SUMS.txt.sig --pubkey $env:LOA_DOCK_UPDATE_PUBKEY
 
       - name: Create GitHub Release
         shell: pwsh
@@ -86,5 +118,6 @@ jobs:
           gh release create $tag `
             "release-assets/loa-dock.exe" `
             "release-assets/SHA256SUMS.txt" `
+            "release-assets/SHA256SUMS.txt.sig" `
             --title "LOA Dock $tag" `
             --notes-file $notesFile

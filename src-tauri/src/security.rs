@@ -109,23 +109,32 @@ pub fn decide_new_window(
     url: &Url,
     has_explicit_size: bool,
 ) -> NewWindowDecision {
-    if has_explicit_size {
-        if url.scheme() == "https" || url.scheme() == "http" || url.as_str() == "about:blank" {
-            return NewWindowDecision::AllowInAppPopup;
-        }
-        return NewWindowDecision::Deny;
+    if has_explicit_size && url.as_str() == "about:blank" {
+        return NewWindowDecision::AllowInAppPopup;
     }
 
-    if url.scheme() != "http" && url.scheme() != "https" {
+    if !is_safe_external_browser_url(url) {
         return NewWindowDecision::Deny;
-    }
-
-    if let Some(target_app) = find_app_for_url(apps, url) {
-        return NewWindowDecision::RouteToApp(target_app.id.clone());
     }
 
     if is_oauth_url(url) {
         return NewWindowDecision::AllowInAppPopup;
+    }
+
+    if url.scheme() == "https" {
+        let origin = url.origin();
+        let target_app = apps.iter().find(|entry| {
+            entry.url.parse::<Url>().is_ok_and(|configured| {
+                configured.scheme() == "https" && configured.origin() == origin
+            })
+        });
+        if let Some(target_app) = target_app {
+            return if has_explicit_size {
+                NewWindowDecision::AllowInAppPopup
+            } else {
+                NewWindowDecision::RouteToApp(target_app.id.clone())
+            };
+        }
     }
 
     NewWindowDecision::OpenInSystemBrowser
@@ -318,5 +327,109 @@ mod tests {
         assert!(!is_safe_external_browser_url(
             &Url::parse("javascript:alert(1)").unwrap()
         ));
+    }
+
+    #[test]
+    fn new_window_policy_requires_the_exact_configured_https_origin() {
+        use NewWindowDecision::{AllowInAppPopup, OpenInSystemBrowser};
+
+        let mut app = default_config().apps.remove(0);
+        app.url = "https://tools.example:443/home".into();
+        let mut http_app = app.clone();
+        http_app.url = "http://other.example/".into();
+        let mut non_https_app = app.clone();
+        non_https_app.url = "blob:https://assets.example/placeholder".into();
+        let apps = [app, http_app, non_https_app];
+        for (raw_url, expected) in [
+            ("https://tools.example/popup", AllowInAppPopup),
+            ("https://tools.example:443/popup", AllowInAppPopup),
+            ("https://tools.example:8443/popup", OpenInSystemBrowser),
+            ("http://tools.example/popup", OpenInSystemBrowser),
+            ("https://www.tools.example/popup", OpenInSystemBrowser),
+            ("https://other.example/popup", OpenInSystemBrowser),
+            ("http://other.example/popup", OpenInSystemBrowser),
+            ("https://assets.example/popup", OpenInSystemBrowser),
+            ("https://example.org/popup", OpenInSystemBrowser),
+        ] {
+            let url = Url::parse(raw_url).unwrap();
+            assert_eq!(decide_new_window(&apps, &url, true), expected, "{raw_url}");
+            if expected == OpenInSystemBrowser {
+                assert_eq!(decide_new_window(&apps, &url, false), expected, "{raw_url}");
+            }
+        }
+    }
+
+    #[test]
+    fn ipc_capabilities_are_scoped_to_their_exact_local_webviews() {
+        for (label, source) in [
+            ("titlebar", include_str!("../capabilities/titlebar.json")),
+            ("sidebar", include_str!("../capabilities/sidebar.json")),
+            ("app-editor", include_str!("../capabilities/editor.json")),
+        ] {
+            let capability: serde_json::Value = serde_json::from_str(source).unwrap();
+            assert_eq!(capability["identifier"], label);
+            assert_eq!(capability["local"], true);
+            assert_eq!(capability["webviews"], serde_json::json!([label]));
+            assert!(capability.get("windows").is_none());
+            assert!(capability.get("remote").is_none());
+        }
+    }
+
+    #[test]
+    fn qa_csp_allows_blob_only_in_img_src_without_weakening_other_directives() {
+        for (name, source) in [
+            ("tauri.conf.json", include_str!("../tauri.conf.json")),
+            (
+                "tauri.loadock.conf.json",
+                include_str!("../tauri.loadock.conf.json"),
+            ),
+        ] {
+            let conf: serde_json::Value = serde_json::from_str(source).unwrap();
+            let csp = conf["app"]["security"]["csp"].as_str().unwrap();
+            let mut saw_img_src = false;
+            for directive in csp.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                let mut tokens = directive.split_whitespace();
+                let key = tokens.next().unwrap();
+                let values: Vec<&str> = tokens.collect();
+                if key == "img-src" {
+                    saw_img_src = true;
+                    assert!(values.contains(&"blob:"), "{name}: img-src missing blob:");
+                } else {
+                    assert!(
+                        !values.contains(&"blob:"),
+                        "{name}: unexpected blob: in {key}"
+                    );
+                }
+            }
+            assert!(saw_img_src, "{name}: missing img-src directive");
+        }
+    }
+
+    #[test]
+    fn qa_decide_new_window_blocks_sized_popup_bypasses_and_malformed_schemes() {
+        use NewWindowDecision::{AllowInAppPopup, Deny, OpenInSystemBrowser};
+
+        let apps = default_config().apps;
+        for (raw_url, has_size, expected) in [
+            ("https://neria.lol.evil.com/popup", true, OpenInSystemBrowser),
+            ("https://sub.neria.lol/popup", true, OpenInSystemBrowser),
+            ("http://neria.lol/popup", true, OpenInSystemBrowser),
+            ("https://neria.lol:8443/popup", true, OpenInSystemBrowser),
+            ("https://neria.lol/popup", true, AllowInAppPopup),
+            ("about:blank?next=https://evil.example", true, Deny),
+            ("about:blank#frag", true, Deny),
+            ("blob:https://neria.lol/550e8400-e29b-41d4-a716-446655440000", true, Deny),
+            ("data:text/html,<script>alert(1)</script>", true, Deny),
+            ("http://127.0.0.1:8080/local", true, OpenInSystemBrowser),
+            ("https://discord.com/channels/123/456", true, OpenInSystemBrowser),
+            ("https://discord.com/oauth2/authorize?client_id=1", true, AllowInAppPopup),
+        ] {
+            let url = Url::parse(raw_url).unwrap();
+            assert_eq!(
+                decide_new_window(&apps, &url, has_size),
+                expected,
+                "URL: {raw_url} (has_size={has_size})"
+            );
+        }
     }
 }

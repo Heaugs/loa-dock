@@ -110,6 +110,63 @@ body.blurred .title-app {
   color: var(--text-inactive);
 }
 
+.chip,
+.ctl {
+  -webkit-app-region: no-drag;
+}
+
+.chip {
+  flex: none;
+  align-self: center;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.chip:hover:not(:disabled) {
+  background: var(--ctl-hover);
+  color: var(--text-primary);
+}
+
+#copy-url-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.title:hover #copy-url-btn,
+.title:focus-within #copy-url-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.power-pill {
+  margin: 0 6px 0 8px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.power-pill.has-warning {
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #ffd184;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .controls {
   flex: none;
   display: flex;
@@ -146,6 +203,28 @@ body.blurred .ctl {
 
 .ctl:active {
   background: var(--ctl-active);
+}
+
+.chip:focus-visible,
+.ctl:focus-visible {
+  outline: 1px solid #a5b4fc;
+  outline-offset: -2px;
+}
+
+.ctl-pin {
+  width: 34px;
+  color: var(--text-muted);
+}
+
+.ctl-pin svg {
+  width: 14px;
+  height: 14px;
+  shape-rendering: auto;
+}
+
+body .ctl-pin[aria-pressed="true"] {
+  background: rgba(129, 140, 248, 0.18);
+  color: #c7d2fe;
 }
 
 .ctl-close:hover {

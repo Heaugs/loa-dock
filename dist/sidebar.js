@@ -12,28 +12,6 @@ const buttonsById = new Map();
 const itemsById = new Map();
 const renderedIconById = new Map();
 
-function initials(name) {
-  return name
-    .trim()
-    .split(/\s+/)
-    .map((w) => w[0] || "")
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
-}
-
-function resolveIconUrl(path) {
-  if (typeof path !== "string" || !path) return null;
-  if (/^icons\/[a-zA-Z0-9._-]+$/.test(path)) {
-    return path;
-  }
-  const match = path.match(/^custom-icons\/([a-zA-Z0-9._-]+)$/);
-  if (match) {
-    return `http://appicon.localhost/${match[1]}`;
-  }
-  return null;
-}
-
 function describeTabStatus(tab, index) {
   const details = [];
   if (tab.loading) {
@@ -306,13 +284,11 @@ function applyRailState(state) {
 }
 
 async function init() {
-  const initialState = await invoke("get_rail_state");
-  if (initialState) {
-    applyRailState(initialState);
-  }
+  let railStateReceived = false;
 
   await Promise.all([
     listen("rail-state-changed", (event) => {
+      railStateReceived = true;
       applyRailState(event.payload);
     }),
     listen("active-app-changed", (event) => {
@@ -327,6 +303,11 @@ async function init() {
     }),
   ]);
 
+  const initialState = await invoke("get_rail_state");
+  if (initialState && !railStateReceived) {
+    applyRailState(initialState);
+  }
+
   document.getElementById("back-btn").addEventListener("click", () => {
     if (activeId) invoke("go_back", { id: activeId });
   });
@@ -337,6 +318,10 @@ async function init() {
 
   document.getElementById("add-app-btn").addEventListener("click", () => {
     invoke("open_app_editor", { editId: null });
+  });
+
+  document.getElementById("settings-btn").addEventListener("click", () => {
+    invoke("open_settings_overlay").catch((error) => announce(String(error)));
   });
 
   const reloadBtn = document.getElementById("reload-btn");
@@ -458,17 +443,6 @@ async function init() {
     }
   }
 
-  invoke("get_app_version")
-    .then((ver) => {
-      if (typeof ver === "string" && ver) {
-        appVersion = ver;
-        if (!pendingUpdate && !updateBusy) {
-          setUpdateButtonState({ title: `Check for updates (v${appVersion})` });
-        }
-      }
-    })
-    .catch(() => {});
-
   await Promise.all([
     listen("update-available", (event) => {
       applyAvailableUpdate(event.payload);
@@ -482,6 +456,12 @@ async function init() {
     }),
   ]);
 
+  appVersion = await invoke("get_app_version");
+  if (!appVersion) return;
+  if (!pendingUpdate && !updateBusy) {
+    setUpdateButtonState({ title: `Check for updates (v${appVersion})` });
+  }
+  updateBtn.hidden = false;
   updateBtn.addEventListener("click", () => {
     if (pendingUpdate) {
       runInstallUpdate();

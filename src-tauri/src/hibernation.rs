@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, AppConfigEntry, WindowBounds};
+use crate::{
+    config::{AppConfig, AppConfigEntry, WindowBounds, ZoomStep},
+    AppBranding, ChromeRecovery,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -13,14 +16,6 @@ pub struct StartupTabSpec {
     pub id: String,
     pub url: String,
     pub visible: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AppInfo {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-    pub icon: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -50,6 +45,13 @@ pub struct RailState {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub tabs: Vec<TabStateInfo>,
+    pub power: TabPowerSummary,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct TabPowerSummary {
+    pub awake: usize,
+    pub sleeping: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub enum ShortcutAction {
     GoForward,
     Reload,
     ResetHome,
+    ToggleAlwaysOnTop,
+    Zoom(ZoomStep),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +88,11 @@ pub enum ResizeAction {
     Layout,
 }
 
+pub enum PostRestoreAction {
+    SwitchApp(String),
+    CheckForUpdates,
+}
+
 pub fn classify_window_resize(
     is_visible: bool,
     physical_w: u32,
@@ -106,18 +115,41 @@ pub fn classify_window_resize(
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub enum EditorView {
+    App(Option<String>),
+    Settings(Option<bool>),
+}
+
+#[derive(Default)]
+pub struct OverlayBackdrop {
+    pub generation: u64,
+    jpeg: Option<Vec<u8>>,
+}
+
+impl OverlayBackdrop {
+    fn invalidate(&mut self) {
+        self.generation += 1;
+        self.jpeg = None;
+    }
+}
+
 pub struct AppState {
-    pub app_name: &'static str,
+    pub branding: AppBranding,
     pub config: AppConfig,
     pub config_dir: PathBuf,
-    pub editor_open: bool,
-    pub editor_target_id: Option<String>,
+    pub editor_view: Option<EditorView>,
+    pub editor_generation: u64,
+    pub overlay_backdrop: OverlayBackdrop,
+    pub editor_revealed: bool,
     pub active_id: String,
     pub next_gen: u64,
     pub minimized: bool,
     pub shutting_down: bool,
     pub quitting: bool,
     pub window_bounds: Option<WindowBounds>,
+    pub chrome_recovery: HashMap<&'static str, ChromeRecovery>,
+    pub pending_restore_actions: Vec<PostRestoreAction>,
     // app_id -> active WebView label (only present while awake)
     pub live_labels: HashMap<String, String>,
     // app_id -> when the tab became eligible for hibernation
@@ -134,9 +166,60 @@ pub struct AppState {
     pub nav_history: HashMap<String, (bool, bool)>,
 }
 
+impl AppState {
+    pub fn invalidate_editor_overlay(&mut self) -> Option<u64> {
+        let previous = self
+            .editor_view
+            .as_ref()
+            .map(|_| self.overlay_backdrop.generation);
+        self.overlay_backdrop.invalidate();
+        self.editor_revealed = false;
+        previous
+    }
+
+    pub fn mark_window_minimized(&mut self) -> Option<u64> {
+        self.minimized = true;
+        self.invalidate_editor_overlay()
+    }
+
+    pub fn overlay_is_current(&self, overlay_generation: u64) -> bool {
+        self.editor_view.is_some()
+            && !self.minimized
+            && self.overlay_backdrop.generation == overlay_generation
+    }
+
+    pub fn claim_editor_reveal(&mut self, overlay_generation: u64, editor_generation: u64) -> bool {
+        if !self.overlay_is_current(overlay_generation)
+            || self.shutting_down
+            || self.editor_generation != editor_generation
+            || self.editor_revealed
+        {
+            return false;
+        }
+        self.editor_revealed = true;
+        true
+    }
+
+    pub fn store_overlay_backdrop(&mut self, overlay_generation: u64, jpeg: Vec<u8>) -> bool {
+        if !self.overlay_is_current(overlay_generation) {
+            return false;
+        }
+        self.overlay_backdrop.jpeg = Some(jpeg);
+        true
+    }
+
+    pub fn take_overlay_backdrop(&mut self, overlay_generation: u64) -> Option<Vec<u8>> {
+        if !self.overlay_is_current(overlay_generation) {
+            return None;
+        }
+        self.overlay_backdrop.jpeg.take()
+    }
+}
+
 pub struct SharedState {
     pub inner: Mutex<AppState>,
     pub hibernate_cvar: Condvar,
+    pub icon_io: Mutex<()>,
 }
 
 pub fn lock_state(shared: &SharedState) -> MutexGuard<'_, AppState> {
@@ -152,6 +235,65 @@ pub fn keep_alive_ids_from_apps(apps: &[AppConfigEntry]) -> HashSet<String> {
 
 pub fn is_keep_alive_state(st: &AppState, id: &str) -> bool {
     st.keep_alive_ids.contains(id)
+}
+
+pub fn can_hibernate_tab(st: &AppState, id: &str, allow_minimized_active: bool) -> bool {
+    !is_keep_alive_state(st, id)
+        && (st.active_id != id || (allow_minimized_active && st.minimized))
+        && st.live_labels.contains_key(id)
+}
+
+pub fn sleep_all_inactive_ids(st: &AppState) -> Vec<String> {
+    st.live_labels
+        .keys()
+        .filter(|id| can_hibernate_tab(st, id, false))
+        .cloned()
+        .collect()
+}
+
+pub fn set_keep_alive_state(
+    st: &mut AppState,
+    id: &str,
+    enabled: Option<bool>,
+    now: Instant,
+) -> Option<AppConfigEntry> {
+    let entry = st.config.apps.iter_mut().find(|entry| entry.id == id)?;
+    let enabled = enabled.unwrap_or(!entry.keep_alive);
+    entry.keep_alive = enabled;
+    if enabled {
+        st.keep_alive_ids.insert(id.to_owned());
+    } else {
+        st.keep_alive_ids.remove(id);
+    }
+
+    if !enabled && (st.minimized || st.active_id != id) && st.live_labels.contains_key(id) {
+        st.inactive_since.entry(id.to_owned()).or_insert(now);
+    } else {
+        st.inactive_since.remove(id);
+    }
+
+    Some(entry.clone())
+}
+
+pub fn mark_minimized_active_tab(st: &mut AppState, now: Instant) {
+    let id = &st.active_id;
+    if !is_keep_alive_state(st, id) && st.live_labels.contains_key(id) {
+        st.inactive_since.entry(id.clone()).or_insert(now);
+    }
+}
+
+pub fn is_suspended_background_tab(st: &AppState, id: &str, label: &str) -> bool {
+    (st.minimized || st.active_id != id)
+        && !is_keep_alive_state(st, id)
+        && st.power_low.contains(label)
+}
+
+pub fn take_post_restore_actions(st: &mut AppState, sidebar_ready: bool) -> Vec<PostRestoreAction> {
+    if sidebar_ready && !st.minimized && !st.power_low.contains("sidebar") {
+        std::mem::take(&mut st.pending_restore_actions)
+    } else {
+        Vec::new()
+    }
 }
 
 pub fn plan_startup_tabs(
@@ -191,7 +333,7 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         .copied()
         .unwrap_or((false, false));
 
-    let tabs = st
+    let tabs: Vec<_> = st
         .config
         .apps
         .iter()
@@ -220,11 +362,21 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         })
         .collect();
 
+    let awake = tabs
+        .iter()
+        .filter(|tab| matches!(tab.status, TabPowerStatus::Active | TabPowerStatus::Awake))
+        .count();
+    let power = TabPowerSummary {
+        awake,
+        sleeping: tabs.len() - awake,
+    };
+
     RailState {
         active_id: st.active_id.clone(),
         can_go_back,
         can_go_forward,
         tabs,
+        power,
     }
 }
 
@@ -236,16 +388,20 @@ pub fn hibernate_timeout_for(st: &AppState) -> Duration {
     })
 }
 
+pub fn is_hibernation_due(st: &AppState, id: &str, now: Instant) -> bool {
+    !is_keep_alive_state(st, id)
+        && (st.minimized || id != st.active_id)
+        && st
+            .inactive_since
+            .get(id)
+            .is_some_and(|since| now.saturating_duration_since(*since) >= hibernate_timeout_for(st))
+}
+
 pub fn collect_due_hibernations(st: &AppState, now: Instant) -> Vec<String> {
-    let timeout = hibernate_timeout_for(st);
     st.inactive_since
-        .iter()
-        .filter(|(id, since)| {
-            !is_keep_alive_state(st, id)
-                && (st.minimized || *id != &st.active_id)
-                && now.saturating_duration_since(**since) >= timeout
-        })
-        .map(|(id, _)| id.clone())
+        .keys()
+        .filter(|id| is_hibernation_due(st, id, now))
+        .cloned()
         .collect()
 }
 
@@ -348,17 +504,21 @@ mod tests {
         let config = default_config();
         let keep_alive_ids = keep_alive_ids_from_apps(&config.apps);
         AppState {
-            app_name: "Arkesia",
+            branding: crate::ARKESIA_BRANDING,
             config,
             config_dir: PathBuf::new(),
-            editor_open: false,
-            editor_target_id: None,
+            editor_view: None,
+            editor_generation: 0,
+            overlay_backdrop: OverlayBackdrop::default(),
+            editor_revealed: false,
             active_id: active_id.to_string(),
             next_gen: 3,
             minimized: false,
             shutting_down: false,
             quitting: false,
             window_bounds: None,
+            chrome_recovery: HashMap::new(),
+            pending_restore_actions: Vec::new(),
             live_labels: HashMap::new(),
             inactive_since: HashMap::new(),
             last_urls: HashMap::new(),
@@ -367,6 +527,112 @@ mod tests {
             loading_tabs: HashSet::new(),
             nav_history: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn backdrop_rejects_a_closed_generation_after_reopen() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let first = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(first, vec![1]));
+        assert_eq!(state.invalidate_editor_overlay(), Some(first));
+        state.editor_view = None;
+        assert!(state.overlay_backdrop.jpeg.is_none());
+        assert!(!state.store_overlay_backdrop(first, vec![2]));
+
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let second = state.overlay_backdrop.generation;
+        assert!(second > first);
+        assert!(state.store_overlay_backdrop(second, vec![3]));
+        assert_eq!(state.take_overlay_backdrop(first), None);
+        assert!(!state.store_overlay_backdrop(first, vec![4]));
+        assert_eq!(state.take_overlay_backdrop(second), Some(vec![3]));
+    }
+
+    #[test]
+    fn backdrop_survives_an_overlay_mode_change_and_is_fetched_once() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let generation = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(generation, vec![1]));
+        state.editor_view = Some(EditorView::Settings(None));
+        state.editor_generation += 1;
+        assert_eq!(state.take_overlay_backdrop(generation), Some(vec![1]));
+        assert_eq!(state.take_overlay_backdrop(generation), None);
+        assert!(state.overlay_backdrop.jpeg.is_none());
+    }
+
+    #[test]
+    fn minimizing_clears_the_slot_and_invalidates_in_flight_backdrops() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let generation = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(generation, vec![1]));
+        assert_eq!(state.mark_window_minimized(), Some(generation));
+        assert!(state.overlay_backdrop.jpeg.is_none());
+        assert_eq!(state.take_overlay_backdrop(generation), None);
+        assert!(!state.store_overlay_backdrop(generation, vec![2]));
+        assert!(!state.store_overlay_backdrop(state.overlay_backdrop.generation, vec![3]));
+        state.minimized = false;
+        assert!(!state.store_overlay_backdrop(generation, vec![4]));
+    }
+
+    #[test]
+    fn editor_reveal_requires_the_current_overlay_and_latest_mode_once() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let overlay = state.overlay_backdrop.generation;
+        state.editor_generation = 12;
+        assert!(!state.claim_editor_reveal(overlay - 1, 12));
+        assert!(!state.claim_editor_reveal(overlay + 1, 12));
+        state.editor_view = Some(EditorView::Settings(None));
+        state.editor_generation += 1;
+        assert!(!state.claim_editor_reveal(overlay, 12));
+        assert!(!state.editor_revealed);
+        assert!(state.claim_editor_reveal(overlay, 13));
+        assert!(!state.claim_editor_reveal(overlay, 13));
+        state.editor_generation += 1;
+        assert!(!state.claim_editor_reveal(overlay, 14));
+    }
+
+    #[test]
+    fn closing_or_minimizing_clears_editor_reveal() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let first = state.overlay_backdrop.generation;
+        assert!(state.claim_editor_reveal(first, 0));
+
+        assert_eq!(state.invalidate_editor_overlay(), Some(first));
+        state.editor_view = None;
+        assert!(!state.editor_revealed);
+        assert!(!state.claim_editor_reveal(first, 0));
+
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let reopened = state.overlay_backdrop.generation;
+        assert!(state.claim_editor_reveal(reopened, 0));
+        assert_eq!(state.mark_window_minimized(), Some(reopened));
+        assert!(!state.editor_revealed);
+        assert!(!state.claim_editor_reveal(state.overlay_backdrop.generation, 0));
+        state.minimized = false;
+        assert!(!state.claim_editor_reveal(reopened, 0));
+    }
+
+    #[test]
+    fn qa_editor_reveal_rejected_when_shutting_down() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let generation = state.overlay_backdrop.generation;
+        state.shutting_down = true;
+        assert!(!state.claim_editor_reveal(generation, state.editor_generation));
+        assert!(!state.editor_revealed);
     }
 
     #[test]
@@ -379,8 +645,10 @@ mod tests {
         assert!(collect_due_hibernations(&st, now).is_empty());
         assert_eq!(next_hibernate_wait(&st, now), None);
 
-        st.inactive_since
-            .insert("maxroll".to_string(), now - Duration::from_secs(40));
+        st.inactive_since.insert(
+            "maxroll".to_string(),
+            now - Duration::from_secs(DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS + 10),
+        );
         assert!(collect_due_hibernations(&st, now).is_empty());
 
         st.minimized = true;
@@ -389,6 +657,9 @@ mod tests {
             vec!["maxroll".to_string()]
         );
 
+        st.config.minimized_hibernate_after_secs = 300;
+        assert!(!is_hibernation_due(&st, "maxroll", now));
+        st.config.minimized_hibernate_after_secs = DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS;
         st.inactive_since
             .insert("maxroll".to_string(), now - Duration::from_secs(10));
         assert_eq!(
@@ -397,6 +668,104 @@ mod tests {
                 DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS - 10
             ))
         );
+    }
+
+    #[test]
+    fn keep_alive_changes_update_persisted_preferences_and_live_idle_timers() {
+        let now = Instant::now();
+        let mut st = make_test_state("lostark-bible");
+        st.live_labels.insert("maxroll".into(), "maxroll-1".into());
+        st.inactive_since.insert("maxroll".into(), now);
+
+        let entry = set_keep_alive_state(&mut st, "maxroll", None, now).unwrap();
+        assert!(entry.keep_alive);
+        assert!(keep_alive_ids_from_apps(&st.config.apps).contains("maxroll"));
+        assert!(is_keep_alive_state(&st, "maxroll"));
+        assert!(!st.inactive_since.contains_key("maxroll"));
+
+        let entry = set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert!(!entry.keep_alive);
+        assert!(!keep_alive_ids_from_apps(&st.config.apps).contains("maxroll"));
+        assert!(!is_keep_alive_state(&st, "maxroll"));
+        assert_eq!(st.inactive_since.get("maxroll"), Some(&now));
+
+        st.active_id = "maxroll".into();
+        set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert!(!st.inactive_since.contains_key("maxroll"));
+        st.minimized = true;
+        set_keep_alive_state(&mut st, "maxroll", Some(false), now).unwrap();
+        assert_eq!(st.inactive_since.get("maxroll"), Some(&now));
+    }
+
+    #[test]
+    fn tray_actions_wait_for_sidebar_and_drain_in_order() {
+        let mut st = make_test_state("lostark-bible");
+        st.minimized = true;
+        st.power_low.insert("sidebar".into());
+        st.pending_restore_actions
+            .push(PostRestoreAction::CheckForUpdates);
+        st.pending_restore_actions
+            .push(PostRestoreAction::SwitchApp("maxroll".into()));
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+
+        st.minimized = false;
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+        st.power_low.remove("sidebar");
+        assert!(take_post_restore_actions(&mut st, false).is_empty());
+        let actions = take_post_restore_actions(&mut st, true);
+        assert!(matches!(
+            actions.as_slice(),
+            [PostRestoreAction::CheckForUpdates, PostRestoreAction::SwitchApp(id)] if id == "maxroll"
+        ));
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+    }
+
+    #[test]
+    fn zero_timers_hibernate_the_active_tab_when_minimized() {
+        let now = Instant::now();
+        let mut st = make_test_state("maxroll");
+        st.config.hibernate_after_secs = 0;
+        st.config.minimized_hibernate_after_secs = 0;
+        st.live_labels.insert("maxroll".into(), "maxroll-1".into());
+        st.live_labels.insert("neria".into(), "neria-2".into());
+        assert_eq!(next_hibernate_wait(&st, now), None);
+
+        st.minimized = true;
+        mark_minimized_active_tab(&mut st, now);
+        assert_eq!(collect_due_hibernations(&st, now), ["maxroll"]);
+        st.active_id = "neria".into();
+        mark_minimized_active_tab(&mut st, now);
+        assert_eq!(collect_due_hibernations(&st, now), ["maxroll"]);
+    }
+
+    #[test]
+    fn background_reload_requires_activation_only_for_suspended_tabs() {
+        let mut st = make_test_state("lostark-bible");
+        assert!(!is_suspended_background_tab(&st, "maxroll", "maxroll-1"));
+        st.power_low.insert("maxroll-1".into());
+        st.power_low.insert("neria-2".into());
+        assert!(is_suspended_background_tab(&st, "maxroll", "maxroll-1"));
+        assert!(!is_suspended_background_tab(&st, "neria", "neria-2"));
+    }
+
+    #[test]
+    fn qa_keep_alive_unknown_id_is_noop_and_zero_timers_hibernate_multiple_tabs() {
+        let now = Instant::now();
+        let mut st = make_test_state("lostark-bible");
+        assert!(set_keep_alive_state(&mut st, "nonexistent", Some(true), now).is_none());
+
+        st.config.hibernate_after_secs = 0;
+        st.config.minimized_hibernate_after_secs = 0;
+        st.live_labels.insert("lostark-bible".into(), "lostark-bible-1".into());
+        st.live_labels.insert("maxroll".into(), "maxroll-2".into());
+        st.live_labels.insert("neria".into(), "neria-3".into());
+        st.inactive_since.insert("maxroll".into(), now);
+        st.minimized = true;
+        mark_minimized_active_tab(&mut st, now);
+
+        let mut due = collect_due_hibernations(&st, now);
+        due.sort();
+        assert_eq!(due, vec!["lostark-bible".to_string(), "maxroll".to_string()]);
     }
 
     #[test]
@@ -446,6 +815,7 @@ mod tests {
         let shared = Arc::new(SharedState {
             inner: Mutex::new(make_test_state("lostark-bible")),
             hibernate_cvar: Condvar::new(),
+            icon_io: Mutex::new(()),
         });
 
         let cloned = shared.clone();
@@ -487,6 +857,51 @@ mod tests {
         assert!(by_id("neria").keep_alive);
         assert_eq!(by_id("loa-sim").status, TabPowerStatus::Suspended);
         assert_eq!(by_id("maxroll").status, TabPowerStatus::Hibernated);
+        assert_eq!(
+            rail.power,
+            TabPowerSummary {
+                awake: 2,
+                sleeping: 5
+            }
+        );
+
+        st.minimized = true;
+        st.power_low.insert("lostark-bible-1".to_string());
+        assert_eq!(
+            build_rail_state(&st).power,
+            TabPowerSummary {
+                awake: 1,
+                sleeping: 6
+            }
+        );
+        st.live_labels.clear();
+        assert_eq!(
+            build_rail_state(&st).power,
+            TabPowerSummary {
+                awake: 0,
+                sleeping: 7
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_all_excludes_active_keep_alive_and_already_hibernated_tabs() {
+        let mut st = make_test_state("lostark-bible");
+        for id in ["lostark-bible", "neria", "loa-sim", "loseii"] {
+            st.live_labels.insert(id.to_string(), format!("{id}-1"));
+        }
+        st.power_low.insert("loa-sim-1".to_string());
+        for minimized in [false, true] {
+            st.minimized = minimized;
+            let mut eligible = sleep_all_inactive_ids(&st);
+            eligible.sort();
+            assert_eq!(eligible, ["loa-sim", "loseii"]);
+            assert_eq!(can_hibernate_tab(&st, "lostark-bible", true), minimized);
+        }
+        st.active_id = "loa-sim".to_string();
+        assert!(!can_hibernate_tab(&st, "loa-sim", false));
+        set_keep_alive_state(&mut st, "loseii", Some(true), Instant::now()).unwrap();
+        assert!(!can_hibernate_tab(&st, "loseii", false));
     }
 
     #[test]

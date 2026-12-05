@@ -4,39 +4,50 @@ A lightweight Windows desktop app that groups together the most-used Lost Ark to
 
 Instead of keeping a pile of browser tabs open in the background while playing, **LOA Dock** gives you quick sidebar access to your favorite Lost Ark websites while focusing on using as little RAM as possible.
 
-*(Yes i know it's basically a browser in a nutshell, without your 47 other tabs eating RAM in the middle of a raid.)*
+*(Yes, it's basically a browser in a nutshell—without your 47 other tabs eating RAM in the middle of a raid.)*
 
 ## Default Sites
 
-- **neria.lol** *(kept alive in the background by default)*
-- **Lostk Ark Bible (uwu.owo)**
-- **LOA Combat Power Simulator**
-- **Loseiir**
-- **Maxroll Upgrade Calculator**
-- **Honing Forecast**
-- **Bid Calculator**
+Configured in `config.json` on first launch:
+
+- **Neria** (`https://neria.lol/`) *(kept alive in the background by default)*
+- **Lost Ark Bible** (`https://lostark.bible/`)
+- **LOA Sim** (`https://loa-sim.pages.dev/`)
+- **Loseii** (`https://www.loseii.com/`)
+- **Maxroll Upgrade Calculator** (`https://maxroll.gg/lost-ark/upgrade-calculator`)
+- **Honing Forecast** (`https://honing-forecast.com/`)
+- **Bid Calculator** (`https://lostarkstuff.vercel.app/bid-calculator`)
 
 ## Features
 
-- **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after a short idle time to free memory, while tabs marked **Keep alive** stay ready in the background.
+- **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after an idle timeout (60s by default, or 60s when minimized/in tray) to free memory, while tabs marked **Keep alive** stay ready in the background.
+- **Custom dark titlebar:**
+  - **Always-on-Top Pin** button (`Ctrl+Shift+P`) to keep LOA Dock pinned above your game or other windows.
+  - **Tab Power & RAM Status Pill** showing live `awake · sleeping` tab counts, current process working-set MB on hover, and one-click **Sleep All Inactive** with working-set trim.
+  - **Hover Click-to-Copy URL** chip (`Copy URL`) for the active tab.
+- **Global Quick Summon / Hide Hotkey:** Press `Ctrl+Shift+L` (default) from anywhere—even while hidden in the system tray—to show or hide LOA Dock. Configurable or disableable via Settings or `globalHotkey` in `config.json`.
+- **Per-app zoom persistence:** Zoom individual sites between `50%` and `200%` (`0.50`–`2.00`) using `Ctrl+`, `Ctrl-`, `Ctrl+0`, or `Ctrl+Scroll` while keeping the app chrome locked at 100%. Saved per app via `zoomFactor` in `config.json`.
 - **Customizable sidebar:**
   - Click **+** to add any custom website (automatically fetches the site's icon directly, or lets you upload a custom PNG/JPEG).
   - Drag and drop apps in the sidebar (or press `Alt+Up` / `Alt+Down`) to reorder them.
   - Right-click any app to reload, reset to home, toggle **Keep alive**, sleep immediately, edit, or remove.
-- **System tray support:** Closes to the system tray by default so it stays out of your way while in-game.
-- **Keyboard shortcuts:**
-  - `Ctrl+1`–`Ctrl+9` — Switch to app by position
-  - `Ctrl+Tab` / `Ctrl+Shift+Tab` — Cycle through apps
-  - `Alt+Left` / `Alt+Right` — Back / Forward
-  - `Ctrl+R` or `F5` — Reload current app
+- **Built-in Settings Drawer (`⚙` in sidebar):**
+  - **Sleep timers:** Quick presets (*Aggressive 15 s*, *Balanced 60 s · Default*, *Relaxed 5 min*) plus custom `0`–`86400`s inputs for inactive tabs and minimized/tray state.
+  - **Windows behavior:** Toggle *Minimize to system tray*, *Close button hides to system tray*, and *Start with Windows* (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+  - **Global hotkey:** Enable/disable and reconfigure the show/hide shortcut live.
+  - Shares the blurred live-page backdrop with the Add/Edit Website overlay and unloads the overlay webview on close for 0 MB idle RAM.
+- **System tray support:** Minimizes and closes to the system tray by default so it stays out of your way while in-game.
 
-## Building from Source (Windows)
+## Keyboard Shortcuts
 
-Requires [Rust](https://rustup.rs/) and WebView2 (pre-installed on Windows 10/11).
-
-```powershell
-cd src-tauri
-cargo build --release --bin loa-dock
-```
-
-The compiled executable will be at `src-tauri\target\release\loa-dock.exe`.
+| Shortcut | Action |
+|---|---|
+| `Ctrl+Shift+L` | Global quick summon / hide window (default; configurable in Settings) |
+| `Ctrl+Shift+P` | Toggle Always-on-Top pin |
+| `Ctrl+1`–`Ctrl+9` | Switch to app by position |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle through apps |
+| `Alt+Left` / `Alt+Right` | Back / Forward |
+| `Alt+Home` | Reset current app to its home URL |
+| `Ctrl+R` or `F5` | Reload current app |
+| `Ctrl+` / `Ctrl-` / `Ctrl+0` / `Ctrl+Scroll` | Zoom current app in / out / reset (`0.50`–`2.00`) |
+| `Alt+Up` / `Alt+Down` | Reorder apps in sidebar |

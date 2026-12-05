@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 use tauri::Url;
@@ -10,7 +10,7 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const STATE_FILE_NAME: &str = "state.json";
 
 pub const DEFAULT_HIBERNATE_AFTER_SECS: u64 = 60;
-pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 30;
+pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 60;
 pub const MAX_HIBERNATE_SECS: u64 = 86_400;
 
 pub const INITIAL_WIDTH: f64 = 1400.0;
@@ -19,7 +19,7 @@ pub const MIN_WINDOW_WIDTH: u32 = 480;
 pub const MIN_WINDOW_HEIGHT: u32 = 360;
 const MAX_WINDOW_DIM: u32 = 16_384;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigEntry {
     pub id: String,
@@ -29,9 +29,11 @@ pub struct AppConfigEntry {
     pub icon: String,
     #[serde(default)]
     pub keep_alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_factor: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -44,8 +46,61 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: Option<String>,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub hibernate_after_secs: i64,
+    pub minimized_hibernate_after_secs: i64,
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub global_hotkey: Option<String>,
+}
+
+impl AppSettings {
+    pub const PRESETS: [i64; 3] = [15, 60, 300];
+
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            hibernate_after_secs: config.hibernate_after_secs as i64,
+            minimized_hibernate_after_secs: config.minimized_hibernate_after_secs as i64,
+            minimize_to_tray: config.minimize_to_tray,
+            close_to_tray: config.close_to_tray,
+            global_hotkey: crate::platform::validate_global_hotkey(config.global_hotkey.as_deref())
+                .unwrap_or_else(|_| config.global_hotkey.clone()),
+        }
+    }
+
+    pub fn preset(&self) -> Option<i64> {
+        Self::PRESETS.into_iter().find(|&secs| {
+            self.hibernate_after_secs == secs && self.minimized_hibernate_after_secs == secs
+        })
+    }
+
+    pub fn validated(mut self) -> Result<Self, String> {
+        self.global_hotkey = crate::platform::validate_global_hotkey(self.global_hotkey.as_deref())
+            .map_err(|error| format!("Invalid global hotkey: {error}."))?;
+        self.hibernate_after_secs = self
+            .hibernate_after_secs
+            .clamp(0, MAX_HIBERNATE_SECS as i64);
+        self.minimized_hibernate_after_secs = self
+            .minimized_hibernate_after_secs
+            .clamp(0, MAX_HIBERNATE_SECS as i64);
+        Ok(self)
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        config.hibernate_after_secs = self.hibernate_after_secs as u64;
+        config.minimized_hibernate_after_secs = self.minimized_hibernate_after_secs as u64;
+        config.minimize_to_tray = self.minimize_to_tray;
+        config.close_to_tray = self.close_to_tray;
+        config.global_hotkey.clone_from(&self.global_hotkey);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,6 +115,32 @@ pub struct WindowBounds {
 }
 
 impl WindowBounds {
+    pub fn captured(previous: Option<Self>, normal: Option<Self>, maximized: bool) -> Option<Self> {
+        if maximized {
+            return previous.map(|bounds| Self {
+                maximized: true,
+                ..bounds
+            });
+        }
+        normal.or(previous)
+    }
+
+    pub fn intersects_monitor(
+        self,
+        position: tauri::PhysicalPosition<i32>,
+        size: tauri::PhysicalSize<u32>,
+        scale: f64,
+    ) -> bool {
+        let origin = position.to_logical::<f64>(scale);
+        let size = size.to_logical::<f64>(scale);
+        let x = f64::from(self.x);
+        let y = f64::from(self.y);
+        x < origin.x + size.width
+            && x + f64::from(self.width) > origin.x
+            && y < origin.y + size.height
+            && y + f64::from(self.height) > origin.y
+    }
+
     pub fn sanitized(self) -> Option<Self> {
         // Reject Windows minimized sentinel coordinates (-32000) or absurd values.
         if self.x <= -10_000 || self.y <= -10_000 || self.x >= 32_000 || self.y >= 32_000 {
@@ -119,6 +200,37 @@ fn default_close_to_tray() -> bool {
     true
 }
 
+fn default_global_hotkey() -> Option<String> {
+    Some("Ctrl+Shift+L".to_owned())
+}
+
+pub const DEFAULT_ZOOM: f64 = 1.0;
+
+pub fn sanitize_zoom(factor: f64) -> Option<f64> {
+    factor
+        .is_finite()
+        .then(|| (factor.clamp(0.50, 2.00) * 100.0).round() / 100.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomStep {
+    In,
+    Out,
+    Reset,
+}
+
+impl ZoomStep {
+    pub fn apply(self, current: f64) -> f64 {
+        let current = sanitize_zoom(current).unwrap_or(DEFAULT_ZOOM);
+        let next = match self {
+            Self::In => current + 0.10,
+            Self::Out => current - 0.10,
+            Self::Reset => DEFAULT_ZOOM,
+        };
+        sanitize_zoom(next).unwrap_or(DEFAULT_ZOOM)
+    }
+}
+
 pub fn default_config() -> AppConfig {
     AppConfig {
         version: 1,
@@ -126,6 +238,7 @@ pub fn default_config() -> AppConfig {
         minimized_hibernate_after_secs: DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS,
         minimize_to_tray: true,
         close_to_tray: true,
+        global_hotkey: default_global_hotkey(),
         apps: vec![
             AppConfigEntry {
                 id: "neria".to_string(),
@@ -133,6 +246,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://neria.lol/".to_string(),
                 icon: "icons/app2.png".to_string(),
                 keep_alive: true,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "lostark-bible".to_string(),
@@ -140,6 +254,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://lostark.bible/".to_string(),
                 icon: "icons/app1.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "loa-sim".to_string(),
@@ -147,6 +262,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://loa-sim.pages.dev/".to_string(),
                 icon: "icons/app3.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "loseii".to_string(),
@@ -154,6 +270,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://www.loseii.com/".to_string(),
                 icon: "icons/app4.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "maxroll".to_string(),
@@ -161,6 +278,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://maxroll.gg/lost-ark/upgrade-calculator".to_string(),
                 icon: "icons/app5.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "honing-forecast".to_string(),
@@ -168,6 +286,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://honing-forecast.com/".to_string(),
                 icon: "icons/app6.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "bid-calc".to_string(),
@@ -175,6 +294,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://lostarkstuff.vercel.app/bid-calculator".to_string(),
                 icon: "icons/app7.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
         ],
     }
@@ -334,6 +454,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             url: url.into(),
             icon,
             keep_alive: entry.keep_alive,
+            zoom_factor: entry.zoom_factor.and_then(sanitize_zoom),
         });
     }
 
@@ -349,52 +470,43 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             .min(MAX_HIBERNATE_SECS),
         minimize_to_tray: parsed.minimize_to_tray,
         close_to_tray: parsed.close_to_tray,
+        global_hotkey: parsed.global_hotkey,
         apps: valid_apps,
     })
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let Ok(json) = serde_json::to_string_pretty(value) else {
-        return;
-    };
+    let json = serde_json::to_string_pretty(value)?;
     let tmp_path: PathBuf = path.with_extension("json.tmp");
-    if fs::write(&tmp_path, json).is_err() {
-        return;
+    fs::write(&tmp_path, json)?;
+    let result = fs::rename(&tmp_path, path);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    if fs::rename(&tmp_path, path).is_err() {
-        // On Windows rename fails if destination already exists on older FS semantics; replace safely.
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp_path, path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-    }
+    result
+}
+
+pub fn load_saved_config(dir: &Path) -> Option<AppConfig> {
+    parse_config_str(&fs::read_to_string(dir.join(CONFIG_FILE_NAME)).ok()?)
 }
 
 pub fn load_or_init_config(dir: &Path) -> AppConfig {
     let path = dir.join(CONFIG_FILE_NAME);
     if path.exists() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(cfg) = parse_config_str(&raw) {
-                return cfg;
-            }
-        }
         // Keep broken user file untouched so edits aren't lost; run with safe defaults.
-        return default_config();
+        return load_saved_config(dir).unwrap_or_else(default_config);
     }
 
     let defaults = default_config();
-    atomic_write_json(&path, &defaults);
+    let _ = atomic_write_json(&path, &defaults);
     defaults
 }
 
-pub fn save_config(dir: &Path, cfg: &AppConfig) {
-    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg);
+pub fn save_config(dir: &Path, cfg: &AppConfig) -> io::Result<()> {
+    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg)
 }
 
 pub fn load_session_state(dir: &Path) -> SessionState {
@@ -410,12 +522,279 @@ pub fn load_session_state(dir: &Path) -> SessionState {
 }
 
 pub fn save_session_state(dir: &Path, state: &SessionState) {
-    atomic_write_json(&dir.join(STATE_FILE_NAME), state);
+    let _ = atomic_write_json(&dir.join(STATE_FILE_NAME), state);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_validate_timer_bounds_and_match_only_exact_presets() {
+        let defaults = AppSettings::from_config(&default_config());
+        assert_eq!(defaults.preset(), Some(60));
+        for seconds in [15, 60, 300] {
+            let settings = AppSettings {
+                hibernate_after_secs: seconds,
+                minimized_hibernate_after_secs: seconds,
+                ..defaults.clone()
+            };
+            assert_eq!(settings.preset(), Some(seconds));
+            assert_eq!(
+                AppSettings {
+                    minimized_hibernate_after_secs: seconds + 1,
+                    ..settings
+                }
+                .preset(),
+                None
+            );
+        }
+        for (inactive, minimized, expected) in [
+            (i64::MIN, i64::MAX, (0, 86_400)),
+            (86_401, -1, (86_400, 0)),
+            (0, 86_400, (0, 86_400)),
+            (12, 2_400, (12, 2_400)),
+        ] {
+            let settings = AppSettings {
+                hibernate_after_secs: inactive,
+                minimized_hibernate_after_secs: minimized,
+                ..defaults.clone()
+            }
+            .validated()
+            .unwrap();
+            assert_eq!(
+                (
+                    settings.hibernate_after_secs,
+                    settings.minimized_hibernate_after_secs
+                ),
+                expected
+            );
+            assert_eq!(settings.preset(), None);
+        }
+    }
+
+    #[test]
+    fn settings_validate_hotkey_before_applying_changes() {
+        let config = default_config();
+        let mut saved = config.clone();
+        let settings = AppSettings::from_config(&config);
+        for invalid in ["Ctrl++L", "L", "Ctrl+Ctrl+L", "Ctrl+F13"] {
+            let pending = AppSettings {
+                hibernate_after_secs: 0,
+                global_hotkey: Some(invalid.to_owned()),
+                ..settings.clone()
+            };
+            let result = pending.validated().map(|valid| valid.apply_to(&mut saved));
+            assert!(result.unwrap_err().starts_with("Invalid global hotkey:"));
+            assert_eq!(saved, config);
+        }
+        for disabled in [None, Some(""), Some(" \t "), Some(" nOnE ")] {
+            let valid = AppSettings {
+                global_hotkey: disabled.map(str::to_owned),
+                ..settings.clone()
+            }
+            .validated()
+            .unwrap();
+            valid.apply_to(&mut saved);
+            assert_eq!(saved.global_hotkey, None);
+            let legacy = AppConfig {
+                global_hotkey: disabled.map(str::to_owned),
+                ..config.clone()
+            };
+            assert_eq!(AppSettings::from_config(&legacy).global_hotkey, None);
+        }
+        let valid = AppSettings {
+            global_hotkey: Some(" Alt+Win+F1 ".to_owned()),
+            ..settings
+        }
+        .validated()
+        .unwrap();
+        valid.apply_to(&mut saved);
+        assert_eq!(saved.global_hotkey.as_deref(), Some("Alt+Win+F1"));
+    }
+
+    #[test]
+    fn zoom_rounds_clamps_and_rejects_non_finite_values() {
+        assert_eq!(sanitize_zoom(0.01), Some(0.50));
+        assert_eq!(sanitize_zoom(0.50), Some(0.50));
+        assert_eq!(sanitize_zoom(1.234), Some(1.23));
+        assert_eq!(sanitize_zoom(1.236), Some(1.24));
+        assert_eq!(sanitize_zoom(2.00), Some(2.00));
+        assert_eq!(sanitize_zoom(3.0), Some(2.00));
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sanitize_zoom(invalid), None);
+        }
+    }
+
+    #[test]
+    fn zoom_steps_accumulate_without_drift_and_reset_to_default() {
+        let mut current = DEFAULT_ZOOM;
+        for expected in [
+            1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 1.70, 1.80, 1.90, 2.00, 2.00,
+        ] {
+            current = ZoomStep::In.apply(current);
+            assert_eq!(current, expected);
+        }
+        assert_eq!(ZoomStep::Out.apply(1.25), 1.15);
+        assert_eq!(ZoomStep::Out.apply(0.55), 0.50);
+        assert_eq!(ZoomStep::Out.apply(0.50), 0.50);
+        assert_eq!(ZoomStep::Reset.apply(1.60), DEFAULT_ZOOM);
+        assert_eq!(ZoomStep::In.apply(f64::NAN), 1.10);
+    }
+
+    #[test]
+    fn legacy_config_defaults_hotkey_and_omits_unset_zoom_on_roundtrip() {
+        let legacy = r#"{"apps":[{"id":"one","name":"One","url":"https://one.example/"}]}"#;
+        let mut cfg = parse_config_str(legacy).unwrap();
+        assert_eq!(cfg.global_hotkey.as_deref(), Some("Ctrl+Shift+L"));
+        assert_eq!(cfg.apps[0].zoom_factor, None);
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("zoomFactor"));
+        assert_eq!(parse_config_str(&serialized), Some(cfg.clone()));
+
+        for disabled in [None, Some(String::new()), Some("none".to_string())] {
+            cfg.global_hotkey = disabled.clone();
+            cfg.apps[0].zoom_factor = Some(3.25);
+            let parsed = parse_config_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(parsed.global_hotkey, disabled);
+            assert_eq!(parsed.apps[0].zoom_factor, Some(2.00));
+        }
+    }
+
+    #[test]
+    fn qa_config_handles_json_null_hotkey_negative_zoom_and_non_finite_steps() {
+        let raw = r#"{
+            "globalHotkey": null,
+            "apps": [{"id": "one", "name": "One", "url": "https://one.example/", "zoomFactor": -5.0}]
+        }"#;
+        let cfg = parse_config_str(raw).unwrap();
+        assert_eq!(cfg.global_hotkey, None);
+        assert_eq!(cfg.apps[0].zoom_factor, Some(0.50));
+
+        let bad_zoom_type = r#"{
+            "apps": [{"id": "one", "name": "One", "url": "https://one.example/", "zoomFactor": "1.5"}]
+        }"#;
+        assert!(parse_config_str(bad_zoom_type).is_none());
+
+        assert_eq!(ZoomStep::Out.apply(f64::NEG_INFINITY), 0.90);
+        assert_eq!(ZoomStep::Reset.apply(f64::NAN), DEFAULT_ZOOM);
+        assert_eq!(ZoomStep::Reset.apply(f64::INFINITY), DEFAULT_ZOOM);
+    }
+
+    #[test]
+    fn qa_settings_clamps_extremes_and_rejects_invalid_hotkey_before_apply() {
+        let clamped = AppSettings {
+            hibernate_after_secs: i64::MIN,
+            minimized_hibernate_after_secs: i64::MAX,
+            minimize_to_tray: false,
+            close_to_tray: true,
+            global_hotkey: Some("  none  ".to_string()),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(clamped.hibernate_after_secs, 0);
+        assert_eq!(clamped.minimized_hibernate_after_secs, MAX_HIBERNATE_SECS as i64);
+        assert_eq!(clamped.global_hotkey, None);
+        assert_eq!(clamped.preset(), None);
+
+        let asymmetric = AppSettings {
+            hibernate_after_secs: 15,
+            minimized_hibernate_after_secs: 60,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            global_hotkey: Some("Ctrl+Shift+L".to_string()),
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(asymmetric.preset(), None);
+
+        let invalid = AppSettings {
+            hibernate_after_secs: 60,
+            minimized_hibernate_after_secs: 60,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            global_hotkey: Some("Ctrl+Escape".to_string()),
+        }
+        .validated();
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn maximizing_preserves_the_previous_normal_rectangle() {
+        let normal = WindowBounds {
+            x: 240,
+            y: 120,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        let maximized_frame = WindowBounds {
+            x: -8,
+            y: -8,
+            width: 1920,
+            height: 1040,
+            maximized: true,
+        };
+        let captured = WindowBounds::captured(Some(normal), Some(maximized_frame), true);
+        assert_eq!(
+            captured,
+            Some(WindowBounds {
+                maximized: true,
+                ..normal
+            })
+        );
+        assert_eq!(
+            WindowBounds::captured(captured, Some(normal), false),
+            Some(normal)
+        );
+    }
+
+    #[test]
+    fn startup_bounds_require_overlap_with_a_connected_monitor() {
+        let bounds = WindowBounds {
+            x: -1250,
+            y: 20,
+            width: 1200,
+            height: 800,
+            maximized: true,
+        };
+        let size = tauri::PhysicalSize::new(1920, 1080);
+        let primary = tauri::PhysicalPosition::new(0, 0);
+        let secondary = tauri::PhysicalPosition::new(-1920, 0);
+        assert_eq!(
+            Some(bounds).filter(|b| b.intersects_monitor(primary, size, 1.0)),
+            None
+        );
+        assert!(bounds.intersects_monitor(secondary, size, 1.5));
+        assert!(!WindowBounds { x: -1200, ..bounds }.intersects_monitor(primary, size, 1.0));
+        assert!(WindowBounds { x: -1199, ..bounds }.intersects_monitor(primary, size, 1.0));
+    }
+
+    #[test]
+    fn qa_captured_bounds_without_previous_never_persists_maximized_frame() {
+        let maximized_frame = WindowBounds {
+            x: -8,
+            y: -8,
+            width: 1920,
+            height: 1040,
+            maximized: true,
+        };
+        assert_eq!(WindowBounds::captured(None, Some(maximized_frame), true), None);
+        assert_eq!(WindowBounds::captured(None, None, true), None);
+
+        // Negative-Y monitor above primary (e.g. stacked display at 2.0 scale)
+        let above = tauri::PhysicalPosition::new(0, -2160);
+        let uhd = tauri::PhysicalSize::new(3840, 2160);
+        let on_upper = WindowBounds {
+            x: 100,
+            y: -900,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert!(on_upper.intersects_monitor(above, uhd, 2.0));
+        assert!(!on_upper.intersects_monitor(tauri::PhysicalPosition::new(0, 0), uhd, 2.0));
+    }
 
     #[test]
     fn config_validation_accepts_valid_entries_and_filters_unsafe_ones() {
@@ -536,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn config_and_session_state_roundtrip_on_disk() {
+    fn settings_roundtrip_preserves_apps_zoom_keep_alive_and_session_state() {
         let dir = std::env::temp_dir().join(format!(
             "arkesia-test-{}-{}",
             std::process::id(),
@@ -547,9 +926,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let cfg = load_or_init_config(&dir);
+        let mut cfg = load_or_init_config(&dir);
         assert_eq!(cfg.apps.len(), 7);
         assert!(dir.join(CONFIG_FILE_NAME).exists());
+        cfg.apps[0].zoom_factor = Some(1.25);
+        cfg.apps.push(AppConfigEntry {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            url: "https://example.org/".to_owned(),
+            icon: String::new(),
+            keep_alive: true,
+            zoom_factor: Some(0.80),
+        });
+        save_config(&dir, &cfg).unwrap();
 
         let state = SessionState {
             version: 1,
@@ -563,9 +952,32 @@ mod tests {
             }),
         };
         save_session_state(&dir, &state);
-        let loaded = load_session_state(&dir);
-        assert_eq!(loaded.last_active_app_id.as_deref(), Some("neria"));
-        assert_eq!(loaded.window, state.window);
+        let session_before = fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+
+        let mut saved = load_saved_config(&dir).unwrap();
+        AppSettings {
+            hibernate_after_secs: 0,
+            minimized_hibernate_after_secs: 300,
+            minimize_to_tray: false,
+            close_to_tray: false,
+            global_hotkey: None,
+        }
+        .validated()
+        .unwrap()
+        .apply_to(&mut saved);
+        save_config(&dir, &saved).unwrap();
+
+        let loaded = load_saved_config(&dir).unwrap();
+        assert_eq!(loaded, saved);
+        assert_eq!(loaded.apps, cfg.apps);
+        assert_eq!(loaded.version, cfg.version);
+        assert_eq!(loaded.hibernate_after_secs, 0);
+        assert_eq!(loaded.minimized_hibernate_after_secs, 300);
+        assert!(!loaded.minimize_to_tray);
+        assert!(!loaded.close_to_tray);
+        assert_eq!(loaded.global_hotkey, None);
+        assert_eq!(load_session_state(&dir), state);
+        assert_eq!(fs::read(dir.join(STATE_FILE_NAME)).unwrap(), session_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
