@@ -6,6 +6,7 @@ document.addEventListener("contextmenu", (event) => event.preventDefault());
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 const backdrop = document.getElementById("backdrop");
+const backdropImage = document.getElementById("overlay-backdrop");
 const titleEl = document.getElementById("editor-title");
 const closeBtn = document.getElementById("close-btn");
 const form = document.getElementById("editor-form");
@@ -52,8 +53,50 @@ let busy = false;
 let fetchTimer = null;
 let contextRequest = 0;
 let initialStartup = null;
+let overlayGeneration = 0;
+let clearedGeneration = 0;
+let backdropUrl = null;
+
+function clearBackdropImage() {
+  if (!backdropUrl) return;
+  backdropImage.classList.remove("is-ready");
+  backdropImage.removeAttribute("src");
+  URL.revokeObjectURL(backdropUrl);
+  backdropUrl = null;
+}
+
+function discardOverlayBackdrop(generation) {
+  if (!Number.isSafeInteger(generation)) return;
+  clearedGeneration = Math.max(clearedGeneration, generation);
+  if (overlayGeneration <= clearedGeneration) {
+    overlayGeneration = 0;
+    clearBackdropImage();
+  }
+}
+
+async function loadOverlayBackdrop(generation) {
+  if (!generation || generation !== overlayGeneration || backdropUrl) return;
+  const bytes = await invoke("get_overlay_backdrop", { overlayGeneration: generation }).catch(() => null);
+  if (!bytes || generation !== overlayGeneration || backdropUrl) return;
+  const data = new Uint8Array(bytes);
+  if (!data.byteLength) return;
+
+  const url = URL.createObjectURL(new Blob([data], { type: "image/jpeg" }));
+  backdropUrl = url;
+  backdropImage.src = url;
+  try {
+    await backdropImage.decode();
+    if (backdropUrl === url && overlayGeneration === generation) {
+      backdropImage.classList.add("is-ready");
+    }
+  } catch {
+    if (backdropUrl === url) clearBackdropImage();
+  }
+}
 
 function closeEditor() {
+  ++contextRequest;
+  discardOverlayBackdrop(overlayGeneration);
   clearTimeout(fetchTimer);
   invoke("close_app_editor").catch(() => {});
 }
@@ -222,7 +265,12 @@ async function loadContext() {
   clearTimeout(fetchTimer);
 
   const ctx = await invoke("get_editor_context");
-  if (!ctx || request !== contextRequest) return;
+  if (!ctx || request !== contextRequest || ctx.overlayGeneration <= clearedGeneration) return;
+  if (ctx.overlayGeneration !== overlayGeneration) {
+    clearBackdropImage();
+    overlayGeneration = ctx.overlayGeneration;
+    loadOverlayBackdrop(overlayGeneration);
+  }
   backdrop.hidden = ctx.settings;
   settingsBackdrop.hidden = !ctx.settings;
   if (ctx.settings) {
@@ -534,10 +582,21 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+window.addEventListener("pagehide", () => {
+  ++contextRequest;
+  discardOverlayBackdrop(overlayGeneration);
+});
+
+window.chrome?.webview?.addEventListener("message", ({ data }) => {
+  if (data?.event === "overlay-backdrop-ready") {
+    loadOverlayBackdrop(data.generation);
+  } else if (data?.event === "overlay-backdrop-cleared") {
+    discardOverlayBackdrop(data.generation);
+  }
+});
+
 async function init() {
-  await listen("editor-context-changed", () => {
-    loadContext().catch(() => {});
-  });
+  await listen("editor-context-changed", () => loadContext().catch(() => {}));
   await loadContext();
 }
 

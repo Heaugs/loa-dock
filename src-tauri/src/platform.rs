@@ -1185,6 +1185,13 @@ pub fn open_folder_in_file_manager(dir: &Path) {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
 pub fn copy_text_to_clipboard(window: &Window, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
@@ -1200,8 +1207,6 @@ pub fn copy_text_to_clipboard(window: &Window, text: &str) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalAlloc(uflags: u32, dwbytes: usize) -> *mut std::ffi::c_void;
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
         fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
 
@@ -1263,6 +1268,204 @@ pub fn suspend_webview(wv: &Webview) {
 #[cfg(not(windows))]
 pub fn suspend_webview(wv: &Webview) {
     let _ = wv.hide();
+}
+
+#[cfg(any(windows, test))]
+const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn preview_length(logical_size: u64, capacity: usize) -> Option<usize> {
+    let len = usize::try_from(logical_size).ok()?;
+    ((5..=MAX_PREVIEW_BYTES).contains(&len) && len <= capacity).then_some(len)
+}
+
+#[cfg(any(windows, test))]
+fn is_jpeg_preview(bytes: &[u8]) -> bool {
+    preview_length(bytes.len() as u64, bytes.len()).is_some()
+        && bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && bytes.ends_with(&[0xff, 0xd9])
+}
+
+#[cfg(windows)]
+mod webview_preview {
+    use super::{is_jpeg_preview, preview_length, GlobalLock, GlobalUnlock, Webview};
+    use std::{ffi::c_void, ptr::null_mut, slice};
+    use webview2_com::{
+        CapturePreviewCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+        },
+    };
+    use windows_core::{IUnknown, Interface, BOOL, HRESULT};
+
+    type HGlobal = *mut c_void;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(
+            global: HGlobal,
+            delete_on_release: BOOL,
+            stream: *mut *mut c_void,
+        ) -> HRESULT;
+        fn GetHGlobalFromStream(stream: *mut c_void, global: *mut HGlobal) -> HRESULT;
+    }
+
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn IStream_Size(stream: *mut c_void, size: *mut u64) -> HRESULT;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalSize(global: HGlobal) -> usize;
+    }
+
+    struct LockedGlobal(HGlobal);
+
+    impl Drop for LockedGlobal {
+        fn drop(&mut self) {
+            unsafe { GlobalUnlock(self.0) };
+        }
+    }
+
+    fn read_jpeg(stream: &IUnknown) -> Option<Vec<u8>> {
+        let mut global = null_mut();
+        let mut logical_size = 0;
+        unsafe {
+            IStream_Size(stream.as_raw(), &mut logical_size).ok().ok()?;
+            GetHGlobalFromStream(stream.as_raw(), &mut global)
+                .ok()
+                .ok()?;
+            let len = preview_length(logical_size, GlobalSize(global))?;
+            let ptr = GlobalLock(global).cast::<u8>();
+            if ptr.is_null() {
+                return None;
+            }
+            let _lock = LockedGlobal(global);
+            let bytes = slice::from_raw_parts(ptr, len);
+            is_jpeg_preview(bytes).then(|| bytes.to_vec())
+        }
+    }
+
+    struct Completion<F: FnOnce(Option<Vec<u8>>)>(Option<F>);
+
+    impl<F: FnOnce(Option<Vec<u8>>)> Drop for Completion<F> {
+        fn drop(&mut self) {
+            if let Some(on_complete) = self.0.take() {
+                on_complete(None);
+            }
+        }
+    }
+
+    pub fn capture_webview_preview(
+        wv: &Webview,
+        is_current: impl FnOnce() -> bool + Send + 'static,
+        on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+    ) {
+        let mut completion = Completion(Some(on_complete));
+        let _ = wv.with_webview(move |pw| unsafe {
+            let Ok(core) = pw.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let mut suspended = BOOL::default();
+            if core3.IsSuspended(&mut suspended).is_err() || suspended.as_bool() {
+                return;
+            }
+
+            let mut stream = null_mut();
+            if CreateStreamOnHGlobal(null_mut(), BOOL::from(true), &mut stream).is_err()
+                || stream.is_null()
+            {
+                return;
+            }
+            // The generated ABI accepts IStream directly; IUnknown owns its COM reference.
+            let stream = IUnknown::from_raw(stream);
+            let completed_stream = stream.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                let on_complete = completion.0.take().expect("capture completion called once");
+                let jpeg = result
+                    .ok()
+                    .filter(|()| is_current())
+                    .and_then(|()| read_jpeg(&completed_stream));
+                on_complete(jpeg);
+                Ok(())
+            }));
+            let _ = (core.vtable().CapturePreview)(
+                core.as_raw(),
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                stream.as_raw(),
+                handler.as_raw(),
+            );
+        });
+    }
+}
+
+#[cfg(windows)]
+pub use webview_preview::capture_webview_preview;
+
+#[cfg(not(windows))]
+pub fn capture_webview_preview(
+    _wv: &Webview,
+    _is_current: impl FnOnce() -> bool + Send + 'static,
+    on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+) {
+    on_complete(None);
+}
+
+#[cfg(windows)]
+pub fn post_webview_message(wv: &Webview, message: String) {
+    let message = to_wide_null(&message);
+    let _ = wv.with_webview(move |pw| unsafe {
+        if let Ok(core) = pw.controller().CoreWebView2() {
+            let _ = core.PostWebMessageAsJson(windows_core::PCWSTR(message.as_ptr()));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn post_webview_message(_wv: &Webview, _message: String) {}
+
+#[cfg(test)]
+mod webview_preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_length_respects_stream_size_and_allocation() {
+        let limit = MAX_PREVIEW_BYTES as u64;
+        assert_eq!(preview_length(0, MAX_PREVIEW_BYTES), None);
+        assert_eq!(preview_length(32, 31), None);
+        assert_eq!(preview_length(32, 64), Some(32));
+        assert_eq!(
+            preview_length(limit, MAX_PREVIEW_BYTES + 1),
+            Some(MAX_PREVIEW_BYTES)
+        );
+        assert_eq!(preview_length(limit + 1, MAX_PREVIEW_BYTES + 1), None);
+    }
+
+    #[test]
+    fn jpeg_preview_rejects_empty_malformed_and_oversized_buffers() {
+        // A 1×1 grayscale JPEG with a single zero block.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xc4, 0, 38]);
+        for table in [0, 0x10] {
+            jpeg.extend([table, 1]);
+            jpeg.extend([0; 16]);
+        }
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
+        assert!(is_jpeg_preview(&jpeg));
+        assert!(!is_jpeg_preview(&[]));
+        assert!(!is_jpeg_preview(&[0xff, 0xd8, 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(&jpeg[1..]));
+        assert!(!is_jpeg_preview(&jpeg[..jpeg.len() - 1]));
+        jpeg.resize(MAX_PREVIEW_BYTES + 1, 0);
+        jpeg[MAX_PREVIEW_BYTES - 1..].copy_from_slice(&[0xff, 0xd9]);
+        assert!(!is_jpeg_preview(&jpeg));
+    }
 }
 
 #[cfg(windows)]

@@ -121,12 +121,26 @@ pub enum EditorView {
     Settings(Option<bool>),
 }
 
+#[derive(Default)]
+pub struct OverlayBackdrop {
+    pub generation: u64,
+    jpeg: Option<Vec<u8>>,
+}
+
+impl OverlayBackdrop {
+    fn invalidate(&mut self) {
+        self.generation += 1;
+        self.jpeg = None;
+    }
+}
+
 pub struct AppState {
     pub branding: AppBranding,
     pub config: AppConfig,
     pub config_dir: PathBuf,
     pub editor_view: Option<EditorView>,
     pub editor_generation: u64,
+    pub overlay_backdrop: OverlayBackdrop,
     pub active_id: String,
     pub next_gen: u64,
     pub minimized: bool,
@@ -149,6 +163,43 @@ pub struct AppState {
     pub loading_tabs: HashSet<String>,
     // app_id -> (can_go_back, can_go_forward) reported by WebView2
     pub nav_history: HashMap<String, (bool, bool)>,
+}
+
+impl AppState {
+    pub fn invalidate_overlay_backdrop(&mut self) -> Option<u64> {
+        let previous = self
+            .editor_view
+            .as_ref()
+            .map(|_| self.overlay_backdrop.generation);
+        self.overlay_backdrop.invalidate();
+        previous
+    }
+
+    pub fn mark_window_minimized(&mut self) -> Option<u64> {
+        self.minimized = true;
+        self.invalidate_overlay_backdrop()
+    }
+
+    pub fn overlay_is_current(&self, overlay_generation: u64) -> bool {
+        self.editor_view.is_some()
+            && !self.minimized
+            && self.overlay_backdrop.generation == overlay_generation
+    }
+
+    pub fn store_overlay_backdrop(&mut self, overlay_generation: u64, jpeg: Vec<u8>) -> bool {
+        if !self.overlay_is_current(overlay_generation) {
+            return false;
+        }
+        self.overlay_backdrop.jpeg = Some(jpeg);
+        true
+    }
+
+    pub fn take_overlay_backdrop(&mut self, overlay_generation: u64) -> Option<Vec<u8>> {
+        if !self.overlay_is_current(overlay_generation) {
+            return None;
+        }
+        self.overlay_backdrop.jpeg.take()
+    }
 }
 
 pub struct SharedState {
@@ -444,6 +495,7 @@ mod tests {
             config_dir: PathBuf::new(),
             editor_view: None,
             editor_generation: 0,
+            overlay_backdrop: OverlayBackdrop::default(),
             active_id: active_id.to_string(),
             next_gen: 3,
             minimized: false,
@@ -460,6 +512,58 @@ mod tests {
             loading_tabs: HashSet::new(),
             nav_history: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn backdrop_rejects_a_closed_generation_after_reopen() {
+        let mut state = make_test_state("neria");
+        state.invalidate_overlay_backdrop();
+        state.editor_view = Some(EditorView::App(None));
+        let first = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(first, vec![1]));
+        assert_eq!(state.invalidate_overlay_backdrop(), Some(first));
+        state.editor_view = None;
+        assert!(state.overlay_backdrop.jpeg.is_none());
+        assert!(!state.store_overlay_backdrop(first, vec![2]));
+
+        state.invalidate_overlay_backdrop();
+        state.editor_view = Some(EditorView::Settings(None));
+        let second = state.overlay_backdrop.generation;
+        assert!(second > first);
+        assert!(state.store_overlay_backdrop(second, vec![3]));
+        assert_eq!(state.take_overlay_backdrop(first), None);
+        assert!(!state.store_overlay_backdrop(first, vec![4]));
+        assert_eq!(state.take_overlay_backdrop(second), Some(vec![3]));
+    }
+
+    #[test]
+    fn backdrop_survives_an_overlay_mode_change_and_is_fetched_once() {
+        let mut state = make_test_state("neria");
+        state.invalidate_overlay_backdrop();
+        state.editor_view = Some(EditorView::App(None));
+        let generation = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(generation, vec![1]));
+        state.editor_view = Some(EditorView::Settings(None));
+        state.editor_generation += 1;
+        assert_eq!(state.take_overlay_backdrop(generation), Some(vec![1]));
+        assert_eq!(state.take_overlay_backdrop(generation), None);
+        assert!(state.overlay_backdrop.jpeg.is_none());
+    }
+
+    #[test]
+    fn minimizing_clears_the_slot_and_invalidates_in_flight_backdrops() {
+        let mut state = make_test_state("neria");
+        state.invalidate_overlay_backdrop();
+        state.editor_view = Some(EditorView::Settings(None));
+        let generation = state.overlay_backdrop.generation;
+        assert!(state.store_overlay_backdrop(generation, vec![1]));
+        assert_eq!(state.mark_window_minimized(), Some(generation));
+        assert!(state.overlay_backdrop.jpeg.is_none());
+        assert_eq!(state.take_overlay_backdrop(generation), None);
+        assert!(!state.store_overlay_backdrop(generation, vec![2]));
+        assert!(!state.store_overlay_backdrop(state.overlay_backdrop.generation, vec![3]));
+        state.minimized = false;
+        assert!(!state.store_overlay_backdrop(generation, vec![4]));
     }
 
     #[test]

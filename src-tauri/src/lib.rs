@@ -35,11 +35,11 @@ use crate::{
     },
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
-        attach_shortcut_hook, attach_zoom_hook, copy_text_to_clipboard, hide_window_reliable,
-        is_window_really_visible, open_folder_in_file_manager, open_in_system_browser,
-        perform_webview_navigation, resume_webview, set_keep_alive_low_memory,
-        show_window_reliable, suspend_webview, trim_process_working_set, NavAction,
-        ProcessFailedReport,
+        attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, copy_text_to_clipboard,
+        hide_window_reliable, is_window_really_visible, open_folder_in_file_manager,
+        open_in_system_browser, perform_webview_navigation, post_webview_message, resume_webview,
+        set_keep_alive_low_memory, show_window_reliable, suspend_webview, trim_process_working_set,
+        NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
@@ -58,7 +58,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    ipc::{InvokeBody, Request},
+    ipc::{InvokeBody, Request, Response},
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
@@ -1220,19 +1220,16 @@ fn hide_main_window_to_tray(app: &AppHandle) {
     if let Some(window) = app.get_window("main") {
         hide_window_reliable(&window);
     }
-    let should_minimize = {
+    let closed_generation = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.minimized {
-            false
-        } else {
-            st.minimized = true;
-            true
+            return;
         }
+        st.mark_window_minimized()
     };
-    if should_minimize {
-        on_window_minimized(app, false);
-    }
+    notify_overlay_backdrop(app, "overlay-backdrop-cleared", closed_generation);
+    on_window_minimized(app, false);
 }
 
 fn handle_tray_action(app: &AppHandle, action: TrayAction) {
@@ -1327,6 +1324,7 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
 #[serde(rename_all = "camelCase")]
 struct EditorContext {
     settings: bool,
+    overlay_generation: u64,
     app: Option<AppConfigEntry>,
     preview_url: Option<String>,
     can_delete: bool,
@@ -1369,17 +1367,19 @@ fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let shared = handle.state::<SharedState>();
-        let (was_open, active_label) = {
+        let (closed_generation, active_label) = {
             let mut st = lock_state(&shared);
-            let was_open = st.editor_view.take().is_some();
+            let closed_generation = st.invalidate_overlay_backdrop();
+            st.editor_view = None;
             let active_label = if restore_active && !st.minimized {
                 st.live_labels.get(&st.active_id).cloned()
             } else {
                 None
             };
-            (was_open, active_label)
+            (closed_generation, active_label)
         };
-        if was_open {
+        if closed_generation.is_some() {
+            notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
             if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
                 if let Err(err) = editor.close() {
                     log_warn(format!("Could not close app-editor: {err}"));
@@ -1397,8 +1397,45 @@ fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
     });
 }
 
+fn notify_overlay_backdrop(app: &AppHandle, event: &str, generation: Option<u64>) {
+    if let Some((generation, editor)) = generation.zip(app.get_webview(EDITOR_LABEL)) {
+        // Tauri's event bus also delivers targeted events to global listeners.
+        post_webview_message(
+            &editor,
+            serde_json::json!({ "event": event, "generation": generation }).to_string(),
+        );
+    }
+}
+
+fn capture_overlay_backdrop(app: &AppHandle, source: &Webview, generation: u64) {
+    if !lock_state(&app.state::<SharedState>()).overlay_is_current(generation) {
+        return;
+    }
+    let app = app.clone();
+    let handle = app.clone();
+    let content = source.clone();
+    capture_webview_preview(
+        source,
+        move || lock_state(&handle.state::<SharedState>()).overlay_is_current(generation),
+        move |jpeg| {
+            let ready = {
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                if !st.overlay_is_current(generation) {
+                    return;
+                }
+                jpeg.is_some_and(|bytes| st.store_overlay_backdrop(generation, bytes))
+            };
+            let _ = content.hide();
+            if ready {
+                notify_overlay_backdrop(&app, "overlay-backdrop-ready", Some(generation));
+            }
+        },
+    );
+}
+
 fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
-    let (should_close, active_label) = {
+    let (should_close, active_label, opening, capture_generation) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.minimized {
@@ -1415,12 +1452,22 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 (Some(EditorView::Settings(_)), EditorView::Settings(_))
             )
         {
-            (true, None)
+            (true, None, false, None)
         } else {
+            let opening = st.editor_view.is_none();
+            if opening {
+                st.invalidate_overlay_backdrop();
+            }
             st.editor_view = Some(view);
             st.editor_generation += 1;
             let active_label = st.live_labels.get(&st.active_id).cloned();
-            (false, active_label)
+            let capture_generation = active_label
+                .as_ref()
+                .filter(|label| {
+                    opening && label.as_str() != EDITOR_LABEL && !st.power_low.contains(*label)
+                })
+                .map(|_| st.overlay_backdrop.generation);
+            (false, active_label, opening, capture_generation)
         }
     };
 
@@ -1444,52 +1491,57 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = phys.to_logical::<f64>(scale);
 
-    if let Some(existing) = app.get_webview(EDITOR_LABEL) {
-        if let Some(label) = active_label {
-            if let Some(wv) = app.get_webview(&label) {
-                let _ = wv.hide();
-            }
-        }
+    let (editor, created) = if let Some(existing) = app.get_webview(EDITOR_LABEL) {
         let _ = existing.set_position(content_origin());
         let _ = existing.set_size(content_size(logical));
         resume_webview(&existing);
         let _ = existing.show();
-        let _ = existing.set_focus();
-        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
-        return;
-    }
-
-    match window.add_child(
-        WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
-            .background_color(DARK_BG)
-            .additional_browser_args(BROWSER_ARGS)
-            .disable_drag_drop_handler()
-            .zoom_hotkeys_enabled(false),
-        content_origin(),
-        content_size(logical),
-    ) {
-        Ok(editor) => {
-            let _ = editor.set_zoom(DEFAULT_ZOOM);
-            attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
-            attach_process_failed_hook(
-                app,
-                EDITOR_LABEL.to_string(),
-                &editor,
-                handle_webview_process_failed,
-            );
-            if let Some(label) = active_label {
-                if let Some(wv) = app.get_webview(&label) {
-                    let _ = wv.hide();
-                }
+        (existing, false)
+    } else {
+        let editor = match window.add_child(
+            WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
+                .background_color(DARK_BG)
+                .additional_browser_args(BROWSER_ARGS)
+                .disable_drag_drop_handler()
+                .zoom_hotkeys_enabled(false),
+            content_origin(),
+            content_size(logical),
+        ) {
+            Ok(editor) => editor,
+            Err(err) => {
+                log_error(format!("Failed to create app-editor webview: {err}"));
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                st.invalidate_overlay_backdrop();
+                st.editor_view = None;
+                return;
             }
-            let _ = editor.set_focus();
+        };
+        let _ = editor.set_zoom(DEFAULT_ZOOM);
+        attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
+        attach_process_failed_hook(
+            app,
+            EDITOR_LABEL.to_string(),
+            &editor,
+            handle_webview_process_failed,
+        );
+        (editor, true)
+    };
+
+    if let Some(content) = active_label.and_then(|label| app.get_webview(&label)) {
+        if let Some(generation) = capture_generation {
+            // Wry stacks a new editor above the source, which can stay visible until capture completes.
+            capture_overlay_backdrop(app, &content, generation);
+            if !created {
+                let _ = content.hide();
+            }
+        } else if opening || created {
+            let _ = content.hide();
         }
-        Err(err) => {
-            log_error(format!("Failed to create app-editor webview: {err}"));
-            let shared = app.state::<SharedState>();
-            let mut st = lock_state(&shared);
-            st.editor_view = None;
-        }
+    }
+    let _ = editor.set_focus();
+    if !created {
+        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
     }
 }
 
@@ -1753,6 +1805,9 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     }
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
+    if st.minimized {
+        return None;
+    }
     let view = st.editor_view.as_ref()?;
     let target = match view {
         EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
@@ -1764,10 +1819,27 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     let can_delete = target.is_some() && st.config.apps.len() > 1;
     Some(EditorContext {
         settings: matches!(view, EditorView::Settings(_)),
+        overlay_generation: st.overlay_backdrop.generation,
         app: target,
         preview_url,
         can_delete,
     })
+}
+
+#[tauri::command]
+fn get_overlay_backdrop(
+    app: AppHandle,
+    caller: Webview,
+    overlay_generation: u64,
+) -> Result<Response, String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let shared = app.state::<SharedState>();
+    let bytes = lock_state(&shared)
+        .take_overlay_backdrop(overlay_generation)
+        .unwrap_or_default();
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -2701,7 +2773,7 @@ fn handle_window_resize(
 ) {
     let is_visible = is_window_really_visible(window);
 
-    let (action, minimize_to_tray) = {
+    let (action, minimize_to_tray, closed_generation) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         let action = classify_window_resize(
@@ -2710,15 +2782,18 @@ fn handle_window_resize(
             physical_size.height,
             st.minimized,
         );
-        if action == ResizeAction::Minimize {
-            st.minimized = true;
-        }
-        (action, st.config.minimize_to_tray)
+        let closed_generation = if action == ResizeAction::Minimize {
+            st.mark_window_minimized()
+        } else {
+            None
+        };
+        (action, st.config.minimize_to_tray, closed_generation)
     };
 
     match action {
         ResizeAction::Ignore => {}
         ResizeAction::Minimize => {
+            notify_overlay_backdrop(app, "overlay-backdrop-cleared", closed_generation);
             if minimize_to_tray {
                 hide_window_reliable(window);
             }
@@ -2977,6 +3052,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             open_settings_overlay,
             close_app_editor,
             get_editor_context,
+            get_overlay_backdrop,
             get_settings_state,
             save_settings,
             fetch_website_icon,
@@ -3053,6 +3129,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     config_dir,
                     editor_view: None,
                     editor_generation: 0,
+                    overlay_backdrop: Default::default(),
                     active_id: String::new(),
                     next_gen: 0,
                     minimized: false,
@@ -3270,20 +3347,21 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
-                    let (quitting, close_to_tray, should_minimize) = {
+                    let (quitting, close_to_tray, should_minimize, closed_generation) = {
                         let shared = app_handle.state::<SharedState>();
                         let mut st = lock_state(&shared);
                         let quitting = st.quitting;
                         let close_to_tray = st.config.close_to_tray;
-                        let should_min = if !quitting && close_to_tray && !st.minimized {
-                            st.minimized = true;
-                            true
+                        let should_min = !quitting && close_to_tray && !st.minimized;
+                        let closed_generation = if should_min {
+                            st.mark_window_minimized()
                         } else {
-                            false
+                            None
                         };
-                        (quitting, close_to_tray, should_min)
+                        (quitting, close_to_tray, should_min, closed_generation)
                     };
                     if !quitting && close_to_tray {
+                        notify_overlay_backdrop(&app_handle, "overlay-backdrop-cleared", closed_generation);
                         capture_window_bounds(&win_handle);
                         api.prevent_close();
                         // Hide the OS window synchronously BEFORE suspending child webviews,
@@ -3312,6 +3390,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 WindowEvent::Destroyed => {
                     let shared = app_handle.state::<SharedState>();
                     let mut st = lock_state(&shared);
+                    st.invalidate_overlay_backdrop();
                     st.shutting_down = true;
                     shared.hibernate_cvar.notify_all();
                 }
