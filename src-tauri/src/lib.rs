@@ -75,6 +75,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_window_title_uses_active_tool_and_falls_back_to_branding() {
+        assert_eq!(
+            format_window_title("LOA Dock", Some("Bid Calculator")),
+            "Bid Calculator — LOA Dock"
+        );
+        assert_eq!(format_window_title("LOA Dock", None), "LOA Dock");
+        assert_eq!(
+            format_window_title("Arkesia", Some("neria.lol")),
+            "neria.lol — Arkesia"
+        );
+    }
+
+    #[test]
     fn chrome_recovery_deduplicates_timers_and_caps_attempts_per_label() {
         let mut sidebar = ChromeRecovery::default();
         let mut titlebar = ChromeRecovery::default();
@@ -752,6 +765,30 @@ enum TabAction {
     None,
 }
 
+fn format_window_title(app_name: &str, active_name: Option<&str>) -> String {
+    match active_name {
+        Some(name) => format!("{name} — {app_name}"),
+        None => app_name.to_string(),
+    }
+}
+
+fn sync_window_title(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let title = {
+            let shared = app.state::<SharedState>();
+            let st = lock_state(&shared);
+            let active_name = st
+                .config
+                .apps
+                .iter()
+                .find(|entry| entry.id == st.active_id)
+                .map(|entry| entry.name.as_str());
+            format_window_title(st.branding.name, active_name)
+        };
+        let _ = window.set_title(&title);
+    }
+}
+
 fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sidebar: bool) {
     let Some(entry) = find_config_app(app, id) else {
         return;
@@ -815,6 +852,9 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
         (prev, action, notify, immediate)
     };
 
+    let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
+    sync_window_title(app);
+
     if notify_watcher {
         shared.hibernate_cvar.notify_one();
     }
@@ -867,7 +907,6 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if sync_sidebar {
         let _ = app.emit_to("sidebar", "active-app-changed", entry.id.as_str());
-        let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
     }
 
     let (to_power_down, active_to_show) = {
@@ -1650,6 +1689,7 @@ fn save_app_entry(
         emit_rail_announcement(&app, format!("Added {final_name}"));
     } else {
         close_editor_overlay(&app, true);
+        sync_window_title(&app);
         emit_rail_state(&app);
         emit_rail_announcement(&app, format!("Updated {final_name}"));
     }
@@ -1727,6 +1767,7 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         activate_app(&app, &first_id, None, true);
     } else {
         close_editor_overlay(&app, false);
+        sync_window_title(&app);
         emit_rail_state(&app);
     }
     persist_session_state(&app);
@@ -1813,7 +1854,7 @@ async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdate
 
     spawn_staged_updater(branding, &staged_path)?;
     log_info(format!(
-        "Verified SHA-256 and launched staged updater for v{}; exiting to swap binary",
+        "Verified Ed25519 signature and SHA-256, then launched staged updater for v{}; exiting to swap binary",
         info.latest_version
     ));
 
@@ -2642,6 +2683,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 st.live_labels = live_labels;
                 st.power_low = power_low;
             }
+            sync_window_title(app.handle());
 
             add_chrome_webview(
                 &window,

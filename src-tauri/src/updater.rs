@@ -1,4 +1,5 @@
 use crate::AppBranding;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -17,6 +18,8 @@ pub const LATEST_RELEASE_API_URL: &str =
 
 const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
+#[cfg(windows)]
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
@@ -30,6 +33,14 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
 
 const EXPECTED_ASSET_NAMES: &[&str] = &["LOA Dock.exe", "LOA.Dock.exe", "loa-dock.exe"];
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
+const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str = "";
+const UPDATE_PUBLIC_KEY_HEX: &str = match option_env!("LOA_DOCK_UPDATE_PUBKEY") {
+    Some(key) => key,
+    None => RELEASE_SIGNING_PUBLIC_KEY_HEX,
+};
+const MISSING_SIGNATURE: &str =
+    "Release is missing a trusted SHA256SUMS.txt.sig; use a release with signed checksums.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +52,7 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
     pub sha256_url: Option<String>,
+    pub signature_url: Option<String>,
     pub can_self_update: bool,
     pub fallback_reason: Option<String>,
 }
@@ -132,10 +144,48 @@ pub fn parse_sha256sums(contents: &str, candidate_names: &[&str]) -> Option<Stri
     None
 }
 
+fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != 2 * N || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn release_signing_key(hex: &str) -> Result<VerifyingKey, String> {
+    if hex.is_empty() {
+        return Err("This build has no release signing public key. Use an official LOA Dock build or rebuild with LOA_DOCK_UPDATE_PUBKEY.".to_string());
+    }
+    decode_hex(hex)
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+        .filter(|key| !key.is_weak())
+        .ok_or_else(|| "This build has an invalid release signing public key. Use an official LOA Dock build or rebuild with a valid LOA_DOCK_UPDATE_PUBKEY.".to_string())
+}
+
+fn verify_checksum_signature(
+    key: &VerifyingKey,
+    checksums: &[u8],
+    signature_file: &[u8],
+) -> Result<(), String> {
+    let signature = std::str::from_utf8(signature_file)
+        .ok()
+        .and_then(|hex| decode_hex(hex.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])))
+        .map(|bytes| Signature::from_bytes(&bytes))
+        .ok_or_else(|| {
+            "SHA256SUMS.txt.sig must contain a 128-digit hex Ed25519 signature.".to_string()
+        })?;
+    key.verify_strict(checksums, &signature)
+        .map_err(|_| "SHA256SUMS.txt.sig does not verify with the pinned release key. Use a correctly signed LOA Dock release.".to_string())
+}
+
 pub fn parse_latest_release_json(
     current_version: &str,
     body: &[u8],
     dir_writable: bool,
+    public_key_hex: &str,
 ) -> Result<UpdateCheckResult, String> {
     let release: GitHubRelease = serde_json::from_slice(body)
         .map_err(|_| "GitHub returned an unexpected release response.".to_string())?;
@@ -149,6 +199,7 @@ pub fn parse_latest_release_json(
             asset_name: None,
             download_url: None,
             sha256_url: None,
+            signature_url: None,
             can_self_update: false,
             fallback_reason: None,
         });
@@ -172,23 +223,22 @@ pub fn parse_latest_release_json(
             .iter()
             .any(|expected| a.name.eq_ignore_ascii_case(expected))
     });
-    let sha_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME));
-
-    let download_url = exe_asset.and_then(|a| {
+    let trusted_url = |a: &GitHubAsset| {
         Url::parse(&a.browser_download_url)
             .ok()
             .filter(is_allowed_github_url)
             .map(|u| u.to_string())
-    });
-    let sha256_url = sha_asset.and_then(|a| {
-        Url::parse(&a.browser_download_url)
-            .ok()
-            .filter(is_allowed_github_url)
-            .map(|u| u.to_string())
-    });
+    };
+    let asset_url = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+            .and_then(trusted_url)
+    };
+    let download_url = exe_asset.and_then(trusted_url);
+    let sha256_url = asset_url(CHECKSUM_ASSET_NAME);
+    let signature_url = asset_url(SIGNATURE_ASSET_NAME);
     let asset_name = exe_asset.map(|a| a.name.clone());
 
     let (can_self_update, fallback_reason) = if !update_available {
@@ -201,8 +251,15 @@ pub fn parse_latest_release_json(
     } else if sha256_url.is_none() {
         (
             false,
-            Some("Release is missing SHA256SUMS.txt; opening GitHub release page instead.".to_string()),
+            Some(
+                "Release is missing SHA256SUMS.txt; opening GitHub release page instead."
+                    .to_string(),
+            ),
         )
+    } else if signature_url.is_none() {
+        (false, Some(MISSING_SIGNATURE.to_string()))
+    } else if let Err(reason) = release_signing_key(public_key_hex) {
+        (false, Some(reason))
     } else if !dir_writable {
         (
             false,
@@ -220,6 +277,7 @@ pub fn parse_latest_release_json(
         asset_name,
         download_url,
         sha256_url,
+        signature_url,
         can_self_update,
         fallback_reason,
     })
@@ -247,7 +305,7 @@ pub fn check_latest_release(branding: AppBranding) -> Result<UpdateCheckResult, 
         Url::parse(LATEST_RELEASE_API_URL).map_err(|_| "Invalid GitHub API URL.".to_string())?;
     let body = fetch_github_bytes(&api_url, MAX_API_BYTES, true)?;
     let writable = is_current_exe_dir_writable();
-    parse_latest_release_json(APP_VERSION, &body, writable)
+    parse_latest_release_json(APP_VERSION, &body, writable, UPDATE_PUBLIC_KEY_HEX)
 }
 
 pub fn download_and_verify_update(
@@ -263,14 +321,26 @@ pub fn download_and_verify_update(
         .sha256_url
         .as_deref()
         .ok_or_else(|| "No SHA256SUMS.txt available for this release.".to_string())?;
+    let sig_str = info
+        .signature_url
+        .as_deref()
+        .ok_or_else(|| MISSING_SIGNATURE.to_string())?;
 
     let dl_url = Url::parse(dl_str).map_err(|_| "Invalid download URL.".to_string())?;
     let sha_url = Url::parse(sha_str).map_err(|_| "Invalid checksum URL.".to_string())?;
-    if !is_allowed_github_url(&dl_url) || !is_allowed_github_url(&sha_url) {
+    let sig_url = Url::parse(sig_str).map_err(|_| "Invalid signature URL.".to_string())?;
+    if ![&dl_url, &sha_url, &sig_url]
+        .into_iter()
+        .all(is_allowed_github_url)
+    {
         return Err("Refused update from untrusted host.".to_string());
     }
+    let key = release_signing_key(UPDATE_PUBLIC_KEY_HEX)?;
 
+    let signature = fetch_github_bytes(&sig_url, MAX_SIGNATURE_BYTES, false)
+        .map_err(|e| format!("Could not download SHA256SUMS.txt.sig: {e}"))?;
     let sha_bytes = fetch_github_bytes(&sha_url, MAX_CHECKSUM_BYTES, false)?;
+    verify_checksum_signature(&key, &sha_bytes, &signature)?;
     let sha_text = std::str::from_utf8(&sha_bytes)
         .map_err(|_| "Invalid UTF-8 in SHA256SUMS.txt.".to_string())?;
 
@@ -281,12 +351,11 @@ pub fn download_and_verify_update(
     let expected_hash = parse_sha256sums(sha_text, &names_to_match)
         .ok_or_else(|| "Could not find LOA Dock.exe checksum in SHA256SUMS.txt.".to_string())?;
 
-    let exe_bytes = fetch_github_bytes(&dl_url, MAX_BINARY_BYTES, false)?;
+    let (exe_bytes, actual_hash) = fetch_and_hash_executable(&dl_url)?;
     if exe_bytes.len() < 1024 || !exe_bytes.starts_with(b"MZ") {
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
 
-    let actual_hash = sha256_bytes(&exe_bytes)?;
     if actual_hash != expected_hash {
         return Err(format!(
             "SHA-256 verification failed (expected {expected_hash}, got {actual_hash})."
@@ -466,7 +535,12 @@ fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {
 }
 
 #[cfg(windows)]
-pub fn sha256_bytes(data: &[u8]) -> Result<String, String> {
+type ByteSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + 'a;
+
+#[cfg(windows)]
+fn sha256_with(
+    read: impl FnOnce(&mut ByteSink<'_>) -> Result<(), String>,
+) -> Result<String, String> {
     type NtStatus = i32;
     type Handle = *mut std::ffi::c_void;
 
@@ -526,19 +600,19 @@ pub fn sha256_bytes(data: &[u8]) -> Result<String, String> {
             return Err("Failed to create SHA-256 hash handle.".to_string());
         }
 
-        let mut hash_ok = true;
-        for chunk in data.chunks(1024 * 1024) {
+        let result = read(&mut |chunk| {
             if BCryptHashData(hash, chunk.as_ptr(), chunk.len() as u32, 0) < 0 {
-                hash_ok = false;
-                break;
+                return Err("Failed to compute SHA-256 digest.".to_string());
             }
-        }
-        let finish_ok =
-            hash_ok && BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0) >= 0;
+            Ok(())
+        });
+        let finish_ok = result.is_ok()
+            && BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0) >= 0;
 
         let _ = BCryptDestroyHash(hash);
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
 
+        result?;
         if !finish_ok {
             return Err("Failed to compute SHA-256 digest.".to_string());
         }
@@ -551,17 +625,40 @@ pub fn sha256_bytes(data: &[u8]) -> Result<String, String> {
     Ok(hex)
 }
 
+#[cfg(windows)]
+fn fetch_and_hash_executable(url: &Url) -> Result<(Vec<u8>, String), String> {
+    let mut bytes = Vec::new();
+    let hash = sha256_with(|hash_chunk| {
+        fetch_github_chunks(url, MAX_BINARY_BYTES, false, |chunk| {
+            hash_chunk(chunk)?;
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+    })?;
+    Ok((bytes, hash))
+}
+
 #[cfg(not(windows))]
-pub fn sha256_bytes(_data: &[u8]) -> Result<String, String> {
-    Err("SHA-256 verification is only implemented on Windows.".to_string())
+fn fetch_and_hash_executable(_url: &Url) -> Result<(Vec<u8>, String), String> {
+    Err("In-app updates are only supported on Windows.".to_string())
+}
+
+fn fetch_github_bytes(url: &Url, max_bytes: usize, is_json_api: bool) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fetch_github_chunks(url, max_bytes, is_json_api, |chunk| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(bytes)
 }
 
 #[cfg(windows)]
-fn fetch_github_bytes(
+fn fetch_github_chunks(
     start_url: &Url,
     max_bytes: usize,
     is_json_api: bool,
-) -> Result<Vec<u8>, String> {
+    mut consume: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     use crate::platform::{to_wide_null, winhttp::*};
 
     let mut current_url = start_url.clone();
@@ -637,7 +734,8 @@ fn fetch_github_bytes(
                 return Err(format!("GitHub returned HTTP {status}."));
             }
 
-            let mut out = Vec::new();
+            let mut total = 0;
+            let mut chunk = vec![0; max_bytes.min(65_536)];
             loop {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(raw, &mut avail) == 0 {
@@ -646,22 +744,21 @@ fn fetch_github_bytes(
                 if avail == 0 {
                     break;
                 }
-                let remaining = max_bytes.saturating_sub(out.len());
-                if remaining == 0 {
+                if avail as usize > max_bytes - total {
                     return Err("Download exceeded maximum allowed size.".to_string());
                 }
-                let to_read = (avail as usize).min(remaining).min(65_536);
-                let mut chunk = vec![0u8; to_read];
+                let to_read = (avail as usize).min(chunk.len());
                 let mut read: u32 = 0;
                 if WinHttpReadData(raw, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
                     return Err("Failed while reading response from GitHub.".to_string());
                 }
                 if read == 0 {
-                    break;
+                    return Err("GitHub response ended unexpectedly.".to_string());
                 }
-                out.extend_from_slice(&chunk[..read as usize]);
+                total += read as usize;
+                consume(&chunk[..read as usize])?;
             }
-            return Ok(out);
+            return Ok(());
         }
     }
 
@@ -669,11 +766,12 @@ fn fetch_github_bytes(
 }
 
 #[cfg(not(windows))]
-fn fetch_github_bytes(
+fn fetch_github_chunks(
     _start_url: &Url,
     _max_bytes: usize,
     _is_json_api: bool,
-) -> Result<Vec<u8>, String> {
+    _consume: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     Err("In-app updates are only supported on Windows.".to_string())
 }
 
@@ -690,7 +788,8 @@ mod tests {
             check_latest_release(ARKESIA_BRANDING).unwrap_err(),
             disabled
         );
-        let info = parse_latest_release_json("1.0.0", br#"{"tag_name":"v1.0.0"}"#, true).unwrap();
+        let info =
+            parse_latest_release_json("1.0.0", br#"{"tag_name":"v1.0.0"}"#, true, "").unwrap();
         assert_eq!(
             download_and_verify_update(ARKESIA_BRANDING, &info).unwrap_err(),
             disabled
@@ -723,7 +822,10 @@ mod tests {
             &Url::parse("https://api.github.com/repos/Heaugs/loa-dock/releases/latest").unwrap()
         ));
         assert!(is_allowed_github_url(
-            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset-123/asset").unwrap()
+            &Url::parse(
+                "https://objects.githubusercontent.com/github-production-release-asset-123/asset"
+            )
+            .unwrap()
         ));
         assert!(!is_allowed_github_url(
             &Url::parse("http://github.com/Heaugs/loa-dock/releases").unwrap()
@@ -750,7 +852,10 @@ mod tests {
             parse_sha256sums(&body, &["LOA.Dock.exe", "LOA Dock.exe"]),
             Some(valid_hash.to_string())
         );
-        assert_eq!(parse_sha256sums("notahash  LOA Dock.exe\n", &["LOA Dock.exe"]), None);
+        assert_eq!(
+            parse_sha256sums("notahash  LOA Dock.exe\n", &["LOA Dock.exe"]),
+            None
+        );
     }
 
     #[test]
@@ -776,12 +881,131 @@ mod tests {
             Some(valid_lower)
         );
         assert_eq!(parse_sha256sums("", &["LOA Dock.exe"]), None);
-        assert_eq!(parse_sha256sums("onlyoneword\nanother", &["LOA Dock.exe"]), None);
+        assert_eq!(
+            parse_sha256sums("onlyoneword\nanother", &["LOA Dock.exe"]),
+            None
+        );
+    }
+
+    fn ephemeral_node_keys() -> (String, String, String) {
+        let output = Command::new("node")
+            .args([
+                "-e",
+                r#"
+                const { generateKeyPairSync } = require("node:crypto");
+                const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+                const other = generateKeyPairSync("ed25519").publicKey;
+                for (const key of [publicKey, other]) {
+                    console.log(key.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"));
+                }
+                process.stdout.write(privateKey.export({ format: "pem", type: "pkcs8" }));
+                "#,
+            ])
+            .output()
+            .expect("Node.js is required for release signing tests");
+        assert!(output.status.success(), "Node could not generate test keys");
+        let keys = String::from_utf8(output.stdout).unwrap();
+        let mut parts = keys.splitn(3, '\n');
+        let hex = parts.next().unwrap().trim_end().to_string();
+        let other = parts.next().unwrap().trim_end().to_string();
+        let pem = parts.next().unwrap().to_string();
+        (hex, other, pem)
+    }
+
+    #[test]
+    fn node_cli_signature_verifies_in_rust_over_exact_checksum_bytes() {
+        let (hex, wrong_hex, pem) = ephemeral_node_keys();
+        let key = release_signing_key(&hex).unwrap();
+        let wrong_key = release_signing_key(&wrong_hex).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "loa-dock-sign-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let checksums = dir.join(CHECKSUM_ASSET_NAME);
+        let signature = dir.join(SIGNATURE_ASSET_NAME);
+        let raw = b"# caf\xc3\xa9\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  loa-dock.exe\r\n";
+        fs::write(&checksums, raw).unwrap();
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ed25519-release.mjs");
+        let signed = Command::new("node")
+            .arg(&cli)
+            .args(["sign", "--in"])
+            .arg(&checksums)
+            .arg("--out")
+            .arg(&signature)
+            .env("LOA_DOCK_SIGNING_KEY", pem)
+            .output()
+            .unwrap();
+        assert!(
+            signed.status.success(),
+            "Node sign failed: {:?}",
+            signed.stderr
+        );
+        let node_verify = |public_key: &str| {
+            Command::new("node")
+                .arg(&cli)
+                .args(["verify", "--in"])
+                .arg(&checksums)
+                .arg("--sig")
+                .arg(&signature)
+                .args(["--pubkey", public_key])
+                .env_remove("LOA_DOCK_SIGNING_KEY")
+                .output()
+                .unwrap()
+        };
+        assert!(node_verify(&hex).status.success());
+        assert!(!node_verify(&wrong_hex).status.success());
+        let sig_hex = fs::read_to_string(&signature).unwrap();
+        fs::remove_file(checksums).unwrap();
+        fs::remove_file(signature).unwrap();
+        fs::remove_dir(dir).unwrap();
+
+        assert_eq!(sig_hex.len(), 128);
+        assert!(sig_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(verify_checksum_signature(&key, raw, sig_hex.as_bytes()).is_ok());
+        let padded = format!(" \t{}\r\n", sig_hex.to_ascii_uppercase());
+        assert!(verify_checksum_signature(&key, raw, padded.as_bytes()).is_ok());
+
+        let mut tampered = *raw;
+        tampered[9] = b'1';
+        assert!(
+            verify_checksum_signature(&key, &tampered, sig_hex.as_bytes())
+                .unwrap_err()
+                .contains("does not verify")
+        );
+        let lf_only = std::str::from_utf8(raw).unwrap().replace("\r\n", "\n");
+        assert!(verify_checksum_signature(&key, lf_only.as_bytes(), sig_hex.as_bytes()).is_err());
+        assert!(verify_checksum_signature(&wrong_key, raw, sig_hex.as_bytes()).is_err());
+        for bad in [&sig_hex.as_bytes()[..127], &[b'g'; 128], &[0xff]] {
+            assert!(verify_checksum_signature(&key, raw, bad)
+                .unwrap_err()
+                .contains("128-digit hex"));
+        }
+        println!("Node sign and verify and Rust verify_strict accepted {} exact UTF-8 bytes with CRLF; Rust rejected tampering and LF conversion, and both rejected the wrong key.", raw.len());
+    }
+
+    #[test]
+    fn unset_malformed_and_weak_release_keys_are_rejected() {
+        assert!(release_signing_key("")
+            .unwrap_err()
+            .contains("no release signing public key"));
+        for malformed in ["ab".repeat(31), "zz".repeat(32), "00".repeat(32)] {
+            assert!(release_signing_key(&malformed)
+                .unwrap_err()
+                .contains("invalid release signing public key"));
+        }
     }
 
     #[test]
     fn parse_latest_release_json_detects_update_and_fallback_conditions() {
-        let json = br#"{
+        let (public_key, _, _) = ephemeral_node_keys();
+        let mut release: serde_json::Value = serde_json::from_str(r#"{
             "tag_name": "v1.0.1",
             "html_url": "https://github.com/Heaugs/loa-dock/releases/tag/v1.0.1",
             "draft": false,
@@ -794,34 +1018,76 @@ mod tests {
                 {
                     "name": "SHA256SUMS.txt",
                     "browser_download_url": "https://github.com/Heaugs/loa-dock/releases/download/v1.0.1/SHA256SUMS.txt"
+                },
+                {
+                    "name": "SHA256SUMS.txt.sig",
+                    "browser_download_url": "https://github.com/Heaugs/loa-dock/releases/download/v1.0.1/SHA256SUMS.txt.sig"
                 }
             ]
-        }"#;
+        }"#).unwrap();
+        let parse = |release: &serde_json::Value, version, writable, key| {
+            parse_latest_release_json(
+                version,
+                &serde_json::to_vec(release).unwrap(),
+                writable,
+                key,
+            )
+            .unwrap()
+        };
 
-        let ok = parse_latest_release_json("1.0.0", json, true).unwrap();
+        let ok = parse(&release, "1.0.0", true, &public_key);
         assert!(ok.update_available);
         assert!(ok.can_self_update);
         assert_eq!(ok.latest_version, "1.0.1");
 
-        let readonly = parse_latest_release_json("1.0.0", json, false).unwrap();
+        let readonly = parse(&release, "1.0.0", false, &public_key);
         assert!(readonly.update_available);
         assert!(!readonly.can_self_update);
         assert!(readonly.fallback_reason.is_some());
 
-        let up_to_date = parse_latest_release_json("1.0.1", json, true).unwrap();
+        let up_to_date = parse(&release, "1.0.1", true, &public_key);
         assert!(!up_to_date.update_available);
         assert!(!up_to_date.can_self_update);
+
+        let no_key = parse(&release, "1.0.0", true, "");
+        assert!(!no_key.can_self_update);
+        assert!(no_key
+            .fallback_reason
+            .unwrap()
+            .contains("no release signing public key"));
+
+        for url in ["http://github.com/sig", "https://example.com/sig"] {
+            release["assets"][2]["browser_download_url"] = url.into();
+            let untrusted = parse(&release, "1.0.0", true, &public_key);
+            assert!(!untrusted.can_self_update);
+            assert_eq!(
+                untrusted.fallback_reason.as_deref(),
+                Some(MISSING_SIGNATURE)
+            );
+        }
+        release["assets"].as_array_mut().unwrap().pop();
+        let unsigned = parse(&release, "1.0.0", true, &public_key);
+        assert!(!unsigned.can_self_update);
+        assert_eq!(unsigned.fallback_reason.as_deref(), Some(MISSING_SIGNATURE));
+        assert_eq!(
+            download_and_verify_update(crate::LOA_DOCK_BRANDING, &unsigned).unwrap_err(),
+            MISSING_SIGNATURE
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_bcrypt_sha256_matches_nist_vectors() {
         assert_eq!(
-            sha256_bytes(b"").unwrap(),
+            sha256_with(|_| Ok(())).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_bytes(b"abc").unwrap(),
+            sha256_with(|consume| {
+                consume(b"a")?;
+                consume(b"bc")
+            })
+            .unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }

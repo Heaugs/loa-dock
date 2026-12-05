@@ -378,11 +378,16 @@ pub fn sweep_orphan_icons(config_dir: &Path, apps: &[AppConfigEntry]) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn favicon_user_agent() -> String {
+    format!("LOA-Dock/{}", crate::updater::APP_VERSION)
+}
+
 #[cfg(windows)]
 fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, Vec<u8>), String> {
     use crate::platform::winhttp::*;
 
-    let session = Handle::open("Arkesia/0.1", [4000, 4000, 4000, 5000])?;
+    let session = Handle::open(&favicon_user_agent(), [4000, 4000, 4000, 5000])?;
     let (_connect, request) = session.get(url)?;
     let raw = request.raw();
 
@@ -540,6 +545,14 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
     use tauri::Url;
+
+    #[test]
+    fn favicon_user_agent_uses_loa_dock_build_version() {
+        assert_eq!(
+            favicon_user_agent().strip_prefix("LOA-Dock/"),
+            Some(env!("APP_BUILD_VERSION"))
+        );
+    }
 
     #[test]
     fn image_magic_bytes_detects_raster_formats_and_rejects_svg_or_garbage() {

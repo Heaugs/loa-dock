@@ -19,6 +19,7 @@ path = "src/bin/loa_dock.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ed25519-dalek = { version = "2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2.12", features = ["unstable", "tray-icon"] }

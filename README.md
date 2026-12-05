@@ -40,3 +40,13 @@ cargo build --release --bin loa-dock
 ```
 
 The compiled executable will be at `src-tauri\target\release\loa-dock.exe`.
+
+## Release signing
+
+Generate the Ed25519 keypair once with Node.js. Use an existing private directory outside the repository. Node.js is also required for the release-signing tests.
+
+```powershell
+node scripts/ed25519-release.mjs keygen --out "$env:USERPROFILE\loa-dock-private\release-key.pem"
+```
+
+In GitHub's **Settings → Secrets and variables → Actions**, store the complete private PEM in the `LOA_DOCK_SIGNING_KEY` secret. Keep the PEM private and outside Git. Set the `LOA_DOCK_UPDATE_PUBKEY` Actions variable to the printed 64-character public hex key, or pin it in `RELEASE_SIGNING_PUBLIC_KEY_HEX` in `src-tauri/src/updater.rs`. To pin a key for a local build, set `LOA_DOCK_UPDATE_PUBKEY` in the shell before running Cargo. The updater requires a pinned key and a valid `SHA256SUMS.txt.sig` for automatic installation.
