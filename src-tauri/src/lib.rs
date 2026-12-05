@@ -61,6 +61,34 @@ use tauri::{
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
+// Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
+const TITLEBAR_HEIGHT: f64 = 32.0;
+const TITLEBAR_LABEL: &str = "titlebar";
+// Dark background painted by every webview before its page renders (avoids white flashes).
+const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
+
+fn titlebar_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
+    LogicalSize::new(logical.width.max(0.0), TITLEBAR_HEIGHT)
+}
+
+fn sidebar_origin() -> LogicalPosition<f64> {
+    LogicalPosition::new(0.0, TITLEBAR_HEIGHT)
+}
+
+fn sidebar_size(window_height: f64) -> LogicalSize<f64> {
+    LogicalSize::new(SIDEBAR_WIDTH, (window_height - TITLEBAR_HEIGHT).max(0.0))
+}
+
+fn content_origin() -> LogicalPosition<f64> {
+    LogicalPosition::new(SIDEBAR_WIDTH, TITLEBAR_HEIGHT)
+}
+
+fn content_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
+    LogicalSize::new(
+        (logical.width - SIDEBAR_WIDTH).max(0.0),
+        (logical.height - TITLEBAR_HEIGHT).max(0.0),
+    )
+}
 
 // Shared Chromium/WebView2 arguments applied identically to EVERY webview (required by WebView2
 // when sharing a user data directory):
@@ -107,6 +135,7 @@ fn emit_rail_state(app: &AppHandle) {
         let st = lock_state(&shared);
         build_rail_state(&st)
     };
+    let _ = app.emit_to(TITLEBAR_LABEL, "rail-state-changed", state.clone());
     let _ = app.emit_to("sidebar", "rail-state-changed", state);
 }
 
@@ -169,12 +198,23 @@ fn save_webview_url(app: &AppHandle, id: &str, label: &str) {
     }
 }
 
+fn emit_titlebar_maximized(app: &AppHandle) {
+    let maximized = app
+        .get_window("main")
+        .and_then(|w| w.is_maximized().ok())
+        .unwrap_or(false);
+    let _ = app.emit_to(TITLEBAR_LABEL, "titlebar-maximized", maximized);
+}
+
 fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
-    let cw = (logical.width - SIDEBAR_WIDTH).max(0.0);
+    if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
+        let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
+        let _ = titlebar.set_size(titlebar_size(logical));
+    }
 
     if let Some(sidebar) = app.get_webview("sidebar") {
-        let _ = sidebar.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = sidebar.set_size(LogicalSize::new(SIDEBAR_WIDTH, logical.height));
+        let _ = sidebar.set_position(sidebar_origin());
+        let _ = sidebar.set_size(sidebar_size(logical.height));
     }
 
     let (active_label, editor_open) = {
@@ -189,15 +229,15 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
 
     if let Some(label) = active_label {
         if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.set_position(LogicalPosition::new(SIDEBAR_WIDTH, 0.0));
-            let _ = wv.set_size(LogicalSize::new(cw, logical.height));
+            let _ = wv.set_position(content_origin());
+            let _ = wv.set_size(content_size(logical));
         }
     }
 
     if editor_open {
         if let Some(editor) = app.get_webview("app-editor") {
-            let _ = editor.set_position(LogicalPosition::new(SIDEBAR_WIDTH, 0.0));
-            let _ = editor.set_size(LogicalSize::new(cw, logical.height));
+            let _ = editor.set_position(content_origin());
+            let _ = editor.set_size(content_size(logical));
         }
     }
 }
@@ -210,9 +250,8 @@ fn resize_webview_to_window(app: &AppHandle, wv: &Webview) {
             }
             let scale = window.scale_factor().unwrap_or(1.0);
             let logical = phys.to_logical::<f64>(scale);
-            let cw = (logical.width - SIDEBAR_WIDTH).max(0.0);
-            let _ = wv.set_position(LogicalPosition::new(SIDEBAR_WIDTH, 0.0));
-            let _ = wv.set_size(LogicalSize::new(cw, logical.height));
+            let _ = wv.set_position(content_origin());
+            let _ = wv.set_size(content_size(logical));
         }
     }
 }
@@ -320,7 +359,7 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
     );
     let _ = record_crash_report("WEBVIEW2_PROCESS_FAILED", &summary, &detail);
 
-    if target_id == "sidebar" || target_id == "app-editor" {
+    if target_id == "sidebar" || target_id == "app-editor" || target_id == TITLEBAR_LABEL {
         return;
     }
 
@@ -387,6 +426,7 @@ fn build_app_webview(
     let load_handle = app.clone();
 
     WebviewBuilder::new(label, WebviewUrl::External(url))
+        .background_color(DARK_BG)
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
         .on_page_load(move |_wv, payload| {
@@ -528,12 +568,11 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
                     if phys.width > 0 && phys.height > 0 {
                         let scale = window.scale_factor().unwrap_or(1.0);
                         let logical = phys.to_logical::<f64>(scale);
-                        let cw = (logical.width - SIDEBAR_WIDTH).max(0.0);
 
                         if let Ok(wv) = window.add_child(
                             build_app_webview(app, entry.id.clone(), &label, url),
-                            LogicalPosition::new(SIDEBAR_WIDTH, 0.0),
-                            LogicalSize::new(cw, logical.height),
+                            content_origin(),
+                            content_size(logical),
                         ) {
                             attach_app_hooks(app, entry.id.clone(), &wv);
                             created = true;
@@ -569,6 +608,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if sync_sidebar {
         let _ = app.emit_to("sidebar", "active-app-changed", entry.id.as_str());
+        let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
     }
 
     let (to_power_down, active_to_show) = {
@@ -672,6 +712,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         }
 
         let sidebar_down = st.power_low.insert("sidebar".to_string());
+        st.power_low.insert(TITLEBAR_LABEL.to_string());
         (down, sidebar_down, notify)
     };
 
@@ -698,12 +739,15 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         if let Some(sidebar) = app.get_webview("sidebar") {
             suspend_webview(&sidebar);
         }
+        if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
+            suspend_webview(&titlebar);
+        }
     }
 
     persist_session_state(app);
 }
 
-fn on_window_restored(app: &AppHandle, height: f64) {
+fn on_window_restored(app: &AppHandle, logical: LogicalSize<f64>) {
     let shared = app.state::<SharedState>();
 
     let (active_id, resume_sidebar) = {
@@ -714,6 +758,7 @@ fn on_window_restored(app: &AppHandle, height: f64) {
         let active = st.active_id.clone();
         st.inactive_since.remove(&active);
         let sidebar_was_low = st.power_low.remove("sidebar");
+        st.power_low.remove(TITLEBAR_LABEL);
         (active, sidebar_was_low)
     };
 
@@ -724,10 +769,20 @@ fn on_window_restored(app: &AppHandle, height: f64) {
         if resume_sidebar {
             resume_webview(&sidebar);
         }
-        let _ = sidebar.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = sidebar.set_size(LogicalSize::new(SIDEBAR_WIDTH, height));
+        let _ = sidebar.set_position(sidebar_origin());
+        let _ = sidebar.set_size(sidebar_size(logical.height));
         let _ = sidebar.show();
     }
+
+    if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
+        if resume_sidebar {
+            resume_webview(&titlebar);
+        }
+        let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
+        let _ = titlebar.set_size(titlebar_size(logical));
+        let _ = titlebar.show();
+    }
+    emit_titlebar_maximized(app);
 
     activate_app(app, &active_id, None, false);
 }
@@ -750,20 +805,21 @@ fn show_main_window(app: &AppHandle) {
         show_window_reliable(&window);
         let visible_after = is_window_really_visible(&window);
         let scale = window.scale_factor().unwrap_or(1.0);
-        let height = window
+        let logical = window
             .inner_size()
             .ok()
             .filter(|s| s.width > 0 && s.height > 0)
-            .map(|s| s.to_logical::<f64>(scale).height)
-            .unwrap_or(INITIAL_HEIGHT);
+            .map(|s| s.to_logical::<f64>(scale))
+            .unwrap_or_else(|| LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
         log_info(format!(
-            "show_main_window (was_minimized={was_minimized}, visible_after={visible_after}, height={height:.0})"
+            "show_main_window (was_minimized={was_minimized}, visible_after={visible_after}, height={:.0})",
+            logical.height
         ));
 
         if was_minimized {
             let restore_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                on_window_restored(&restore_handle, height);
+                on_window_restored(&restore_handle, logical);
             });
         }
     });
@@ -946,7 +1002,6 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
     }
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = phys.to_logical::<f64>(scale);
-    let cw = (logical.width - SIDEBAR_WIDTH).max(0.0);
 
     if let Some(existing) = app.get_webview("app-editor") {
         if let Some(label) = active_label {
@@ -954,8 +1009,8 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
                 let _ = wv.hide();
             }
         }
-        let _ = existing.set_position(LogicalPosition::new(SIDEBAR_WIDTH, 0.0));
-        let _ = existing.set_size(LogicalSize::new(cw, logical.height));
+        let _ = existing.set_position(content_origin());
+        let _ = existing.set_size(content_size(logical));
         let _ = existing.show();
         let _ = existing.set_focus();
         let _ = app.emit_to("app-editor", "editor-context-changed", ());
@@ -964,12 +1019,12 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
 
     match window.add_child(
         WebviewBuilder::new("app-editor", WebviewUrl::App("editor.html".into()))
-            .background_color(tauri::window::Color(13, 15, 22, 255))
+            .background_color(DARK_BG)
             .additional_browser_args(BROWSER_ARGS)
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(false),
-        LogicalPosition::new(SIDEBAR_WIDTH, 0.0),
-        LogicalSize::new(cw, logical.height),
+        content_origin(),
+        content_size(logical),
     ) {
         Ok(editor) => {
             attach_process_failed_hook(
@@ -1678,11 +1733,10 @@ fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
                 if phys.width > 0 && phys.height > 0 {
                     let scale = window.scale_factor().unwrap_or(1.0);
                     let logical = phys.to_logical::<f64>(scale);
-                    let cw = (logical.width - SIDEBAR_WIDTH).max(0.0);
                     if let Ok(wv) = window.add_child(
                         build_app_webview(app, entry.id.clone(), &label, url),
-                        LogicalPosition::new(SIDEBAR_WIDTH, 0.0),
-                        LogicalSize::new(cw, logical.height),
+                        content_origin(),
+                        content_size(logical),
                     ) {
                         attach_app_hooks(app, entry.id.clone(), &wv);
                         let _ = wv.hide();
@@ -2042,9 +2096,8 @@ fn handle_window_resize(
         ResizeAction::Restore => {
             let logical = physical_size.to_logical::<f64>(scale);
             let handle = app.clone();
-            let h = logical.height;
             tauri::async_runtime::spawn(async move {
-                on_window_restored(&handle, h);
+                on_window_restored(&handle, logical);
             });
         }
         ResizeAction::Layout => {
@@ -2054,7 +2107,61 @@ fn handle_window_resize(
                 lock_state(&shared).window_bounds = Some(bounds);
             }
             layout_visible_webviews(app, logical);
+            emit_titlebar_maximized(app);
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TitlebarState {
+    app_name: String,
+    maximized: bool,
+    rail: RailState,
+}
+
+#[tauri::command]
+fn get_titlebar_state(app: AppHandle, caller: Webview) -> Option<TitlebarState> {
+    if caller.label() != TITLEBAR_LABEL {
+        return None;
+    }
+    let maximized = caller.window().is_maximized().unwrap_or(false);
+    let shared = app.state::<SharedState>();
+    let st = lock_state(&shared);
+    Some(TitlebarState {
+        app_name: st.app_name.to_string(),
+        maximized,
+        rail: build_rail_state(&st),
+    })
+}
+
+// Sync command: runs on the main thread, so `start_dragging` starts the native move loop
+// while the mouse button is still held down.
+#[tauri::command]
+fn titlebar_action(caller: Webview, action: String) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    let window = caller.window();
+    match action.as_str() {
+        "drag" => {
+            let _ = window.start_dragging();
+        }
+        "minimize" => {
+            let _ = window.minimize();
+        }
+        "toggle-maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            } else {
+                let _ = window.maximize();
+            }
+        }
+        // Goes through CloseRequested, so close-to-tray keeps working.
+        "close" => {
+            let _ = window.close();
+        }
+        _ => {}
     }
 }
 
@@ -2118,6 +2225,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_titlebar_state,
+            titlebar_action,
             get_apps,
             get_active_app,
             get_rail_state,
@@ -2155,7 +2264,9 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
 
             let mut win_builder = WindowBuilder::new(app, "main")
                 .title(branding.name)
-                .background_color(tauri::window::Color(13, 15, 22, 255));
+                .decorations(false)
+                .shadow(true)
+                .background_color(DARK_BG);
             if let Some(bounds) = session.window.and_then(WindowBounds::sanitized) {
                 win_builder = win_builder
                     .inner_size(bounds.width as f64, bounds.height as f64)
@@ -2174,7 +2285,6 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 .inner_size()
                 .map(|s| s.to_logical::<f64>(scale))
                 .unwrap_or_else(|_| LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
-            let content_w = (initial_logical.width - SIDEBAR_WIDTH).max(0.0);
 
             let startup_plan = plan_startup_tabs(&cfg.apps, session.last_active_app_id.as_deref());
             let keep_alive_ids = keep_alive_ids_from_apps(&cfg.apps);
@@ -2219,8 +2329,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 let url: Url = spec.url.parse()?;
                 let child = window.add_child(
                     build_app_webview(app.handle(), spec.id.clone(), &label, url),
-                    LogicalPosition::new(SIDEBAR_WIDTH, 0.0),
-                    LogicalSize::new(content_w, initial_logical.height),
+                    content_origin(),
+                    content_size(initial_logical),
                 )?;
                 attach_app_hooks(app.handle(), spec.id.clone(), &child);
 
@@ -2246,11 +2356,12 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
 
             let sidebar = window.add_child(
                 WebviewBuilder::new("sidebar", WebviewUrl::App("index.html".into()))
+                    .background_color(tauri::window::Color(20, 20, 24, 255))
                     .additional_browser_args(BROWSER_ARGS)
                     .disable_drag_drop_handler()
                     .zoom_hotkeys_enabled(false),
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(SIDEBAR_WIDTH, initial_logical.height),
+                sidebar_origin(),
+                sidebar_size(initial_logical.height),
             )?;
             attach_shortcut_hook(app.handle(), &sidebar, current_app_count, execute_shortcut);
             attach_process_failed_hook(
@@ -2259,6 +2370,29 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 &sidebar,
                 handle_webview_process_failed,
             );
+
+            let titlebar = window.add_child(
+                WebviewBuilder::new(TITLEBAR_LABEL, WebviewUrl::App("titlebar.html".into()))
+                    .background_color(tauri::window::Color(20, 20, 24, 255))
+                    .additional_browser_args(BROWSER_ARGS)
+                    .disable_drag_drop_handler()
+                    .zoom_hotkeys_enabled(false),
+                LogicalPosition::new(0.0, 0.0),
+                titlebar_size(initial_logical),
+            )?;
+            attach_shortcut_hook(app.handle(), &titlebar, current_app_count, execute_shortcut);
+            attach_process_failed_hook(
+                app.handle(),
+                TITLEBAR_LABEL.to_string(),
+                &titlebar,
+                handle_webview_process_failed,
+            );
+
+            // Re-apply decorations(false) at runtime: guarantees the native caption is gone and,
+            // in multi-webview windows (where Tauri skips it at creation), attaches Tauri's
+            // undecorated resize handler on top of the title bar: a thin top-edge resize strip.
+            // The DWM shadow frame keeps the left/right/bottom resize borders.
+            let _ = window.set_decorations(false);
 
             // Delayed silent update check so startup stays instantaneous.
             let update_check_handle = app.handle().clone();
