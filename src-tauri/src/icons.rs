@@ -704,7 +704,7 @@ mod tests {
         // Without a readable saved config the sweep has no authoritative references.
         sweep_orphan_icons(&dir, &cfg.apps);
         assert!(icons.join("orphan.png").is_file());
-        save_config(&dir, &cfg);
+        save_config(&dir, &cfg).unwrap();
         cfg.apps[0].icon = "custom-icons/current.png".to_string();
 
         sweep_orphan_icons(&dir, &cfg.apps);
@@ -825,7 +825,7 @@ mod tests {
 
         let mut cfg = default_config();
         cfg.apps[0].icon = "custom-icons/../secret.txt".to_string();
-        save_config(&dir, &cfg);
+        save_config(&dir, &cfg).unwrap();
 
         sweep_orphan_icons(&dir, &cfg.apps);
         assert!(outside_file.is_file(), "outside file must never be deleted");

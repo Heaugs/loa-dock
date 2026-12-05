@@ -320,6 +320,10 @@ async function init() {
     invoke("open_app_editor", { editId: null });
   });
 
+  document.getElementById("settings-btn").addEventListener("click", () => {
+    invoke("open_settings_overlay").catch((error) => announce(String(error)));
+  });
+
   const reloadBtn = document.getElementById("reload-btn");
   reloadBtn.addEventListener("click", () => {
     if (activeId) invoke("reload_app", { id: activeId });

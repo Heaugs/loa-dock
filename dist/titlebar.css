@@ -150,6 +150,13 @@ body.blurred .title-app {
   font-variant-numeric: tabular-nums;
 }
 
+.power-pill.has-warning {
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #ffd184;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="editor.css" />
   </head>
   <body>
-    <div id="backdrop" class="backdrop">
+    <div id="backdrop" class="backdrop" hidden>
       <div
         class="modal-card"
         role="dialog"
@@ -149,6 +149,83 @@
             <button type="submit" id="save-btn" class="btn btn-primary">
               Add Website
             </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="settings-backdrop" class="backdrop settings-backdrop" hidden>
+      <div class="modal-card settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <header class="modal-header">
+          <h1 id="settings-title" tabindex="-1">Settings</h1>
+          <button type="button" id="settings-close-btn" class="icon-close-btn" aria-label="Close settings" title="Close settings">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        </header>
+
+        <form id="settings-form">
+          <fieldset id="sleep-settings" class="settings-section" disabled>
+            <legend>Sleep timers</legend>
+            <div class="settings-presets" role="group" aria-label="Sleep timer presets">
+              <button type="button" class="btn btn-secondary" data-seconds="15" aria-pressed="false">
+                Aggressive <span>15 s</span>
+              </button>
+              <button type="button" class="btn btn-secondary" data-seconds="60" aria-pressed="false">
+                Balanced <span>60 s · Default</span>
+              </button>
+              <button type="button" class="btn btn-secondary" data-seconds="300" aria-pressed="false">
+                Relaxed <span>5 min</span>
+              </button>
+            </div>
+            <div class="settings-timers">
+              <div class="field">
+                <label for="inactive-seconds">Inactive tabs (seconds)</label>
+                <input id="inactive-seconds" type="number" min="0" max="86400" step="1" aria-describedby="timer-hint" required />
+              </div>
+              <div class="field">
+                <label for="minimized-seconds">Minimized or in tray (seconds)</label>
+                <input id="minimized-seconds" type="number" min="0" max="86400" step="1" aria-describedby="timer-hint" required />
+              </div>
+            </div>
+            <p id="timer-hint" class="settings-hint">Use 0 for immediate hibernation. Maximum 86,400 seconds (24 hours).</p>
+          </fieldset>
+
+          <fieldset id="desktop-settings" class="settings-section" disabled>
+            <legend>Windows behavior</legend>
+            <label class="checkbox-field">
+              <input id="minimize-to-tray" type="checkbox" />
+              <span>Minimize to system tray</span>
+            </label>
+            <label class="checkbox-field">
+              <input id="close-to-tray" type="checkbox" />
+              <span>Close button hides to system tray</span>
+            </label>
+            <label class="checkbox-field">
+              <input id="start-with-windows" type="checkbox" aria-describedby="startup-hint" />
+              <span>Start with Windows</span>
+            </label>
+            <p id="startup-hint" class="settings-hint" role="status"></p>
+          </fieldset>
+
+          <fieldset id="hotkey-settings" class="settings-section" disabled>
+            <legend>Global hotkey</legend>
+            <label class="checkbox-field">
+              <input id="hotkey-enabled" type="checkbox" />
+              <span>Enable the show or hide shortcut</span>
+            </label>
+            <div class="field">
+              <label for="global-hotkey">Shortcut</label>
+              <input id="global-hotkey" type="text" placeholder="Ctrl+Shift+L" autocomplete="off" spellcheck="false" aria-errormessage="settings-error" />
+            </div>
+          </fieldset>
+
+          <p id="settings-error" class="form-error" role="alert" hidden></p>
+
+          <div class="modal-footer">
+            <button type="button" id="settings-cancel-btn" class="btn btn-secondary">Cancel</button>
+            <button type="submit" id="settings-save-btn" class="btn btn-primary" disabled>Save</button>
           </div>
         </form>
       </div>

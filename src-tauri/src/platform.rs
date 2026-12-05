@@ -37,14 +37,12 @@ use webview2_com::{
 #[cfg(windows)]
 use windows_core::{Interface, BOOL};
 
-#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 struct Hotkey {
     modifiers: u32,
     key: u32,
 }
 
-#[cfg(any(windows, test))]
 fn parse_hotkey(value: &str) -> Result<Option<Hotkey>, &'static str> {
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("none") {
@@ -82,6 +80,183 @@ fn parse_hotkey(value: &str) -> Result<Option<Hotkey>, &'static str> {
         _ => return Err("unsupported key"),
     };
     Ok(Some(Hotkey { modifiers, key }))
+}
+
+pub fn validate_global_hotkey(value: Option<&str>) -> Result<Option<String>, &'static str> {
+    let value = value.unwrap_or_default().trim();
+    Ok(parse_hotkey(value)?.map(|_| value.to_owned()))
+}
+
+#[cfg(any(windows, test))]
+fn quote_startup_executable(path: &str) -> Result<String, &'static str> {
+    let invalid = "The executable path cannot be used for Windows startup.";
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(path) => match path.strip_prefix(r"UNC\") {
+            Some(unc) => format!(r"\\{unc}"),
+            None => path.to_owned(),
+        },
+        None => path.to_owned(),
+    };
+    let drive_path = matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    );
+    let unc_path = path.strip_prefix(r"\\").is_some_and(|unc| {
+        let mut parts = unc.splitn(3, '\\');
+        matches!(parts.next(), Some(server) if !matches!(server, "" | "." | "?"))
+            && parts.next().is_some_and(|share| !share.is_empty())
+            && parts.next().is_some_and(|file| !file.is_empty())
+    });
+    let body = if drive_path { &path[2..] } else { &path };
+    if !(drive_path || unc_path)
+        || path.ends_with('\\')
+        || body
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | ':' | '<' | '>' | '|' | '?' | '*' | '/'))
+        || body.split('\\').any(|part| part.ends_with(['.', ' ']))
+    {
+        return Err(invalid);
+    }
+    Ok(format!("\"{path}\""))
+}
+
+#[cfg(any(windows, test))]
+fn startup_command_matches(data: &[u16], command: &str) -> bool {
+    data.iter().copied().eq(command.encode_utf16().chain([0]))
+}
+
+#[cfg(windows)]
+pub mod startup_registry {
+    use super::{quote_startup_executable, startup_command_matches, to_wide_null};
+    use std::{ffi::c_void, io, mem::size_of_val, ptr::null_mut};
+
+    type Hkey = *mut c_void;
+    const HKCU: Hkey = 0x8000_0001_u32 as i32 as isize as Hkey;
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: Hkey,
+            subkey: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: Hkey,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            bytes: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: Hkey,
+            name: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            bytes: u32,
+        ) -> i32;
+        fn RegDeleteValueW(key: Hkey, name: *const u16) -> i32;
+        fn RegCloseKey(key: Hkey) -> i32;
+    }
+
+    struct RunKey(Hkey);
+
+    impl RunKey {
+        fn open(access: u32) -> io::Result<Option<Self>> {
+            let mut key = null_mut();
+            match unsafe {
+                RegOpenKeyExW(HKCU, to_wide_null(RUN_KEY).as_ptr(), 0, access, &mut key)
+            } {
+                0 => Ok(Some(Self(key))),
+                ERROR_FILE_NOT_FOUND => Ok(None),
+                error => Err(io::Error::from_raw_os_error(error)),
+            }
+        }
+    }
+
+    impl Drop for RunKey {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn current_command() -> io::Result<String> {
+        let path = std::env::current_exe()?;
+        path.to_str()
+            .ok_or("The executable path is not valid Unicode.")
+            .and_then(quote_startup_executable)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    pub fn is_enabled(brand: &str) -> io::Result<bool> {
+        let Some(key) = RunKey::open(KEY_QUERY_VALUE)? else {
+            return Ok(false);
+        };
+        let command = current_command()?;
+        let mut data = vec![0_u16; command.encode_utf16().count() + 1];
+        let mut bytes = size_of_val(data.as_slice()) as u32;
+        let mut kind = 0;
+        let name = to_wide_null(brand);
+        // The Run value can only confirm the command. Task Manager may retain a separate disablement.
+        match unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } {
+            0 => Ok(kind == REG_SZ
+                && bytes as usize == size_of_val(data.as_slice())
+                && startup_command_matches(&data, &command)),
+            ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => Ok(false),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    }
+
+    pub fn set_enabled(brand: &str, enabled: bool) -> io::Result<()> {
+        let Some(key) = RunKey::open(KEY_SET_VALUE)? else {
+            return if enabled {
+                Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND))
+            } else {
+                Ok(())
+            };
+        };
+        let name = to_wide_null(brand);
+        let result = if enabled {
+            let command = to_wide_null(&current_command()?);
+            unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    command.as_ptr().cast(),
+                    size_of_val(command.as_slice()) as u32,
+                )
+            }
+        } else {
+            match unsafe { RegDeleteValueW(key.0, name.as_ptr()) } {
+                ERROR_FILE_NOT_FOUND => 0,
+                result => result,
+            }
+        };
+        match result {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -156,14 +331,89 @@ mod hotkey_tests {
     }
 }
 
+#[cfg(test)]
+mod startup_command_tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_quotes_paths_and_strips_verbatim_prefixes() {
+        for (path, clean) in [
+            (
+                r"C:\Program Files\LOA Dock\loa-dock.exe",
+                r"C:\Program Files\LOA Dock\loa-dock.exe",
+            ),
+            (r"\\?\D:\Tools\Arkesia.exe", r"D:\Tools\Arkesia.exe"),
+            (
+                r"\\?\UNC\server\shared apps\Arkesia.exe",
+                r"\\server\shared apps\Arkesia.exe",
+            ),
+            (
+                r"\\server\shared apps\LOA Dock.exe",
+                r"\\server\shared apps\LOA Dock.exe",
+            ),
+        ] {
+            assert_eq!(
+                quote_startup_executable(path).unwrap(),
+                format!("\"{clean}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn startup_command_rejects_unsafe_paths() {
+        for path in [
+            "",
+            " ",
+            r"\\?\",
+            r"arkesia.exe",
+            r"C:arkesia.exe",
+            r"C:\",
+            r"\\.\pipe\arkesia.exe",
+            r"\\server\share",
+            r#"C:\a"b.exe"#,
+            "C:\\a\0b.exe",
+            "C:\\a\nb.exe",
+            "C:\\a\rb.exe",
+            "C:\\a\tb.exe",
+            "C:\\a\u{007f}b.exe",
+            r"C:\a?.exe",
+            r"C:\a.exe:stream",
+            r"C:\a.exe ",
+        ] {
+            assert!(quote_startup_executable(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn startup_command_matches_only_the_quoted_executable() {
+        let path = r"C:\Program Files\LOA Dock\loa-dock.exe";
+        let command = quote_startup_executable(path).unwrap();
+        let valid: Vec<u16> = command.encode_utf16().chain([0]).collect();
+        assert!(startup_command_matches(&valid, &command));
+        assert!(!startup_command_matches(
+            &valid[..valid.len() - 1],
+            &command
+        ));
+        for other in [
+            path.to_owned(),
+            format!("{command} --argument"),
+            command.replace("loa-dock.exe", "arkesia.exe"),
+            format!("{command}\0extra"),
+        ] {
+            let data: Vec<u16> = other.encode_utf16().chain([0]).collect();
+            assert!(!startup_command_matches(&data, &command), "{other:?}");
+        }
+    }
+}
+
 #[cfg(windows)]
 mod global_hotkey {
-    use super::{log_warn, parse_hotkey};
+    use super::parse_hotkey;
     use std::{
         ffi::c_void,
         io,
         ptr::{null, null_mut},
-        sync::mpsc::{self, Receiver},
+        sync::mpsc,
         thread::{self, JoinHandle},
     };
     use tauri::AppHandle;
@@ -174,6 +424,7 @@ mod global_hotkey {
     const WM_HOTKEY: u32 = 0x0312;
     const WM_QUIT: u32 = 0x0012;
     const HOTKEY_ID: i32 = 1;
+    const ERROR_HOTKEY_ALREADY_REGISTERED: i32 = 1409;
 
     #[repr(C)]
     #[derive(Default)]
@@ -215,7 +466,7 @@ mod global_hotkey {
     }
 
     pub struct GlobalHotkey {
-        ready: Receiver<u32>,
+        thread_id: u32,
         thread: JoinHandle<()>,
     }
 
@@ -224,13 +475,11 @@ mod global_hotkey {
             app: AppHandle,
             value: Option<&str>,
             on_hotkey: fn(&AppHandle),
-        ) -> Option<Self> {
-            let hotkey = match parse_hotkey(value?) {
-                Ok(hotkey) => hotkey?,
-                Err(error) => {
-                    log_warn(format!("Invalid globalHotkey: {error}"));
-                    return None;
-                }
+        ) -> Result<Option<Self>, String> {
+            let Some(hotkey) = parse_hotkey(value.unwrap_or_default())
+                .map_err(|error| format!("Invalid global hotkey: {error}."))?
+            else {
+                return Ok(None);
             };
             let (ready_tx, ready) = mpsc::channel();
             let thread = thread::Builder::new()
@@ -252,10 +501,10 @@ mod global_hotkey {
                         null_mut(),
                     );
                     if window.is_null() {
-                        log_warn(format!(
+                        let _ = ready_tx.send(Err(format!(
                             "Could not create global hotkey window: {}",
                             io::Error::last_os_error()
-                        ));
+                        )));
                         return;
                     }
                     if RegisterHotKey(
@@ -265,17 +514,23 @@ mod global_hotkey {
                         hotkey.key,
                     ) == 0
                     {
-                        log_warn(format!(
-                            "Could not register global hotkey: {}",
-                            io::Error::last_os_error()
-                        ));
+                        let error = io::Error::last_os_error();
+                        let warning =
+                            if error.raw_os_error() == Some(ERROR_HOTKEY_ALREADY_REGISTERED) {
+                                "Global hotkey is already in use.".to_owned()
+                            } else {
+                                format!("Could not register global hotkey: {error}")
+                            };
+                        let _ = ready_tx.send(Err(warning));
                     } else {
-                        if ready_tx.send(GetCurrentThreadId()).is_ok() {
+                        if ready_tx.send(Ok(GetCurrentThreadId())).is_ok() {
                             let mut message = Message::default();
                             while GetMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY) > 0 {
                                 if message.window == window && message.wparam == HOTKEY_ID as usize
                                 {
-                                    on_hotkey(&app);
+                                    // Keep UI dispatch off this thread so it can always be joined.
+                                    let app = app.clone();
+                                    tauri::async_runtime::spawn(async move { on_hotkey(&app) });
                                 }
                             }
                         }
@@ -283,23 +538,32 @@ mod global_hotkey {
                     }
                     let _ = DestroyWindow(window);
                 })
-                .map_err(|error| log_warn(format!("Could not start global hotkey thread: {error}")))
-                .ok()?;
-            Some(Self { ready, thread })
+                .map_err(|error| format!("Could not start global hotkey thread: {error}"))?;
+            match ready
+                .recv()
+                .map_err(|error| format!("Global hotkey thread exited: {error}"))
+                .and_then(|result| result)
+            {
+                Ok(thread_id) => Ok(Some(Self { thread_id, thread })),
+                Err(error) => {
+                    let _ = thread.join();
+                    Err(error)
+                }
+            }
         }
 
-        pub fn stop(self) {
-            if let Ok(thread_id) = self.ready.recv() {
-                // Creating the message-only window guarantees the queue exists before this post.
-                if unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) } == 0 {
-                    log_warn(format!(
-                        "Could not stop global hotkey thread: {}",
-                        io::Error::last_os_error()
-                    ));
-                    return;
+        pub fn stop(self) -> Result<(), (Self, io::Error)> {
+            // Creating the message-only window guarantees the queue exists before this post.
+            if !self.thread.is_finished()
+                && unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } == 0
+            {
+                let error = io::Error::last_os_error();
+                if !self.thread.is_finished() {
+                    return Err((self, error));
                 }
             }
             let _ = self.thread.join();
+            Ok(())
         }
     }
 }

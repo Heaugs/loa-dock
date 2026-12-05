@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 use tauri::Url;
@@ -10,7 +10,7 @@ pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const STATE_FILE_NAME: &str = "state.json";
 
 pub const DEFAULT_HIBERNATE_AFTER_SECS: u64 = 60;
-pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 30;
+pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 60;
 pub const MAX_HIBERNATE_SECS: u64 = 86_400;
 
 pub const INITIAL_WIDTH: f64 = 1400.0;
@@ -50,6 +50,57 @@ pub struct AppConfig {
     pub global_hotkey: Option<String>,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub hibernate_after_secs: i64,
+    pub minimized_hibernate_after_secs: i64,
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub global_hotkey: Option<String>,
+}
+
+impl AppSettings {
+    pub const PRESETS: [i64; 3] = [15, 60, 300];
+
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            hibernate_after_secs: config.hibernate_after_secs as i64,
+            minimized_hibernate_after_secs: config.minimized_hibernate_after_secs as i64,
+            minimize_to_tray: config.minimize_to_tray,
+            close_to_tray: config.close_to_tray,
+            global_hotkey: crate::platform::validate_global_hotkey(config.global_hotkey.as_deref())
+                .unwrap_or_else(|_| config.global_hotkey.clone()),
+        }
+    }
+
+    pub fn preset(&self) -> Option<i64> {
+        Self::PRESETS.into_iter().find(|&secs| {
+            self.hibernate_after_secs == secs && self.minimized_hibernate_after_secs == secs
+        })
+    }
+
+    pub fn validated(mut self) -> Result<Self, String> {
+        self.global_hotkey = crate::platform::validate_global_hotkey(self.global_hotkey.as_deref())
+            .map_err(|error| format!("Invalid global hotkey: {error}."))?;
+        self.hibernate_after_secs = self
+            .hibernate_after_secs
+            .clamp(0, MAX_HIBERNATE_SECS as i64);
+        self.minimized_hibernate_after_secs = self
+            .minimized_hibernate_after_secs
+            .clamp(0, MAX_HIBERNATE_SECS as i64);
+        Ok(self)
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        config.hibernate_after_secs = self.hibernate_after_secs as u64;
+        config.minimized_hibernate_after_secs = self.minimized_hibernate_after_secs as u64;
+        config.minimize_to_tray = self.minimize_to_tray;
+        config.close_to_tray = self.close_to_tray;
+        config.global_hotkey.clone_from(&self.global_hotkey);
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -424,27 +475,18 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
     })
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let Ok(json) = serde_json::to_string_pretty(value) else {
-        return;
-    };
+    let json = serde_json::to_string_pretty(value)?;
     let tmp_path: PathBuf = path.with_extension("json.tmp");
-    if fs::write(&tmp_path, json).is_err() {
-        return;
+    fs::write(&tmp_path, json)?;
+    let result = fs::rename(&tmp_path, path);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    if fs::rename(&tmp_path, path).is_err() {
-        // On Windows rename fails if destination already exists on older FS semantics; replace safely.
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp_path, path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-    }
+    result
 }
 
 pub fn load_saved_config(dir: &Path) -> Option<AppConfig> {
@@ -459,12 +501,12 @@ pub fn load_or_init_config(dir: &Path) -> AppConfig {
     }
 
     let defaults = default_config();
-    atomic_write_json(&path, &defaults);
+    let _ = atomic_write_json(&path, &defaults);
     defaults
 }
 
-pub fn save_config(dir: &Path, cfg: &AppConfig) {
-    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg);
+pub fn save_config(dir: &Path, cfg: &AppConfig) -> io::Result<()> {
+    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg)
 }
 
 pub fn load_session_state(dir: &Path) -> SessionState {
@@ -480,12 +522,96 @@ pub fn load_session_state(dir: &Path) -> SessionState {
 }
 
 pub fn save_session_state(dir: &Path, state: &SessionState) {
-    atomic_write_json(&dir.join(STATE_FILE_NAME), state);
+    let _ = atomic_write_json(&dir.join(STATE_FILE_NAME), state);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_validate_timer_bounds_and_match_only_exact_presets() {
+        let defaults = AppSettings::from_config(&default_config());
+        assert_eq!(defaults.preset(), Some(60));
+        for seconds in [15, 60, 300] {
+            let settings = AppSettings {
+                hibernate_after_secs: seconds,
+                minimized_hibernate_after_secs: seconds,
+                ..defaults.clone()
+            };
+            assert_eq!(settings.preset(), Some(seconds));
+            assert_eq!(
+                AppSettings {
+                    minimized_hibernate_after_secs: seconds + 1,
+                    ..settings
+                }
+                .preset(),
+                None
+            );
+        }
+        for (inactive, minimized, expected) in [
+            (i64::MIN, i64::MAX, (0, 86_400)),
+            (86_401, -1, (86_400, 0)),
+            (0, 86_400, (0, 86_400)),
+            (12, 2_400, (12, 2_400)),
+        ] {
+            let settings = AppSettings {
+                hibernate_after_secs: inactive,
+                minimized_hibernate_after_secs: minimized,
+                ..defaults.clone()
+            }
+            .validated()
+            .unwrap();
+            assert_eq!(
+                (
+                    settings.hibernate_after_secs,
+                    settings.minimized_hibernate_after_secs
+                ),
+                expected
+            );
+            assert_eq!(settings.preset(), None);
+        }
+    }
+
+    #[test]
+    fn settings_validate_hotkey_before_applying_changes() {
+        let config = default_config();
+        let mut saved = config.clone();
+        let settings = AppSettings::from_config(&config);
+        for invalid in ["Ctrl++L", "L", "Ctrl+Ctrl+L", "Ctrl+F13"] {
+            let pending = AppSettings {
+                hibernate_after_secs: 0,
+                global_hotkey: Some(invalid.to_owned()),
+                ..settings.clone()
+            };
+            let result = pending.validated().map(|valid| valid.apply_to(&mut saved));
+            assert!(result.unwrap_err().starts_with("Invalid global hotkey:"));
+            assert_eq!(saved, config);
+        }
+        for disabled in [None, Some(""), Some(" \t "), Some(" nOnE ")] {
+            let valid = AppSettings {
+                global_hotkey: disabled.map(str::to_owned),
+                ..settings.clone()
+            }
+            .validated()
+            .unwrap();
+            valid.apply_to(&mut saved);
+            assert_eq!(saved.global_hotkey, None);
+            let legacy = AppConfig {
+                global_hotkey: disabled.map(str::to_owned),
+                ..config.clone()
+            };
+            assert_eq!(AppSettings::from_config(&legacy).global_hotkey, None);
+        }
+        let valid = AppSettings {
+            global_hotkey: Some(" Alt+Win+F1 ".to_owned()),
+            ..settings
+        }
+        .validated()
+        .unwrap();
+        valid.apply_to(&mut saved);
+        assert_eq!(saved.global_hotkey.as_deref(), Some("Alt+Win+F1"));
+    }
 
     #[test]
     fn zoom_rounds_clamps_and_rejects_non_finite_values() {
@@ -751,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn config_and_session_state_roundtrip_on_disk() {
+    fn settings_roundtrip_preserves_apps_zoom_keep_alive_and_session_state() {
         let dir = std::env::temp_dir().join(format!(
             "arkesia-test-{}-{}",
             std::process::id(),
@@ -762,9 +888,19 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let cfg = load_or_init_config(&dir);
+        let mut cfg = load_or_init_config(&dir);
         assert_eq!(cfg.apps.len(), 7);
         assert!(dir.join(CONFIG_FILE_NAME).exists());
+        cfg.apps[0].zoom_factor = Some(1.25);
+        cfg.apps.push(AppConfigEntry {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            url: "https://example.org/".to_owned(),
+            icon: String::new(),
+            keep_alive: true,
+            zoom_factor: Some(0.80),
+        });
+        save_config(&dir, &cfg).unwrap();
 
         let state = SessionState {
             version: 1,
@@ -778,9 +914,32 @@ mod tests {
             }),
         };
         save_session_state(&dir, &state);
-        let loaded = load_session_state(&dir);
-        assert_eq!(loaded.last_active_app_id.as_deref(), Some("neria"));
-        assert_eq!(loaded.window, state.window);
+        let session_before = fs::read(dir.join(STATE_FILE_NAME)).unwrap();
+
+        let mut saved = load_saved_config(&dir).unwrap();
+        AppSettings {
+            hibernate_after_secs: 0,
+            minimized_hibernate_after_secs: 300,
+            minimize_to_tray: false,
+            close_to_tray: false,
+            global_hotkey: None,
+        }
+        .validated()
+        .unwrap()
+        .apply_to(&mut saved);
+        save_config(&dir, &saved).unwrap();
+
+        let loaded = load_saved_config(&dir).unwrap();
+        assert_eq!(loaded, saved);
+        assert_eq!(loaded.apps, cfg.apps);
+        assert_eq!(loaded.version, cfg.version);
+        assert_eq!(loaded.hibernate_after_secs, 0);
+        assert_eq!(loaded.minimized_hibernate_after_secs, 300);
+        assert!(!loaded.minimize_to_tray);
+        assert!(!loaded.close_to_tray);
+        assert_eq!(loaded.global_hotkey, None);
+        assert_eq!(load_session_state(&dir), state);
+        assert_eq!(fs::read(dir.join(STATE_FILE_NAME)).unwrap(), session_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

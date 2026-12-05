@@ -74,7 +74,9 @@ function setPinned(pinned) {
 }
 
 async function refreshWorkingSet() {
+  if (powerPill.classList.contains("has-warning")) return;
   const mb = await invoke("get_working_set_mb").catch(() => null);
+  if (powerPill.classList.contains("has-warning")) return;
   powerPill.title = mb === null
     ? "Click to sleep all inactive tabs"
     : `Working set: ${mb} MB — Click to sleep all inactive tabs`;
@@ -89,13 +91,23 @@ async function sleepInactiveTabs() {
   const message = count === null ? "Could not sleep tabs"
     : count === 0 ? "No inactive tabs to sleep"
     : `Put ${count} ${count === 1 ? "tab" : "tabs"} to sleep`;
+  showPowerFeedback(message, 1600);
+}
+
+function showPowerFeedback(message, duration, warning = false) {
   clearTimeout(powerTimer);
+  const hadWarning = powerPill.classList.contains("has-warning");
   powerPill.textContent = message;
+  powerPill.classList.toggle("has-warning", warning);
+  if (warning) powerPill.title = message;
+  else if (hadWarning) refreshWorkingSet();
   feedback.textContent = message;
   powerTimer = setTimeout(() => {
     powerTimer = undefined;
-    renderPower();
-  }, 1600);
+    powerPill.classList.remove("has-warning");
+    if (warning) refreshWorkingSet();
+    if (rail?.power) renderPower();
+  }, duration);
 }
 
 async function copyUrl() {
@@ -182,6 +194,11 @@ async function init() {
     listen("always-on-top-changed", (event) => {
       pinReceived = true;
       setPinned(event.payload === true);
+    }),
+    listen("settings-warning", (event) => {
+      if (typeof event.payload === "string") {
+        showPowerFeedback(`Settings saved. ${event.payload}`, 9000, true);
+      }
     }),
   ]);
 

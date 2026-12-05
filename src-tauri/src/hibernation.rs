@@ -115,13 +115,18 @@ pub fn classify_window_resize(
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub enum EditorView {
+    App(Option<String>),
+    Settings(Option<bool>),
+}
+
 pub struct AppState {
     pub branding: AppBranding,
     pub config: AppConfig,
     pub config_dir: PathBuf,
-    pub editor_open: bool,
+    pub editor_view: Option<EditorView>,
     pub editor_generation: u64,
-    pub editor_target_id: Option<String>,
     pub active_id: String,
     pub next_gen: u64,
     pub minimized: bool,
@@ -318,16 +323,20 @@ pub fn hibernate_timeout_for(st: &AppState) -> Duration {
     })
 }
 
+pub fn is_hibernation_due(st: &AppState, id: &str, now: Instant) -> bool {
+    !is_keep_alive_state(st, id)
+        && (st.minimized || id != st.active_id)
+        && st
+            .inactive_since
+            .get(id)
+            .is_some_and(|since| now.saturating_duration_since(*since) >= hibernate_timeout_for(st))
+}
+
 pub fn collect_due_hibernations(st: &AppState, now: Instant) -> Vec<String> {
-    let timeout = hibernate_timeout_for(st);
     st.inactive_since
-        .iter()
-        .filter(|(id, since)| {
-            !is_keep_alive_state(st, id)
-                && (st.minimized || *id != &st.active_id)
-                && now.saturating_duration_since(**since) >= timeout
-        })
-        .map(|(id, _)| id.clone())
+        .keys()
+        .filter(|id| is_hibernation_due(st, id, now))
+        .cloned()
         .collect()
 }
 
@@ -433,9 +442,8 @@ mod tests {
             branding: crate::ARKESIA_BRANDING,
             config,
             config_dir: PathBuf::new(),
-            editor_open: false,
+            editor_view: None,
             editor_generation: 0,
-            editor_target_id: None,
             active_id: active_id.to_string(),
             next_gen: 3,
             minimized: false,
@@ -464,8 +472,10 @@ mod tests {
         assert!(collect_due_hibernations(&st, now).is_empty());
         assert_eq!(next_hibernate_wait(&st, now), None);
 
-        st.inactive_since
-            .insert("maxroll".to_string(), now - Duration::from_secs(40));
+        st.inactive_since.insert(
+            "maxroll".to_string(),
+            now - Duration::from_secs(DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS + 10),
+        );
         assert!(collect_due_hibernations(&st, now).is_empty());
 
         st.minimized = true;
@@ -474,6 +484,9 @@ mod tests {
             vec!["maxroll".to_string()]
         );
 
+        st.config.minimized_hibernate_after_secs = 300;
+        assert!(!is_hibernation_due(&st, "maxroll", now));
+        st.config.minimized_hibernate_after_secs = DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS;
         st.inactive_since
             .insert("maxroll".to_string(), now - Duration::from_secs(10));
         assert_eq!(

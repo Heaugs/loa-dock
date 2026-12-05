@@ -26,6 +26,20 @@ const resetDefaultsBtn = document.getElementById("reset-defaults-btn");
 const cancelBtn = document.getElementById("cancel-btn");
 const saveBtn = document.getElementById("save-btn");
 const formError = document.getElementById("form-error");
+const settingsBackdrop = document.getElementById("settings-backdrop");
+const settingsForm = document.getElementById("settings-form");
+const settingsError = document.getElementById("settings-error");
+const settingsSave = document.getElementById("settings-save-btn");
+const settingsSections = settingsForm.querySelectorAll("fieldset");
+const presetButtons = [...settingsForm.querySelectorAll("[data-seconds]")];
+const inactiveSeconds = document.getElementById("inactive-seconds");
+const minimizedSeconds = document.getElementById("minimized-seconds");
+const minimizeToTray = document.getElementById("minimize-to-tray");
+const closeToTray = document.getElementById("close-to-tray");
+const startWithWindows = document.getElementById("start-with-windows");
+const startupHint = document.getElementById("startup-hint");
+const hotkeyEnabled = document.getElementById("hotkey-enabled");
+const globalHotkey = document.getElementById("global-hotkey");
 
 let editingId = null;
 let currentIconRef = "";
@@ -36,6 +50,8 @@ let deleteArmed = false;
 let resetArmed = false;
 let busy = false;
 let fetchTimer = null;
+let contextRequest = 0;
+let initialStartup = null;
 
 function closeEditor() {
   clearTimeout(fetchTimer);
@@ -200,12 +216,19 @@ async function handleImageFile(file) {
 }
 
 async function loadContext() {
+  const request = ++contextRequest;
   showError("");
   disarmConfirmButtons();
   clearTimeout(fetchTimer);
 
   const ctx = await invoke("get_editor_context");
-  if (!ctx) return;
+  if (!ctx || request !== contextRequest) return;
+  backdrop.hidden = ctx.settings;
+  settingsBackdrop.hidden = !ctx.settings;
+  if (ctx.settings) {
+    await loadSettings(request);
+    return;
+  }
 
   if (ctx.app) {
     editingId = ctx.app.id;
@@ -241,6 +264,105 @@ async function loadContext() {
   urlInput.focus();
   urlInput.select();
 }
+
+function highlightPreset(seconds) {
+  for (const button of presetButtons) {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.seconds) === seconds));
+  }
+}
+
+function matchPreset() {
+  const seconds = inactiveSeconds.valueAsNumber;
+  highlightPreset(seconds === minimizedSeconds.valueAsNumber ? seconds : null);
+}
+
+function setSettingsEnabled(enabled) {
+  settingsSave.disabled = !enabled;
+  for (const section of settingsSections) section.disabled = !enabled;
+}
+
+function showSettingsError(message) {
+  settingsError.textContent = message;
+  settingsError.hidden = !message;
+  globalHotkey.removeAttribute("aria-invalid");
+  if (message.startsWith("Invalid global hotkey")) {
+    globalHotkey.setAttribute("aria-invalid", "true");
+    globalHotkey.focus();
+  }
+}
+
+async function loadSettings(request) {
+  setSettingsEnabled(false);
+  showSettingsError("");
+  document.getElementById("settings-title").focus();
+  try {
+    const state = await invoke("get_settings_state");
+    if (request !== contextRequest) return;
+    const settings = state.settings;
+    inactiveSeconds.value = settings.hibernateAfterSecs;
+    minimizedSeconds.value = settings.minimizedHibernateAfterSecs;
+    minimizeToTray.checked = settings.minimizeToTray;
+    closeToTray.checked = settings.closeToTray;
+    initialStartup = state.startWithWindows;
+    startWithWindows.checked = initialStartup === true;
+    startWithWindows.disabled = initialStartup === null;
+    startupHint.textContent = state.startupError ?? "";
+    hotkeyEnabled.checked = !!settings.globalHotkey;
+    globalHotkey.value = settings.globalHotkey ?? globalHotkey.placeholder;
+    globalHotkey.disabled = !hotkeyEnabled.checked;
+    highlightPreset(state.preset);
+    setSettingsEnabled(true);
+  } catch (error) {
+    if (request === contextRequest) showSettingsError(String(error));
+  }
+}
+
+for (const button of presetButtons) {
+  button.addEventListener("click", () => {
+    inactiveSeconds.value = button.dataset.seconds;
+    minimizedSeconds.value = button.dataset.seconds;
+    matchPreset();
+  });
+}
+inactiveSeconds.addEventListener("input", matchPreset);
+minimizedSeconds.addEventListener("input", matchPreset);
+hotkeyEnabled.addEventListener("change", () => {
+  globalHotkey.disabled = !hotkeyEnabled.checked;
+  if (globalHotkey.hasAttribute("aria-invalid")) showSettingsError("");
+});
+globalHotkey.addEventListener("input", () => {
+  if (globalHotkey.hasAttribute("aria-invalid")) showSettingsError("");
+});
+
+settingsForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (settingsSave.disabled) return;
+  const request = contextRequest;
+  const settings = {
+    hibernateAfterSecs: inactiveSeconds.valueAsNumber,
+    minimizedHibernateAfterSecs: minimizedSeconds.valueAsNumber,
+    minimizeToTray: minimizeToTray.checked,
+    closeToTray: closeToTray.checked,
+    globalHotkey: hotkeyEnabled.checked ? globalHotkey.value : null,
+  };
+  const start = startWithWindows.checked;
+  const startChanged = initialStartup !== null && start !== initialStartup;
+  showSettingsError("");
+  setSettingsEnabled(false);
+  try {
+    await invoke("save_settings", { settings, startWithWindows: startChanged ? start : null });
+  } catch (error) {
+    if (request !== contextRequest) return;
+    setSettingsEnabled(true);
+    showSettingsError(String(error));
+  }
+});
+
+settingsBackdrop.addEventListener("mousedown", (event) => {
+  if (event.target === settingsBackdrop) closeEditor();
+});
+document.getElementById("settings-close-btn").addEventListener("click", closeEditor);
+document.getElementById("settings-cancel-btn").addEventListener("click", closeEditor);
 
 backdrop.addEventListener("mousedown", (e) => {
   if (e.target === backdrop) {
@@ -397,6 +519,18 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     e.preventDefault();
     closeEditor();
+  }
+  if (e.key === "Tab" && !settingsBackdrop.hidden) {
+    const focusable = settingsBackdrop.querySelectorAll("button:enabled, input:enabled");
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement.tabIndex < 0)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 });
 

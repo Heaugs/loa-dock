@@ -8,21 +8,22 @@ mod tray;
 mod updater;
 
 #[cfg(windows)]
-use crate::platform::GlobalHotkey;
+use crate::platform::{startup_registry, GlobalHotkey};
 use crate::{
     config::{
         default_config, is_valid_icon_ref, load_or_init_config, load_session_state,
         move_app_by_offset, normalize_user_url, reorder_apps_in_place, save_config,
-        save_session_state, slugify_unique_id, AppConfigEntry, SessionState, WindowBounds,
-        DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
+        save_session_state, slugify_unique_id, AppConfigEntry, AppSettings, SessionState,
+        WindowBounds, DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
         build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
-        format_context_menu_id, is_keep_alive_state, is_suspended_background_tab,
-        keep_alive_ids_from_apps, lock_state, mark_minimized_active_tab, next_hibernate_wait,
-        next_tab_id, parse_context_menu_id, plan_startup_tabs, set_keep_alive_state,
-        sleep_all_inactive_ids, take_post_restore_actions, AppState, ContextMenuAction,
-        PostRestoreAction, RailState, ResizeAction, SharedState, ShortcutAction,
+        format_context_menu_id, is_hibernation_due, is_keep_alive_state,
+        is_suspended_background_tab, keep_alive_ids_from_apps, lock_state,
+        mark_minimized_active_tab, next_hibernate_wait, next_tab_id, parse_context_menu_id,
+        plan_startup_tabs, set_keep_alive_state, sleep_all_inactive_ids, take_post_restore_actions,
+        AppState, ContextMenuAction, EditorView, PostRestoreAction, RailState, ResizeAction,
+        SharedState, ShortcutAction,
     },
     icons::{
         fetch_favicon_for_url, icon_ref_to_preview_url, read_custom_icon, save_icon_bytes,
@@ -69,6 +70,8 @@ const SIDEBAR_WIDTH: f64 = 64.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
 const TITLEBAR_HEIGHT: f64 = 32.0;
 const TITLEBAR_LABEL: &str = "titlebar";
+const SIDEBAR_LABEL: &str = "sidebar";
+const EDITOR_LABEL: &str = "app-editor";
 const MAX_CHROME_RECOVERY_ATTEMPTS: u8 = 3;
 // Dark background painted by every webview before its page renders (avoids white flashes).
 const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
@@ -358,7 +361,9 @@ fn persist_app_config(app: &AppHandle) {
             let st = lock_state(&shared);
             (st.config_dir.clone(), st.config.clone())
         };
-        save_config(&dir, &config);
+        if let Err(error) = save_config(&dir, &config) {
+            log_warn(format!("Could not save configuration: {error}"));
+        }
     });
 }
 
@@ -400,7 +405,10 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
         if st.minimized {
             (None, false)
         } else {
-            (st.live_labels.get(&st.active_id).cloned(), st.editor_open)
+            (
+                st.live_labels.get(&st.active_id).cloned(),
+                st.editor_view.is_some(),
+            )
         }
     };
 
@@ -447,11 +455,11 @@ fn power_down_tab(app: &AppHandle, app_id: &str, label: &str) {
     }
 }
 
-fn hibernate_tab(app: &AppHandle, id: &str, allow_minimized_active: bool) -> bool {
+fn hibernate_tab(app: &AppHandle, id: &str, eligible: impl Fn(&AppState, &str) -> bool) -> bool {
     let label = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
-        if !can_hibernate_tab(&st, id, allow_minimized_active) {
+        if !eligible(&st, id) {
             return false;
         }
         st.live_labels.get(id).cloned()
@@ -469,7 +477,7 @@ fn hibernate_tab(app: &AppHandle, id: &str, allow_minimized_active: bool) -> boo
     let should_close = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if !can_hibernate_tab(&st, id, allow_minimized_active) {
+        if !eligible(&st, id) {
             false
         } else if st.live_labels.get(id).map(|s| s.as_str()) == Some(label.as_str()) {
             st.live_labels.remove(id);
@@ -503,17 +511,20 @@ fn current_app_count(app: &AppHandle) -> usize {
 }
 
 fn sync_tray_menu(app: &AppHandle) {
-    let (branding, apps, minimize, close) = {
-        let shared = app.state::<SharedState>();
-        let st = lock_state(&shared);
-        (
-            st.branding,
-            st.config.apps.clone(),
-            st.config.minimize_to_tray,
-            st.config.close_to_tray,
-        )
-    };
-    refresh_tray_menu(app, branding, &apps, minimize, close);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (branding, apps, minimize, close) = {
+            let shared = handle.state::<SharedState>();
+            let st = lock_state(&shared);
+            (
+                st.branding,
+                st.config.apps.clone(),
+                st.config.minimize_to_tray,
+                st.config.close_to_tray,
+            )
+        };
+        refresh_tray_menu(&handle, branding, &apps, minimize, close);
+    });
 }
 
 fn add_chrome_webview(
@@ -877,7 +888,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     let shared = app.state::<SharedState>();
 
-    if lock_state(&shared).editor_open {
+    if lock_state(&shared).editor_view.is_some() {
         close_editor_overlay(app, false);
     }
     let (prev_id, action, notify_watcher, immediate_hibernate) = {
@@ -1044,7 +1055,9 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if immediate_hibernate {
         if let Some(old_id) = prev_id {
-            if hibernate_tab(app, &old_id, true) {
+            if hibernate_tab(app, &old_id, |st, id| {
+                is_hibernation_due(st, id, Instant::now())
+            }) {
                 trim_process_working_set();
                 emit_rail_state(app);
             }
@@ -1085,7 +1098,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         (down, sidebar_down, notify)
     };
 
-    if lock_state(&shared).editor_open {
+    if lock_state(&shared).editor_view.is_some() {
         close_editor_overlay(app, false);
     }
 
@@ -1243,20 +1256,28 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
             show_main_window(app, Some(PostRestoreAction::SwitchApp(id)));
         }
         TrayAction::ToggleMinimizeToTray => {
-            let shared = app.state::<SharedState>();
-            {
-                let mut st = lock_state(&shared);
-                st.config.minimize_to_tray = !st.config.minimize_to_tray;
-            }
-            persist_app_config(app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                {
+                    let shared = handle.state::<SharedState>();
+                    let mut st = lock_state(&shared);
+                    st.config.minimize_to_tray = !st.config.minimize_to_tray;
+                }
+                persist_app_config(&handle);
+                sync_tray_menu(&handle);
+            });
         }
         TrayAction::ToggleCloseToTray => {
-            let shared = app.state::<SharedState>();
-            {
-                let mut st = lock_state(&shared);
-                st.config.close_to_tray = !st.config.close_to_tray;
-            }
-            persist_app_config(app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                {
+                    let shared = handle.state::<SharedState>();
+                    let mut st = lock_state(&shared);
+                    st.config.close_to_tray = !st.config.close_to_tray;
+                }
+                persist_app_config(&handle);
+                sync_tray_menu(&handle);
+            });
         }
         TrayAction::OpenConfigFolder => {
             let dir = {
@@ -1305,9 +1326,19 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EditorContext {
+    settings: bool,
     app: Option<AppConfigEntry>,
     preview_url: Option<String>,
     can_delete: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsState {
+    settings: AppSettings,
+    preset: Option<i64>,
+    start_with_windows: Option<bool>,
+    startup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1324,7 +1355,7 @@ fn schedule_icon_sweep(app: &AppHandle) {
         let _io = shared.icon_io.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, apps) = {
             let st = lock_state(&shared);
-            if st.editor_open {
+            if st.editor_view.is_some() {
                 return;
             }
             (st.config_dir.clone(), st.config.apps.clone())
@@ -1338,26 +1369,24 @@ fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let shared = handle.state::<SharedState>();
-        let was_open = lock_state(&shared).editor_open;
-        if was_open {
-            if let Some(editor) = handle.get_webview("app-editor") {
-                if let Err(err) = editor.close() {
-                    log_warn(format!("Could not close app-editor: {err}"));
-                    suspend_webview(&editor);
-                }
-            }
-        }
-        let active_label = {
+        let (was_open, active_label) = {
             let mut st = lock_state(&shared);
-            st.editor_open = false;
-            st.editor_target_id = None;
-            if restore_active && !st.minimized {
+            let was_open = st.editor_view.take().is_some();
+            let active_label = if restore_active && !st.minimized {
                 st.live_labels.get(&st.active_id).cloned()
             } else {
                 None
-            }
+            };
+            (was_open, active_label)
         };
         if was_open {
+            if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
+                if let Err(err) = editor.close() {
+                    log_warn(format!("Could not close app-editor: {err}"));
+                    let _ = editor.hide();
+                    suspend_webview(&editor);
+                }
+            }
             schedule_icon_sweep(&handle);
         }
         if let Some(wv) = active_label.and_then(|label| handle.get_webview(&label)) {
@@ -1368,19 +1397,27 @@ fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
     });
 }
 
-fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
+fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
     let (should_close, active_label) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.minimized {
             return;
         }
-        let valid_edit = edit_id.filter(|id| st.config.apps.iter().any(|a| a.id == *id));
-        if st.editor_open && st.editor_target_id == valid_edit {
+        if let EditorView::App(id) = &mut view {
+            *id = id
+                .take()
+                .filter(|id| st.config.apps.iter().any(|a| a.id == *id));
+        }
+        if st.editor_view.as_ref() == Some(&view)
+            || matches!(
+                (&st.editor_view, &view),
+                (Some(EditorView::Settings(_)), EditorView::Settings(_))
+            )
+        {
             (true, None)
         } else {
-            st.editor_target_id = valid_edit;
-            st.editor_open = true;
+            st.editor_view = Some(view);
             st.editor_generation += 1;
             let active_label = st.live_labels.get(&st.active_id).cloned();
             (false, active_label)
@@ -1407,7 +1444,7 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = phys.to_logical::<f64>(scale);
 
-    if let Some(existing) = app.get_webview("app-editor") {
+    if let Some(existing) = app.get_webview(EDITOR_LABEL) {
         if let Some(label) = active_label {
             if let Some(wv) = app.get_webview(&label) {
                 let _ = wv.hide();
@@ -1418,12 +1455,12 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
         resume_webview(&existing);
         let _ = existing.show();
         let _ = existing.set_focus();
-        let _ = app.emit_to("app-editor", "editor-context-changed", ());
+        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
         return;
     }
 
     match window.add_child(
-        WebviewBuilder::new("app-editor", WebviewUrl::App("editor.html".into()))
+        WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
             .background_color(DARK_BG)
             .additional_browser_args(BROWSER_ARGS)
             .disable_drag_drop_handler()
@@ -1432,10 +1469,11 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
         content_size(logical),
     ) {
         Ok(editor) => {
+            let _ = editor.set_zoom(DEFAULT_ZOOM);
             attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
             attach_process_failed_hook(
                 app,
-                "app-editor".to_string(),
+                EDITOR_LABEL.to_string(),
                 &editor,
                 handle_webview_process_failed,
             );
@@ -1450,8 +1488,7 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
             log_error(format!("Failed to create app-editor webview: {err}"));
             let shared = app.state::<SharedState>();
             let mut st = lock_state(&shared);
-            st.editor_open = false;
-            st.editor_target_id = None;
+            st.editor_view = None;
         }
     }
 }
@@ -1559,16 +1596,151 @@ fn move_app(app: AppHandle, caller: Webview, id: String, direction: i8) -> Optio
 
 #[tauri::command]
 async fn open_app_editor(app: AppHandle, caller: Webview, edit_id: Option<String>) {
-    if caller.label() != "sidebar" {
+    if caller.label() != SIDEBAR_LABEL {
         return;
     }
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || open_editor_overlay(&handle, edit_id));
+    let _ = app.run_on_main_thread(move || open_editor_overlay(&handle, EditorView::App(edit_id)));
+}
+
+#[tauri::command]
+async fn open_settings_overlay(app: AppHandle, caller: Webview) -> Result<(), String> {
+    if caller.label() != SIDEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || open_editor_overlay(&handle, EditorView::Settings(None)))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_settings_state(app: AppHandle, caller: Webview) -> Result<SettingsState, String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let shared = app.state::<SharedState>();
+    let settings = {
+        let st = lock_state(&shared);
+        if !matches!(st.editor_view, Some(EditorView::Settings(_))) {
+            return Err("Settings are closed.".to_owned());
+        }
+        AppSettings::from_config(&st.config)
+    };
+    #[cfg(windows)]
+    let startup = {
+        let brand = lock_state(&shared).branding.name;
+        startup_registry::is_enabled(brand)
+            .map_err(|error| format!("Could not read Windows startup: {error}"))
+    };
+    #[cfg(not(windows))]
+    let startup = Err("Start with Windows is available on Windows.".to_owned());
+    let start_with_windows = startup.as_ref().ok().copied();
+    let mut st = lock_state(&shared);
+    if let Some(EditorView::Settings(initial)) = &mut st.editor_view {
+        *initial = start_with_windows;
+    }
+    Ok(SettingsState {
+        preset: settings.preset(),
+        settings,
+        start_with_windows,
+        startup_error: startup.err(),
+    })
+}
+
+#[cfg(windows)]
+fn register_global_hotkey(
+    app: &AppHandle,
+    value: Option<&str>,
+) -> Result<Option<GlobalHotkey>, String> {
+    GlobalHotkey::start(app.clone(), value, |handle| {
+        handle_tray_action(handle, TrayAction::ToggleWindow);
+    })
+}
+
+#[cfg(windows)]
+fn replace_global_hotkey(app: &AppHandle, value: Option<&str>) -> Result<(), String> {
+    let state = app.state::<Mutex<Option<GlobalHotkey>>>();
+    let previous = state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(previous) = previous {
+        if let Err((previous, error)) = previous.stop() {
+            *state.lock().unwrap_or_else(|error| error.into_inner()) = Some(previous);
+            return Err(format!(
+                "Could not stop the previous global hotkey: {error}"
+            ));
+        }
+    }
+    let next = register_global_hotkey(app, value)?;
+    *state.lock().unwrap_or_else(|error| error.into_inner()) = next;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    caller: Webview,
+    settings: AppSettings,
+    start_with_windows: Option<bool>,
+) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let settings = settings.validated()?;
+    let shared = app.state::<SharedState>();
+    let (dir, mut config, startup_change) = {
+        let st = lock_state(&shared);
+        let Some(EditorView::Settings(initial_startup)) = st.editor_view else {
+            return Err("Settings are closed.".to_owned());
+        };
+        if start_with_windows.is_some() && initial_startup.is_none() {
+            return Err("Windows startup state is unavailable.".to_owned());
+        }
+        let startup_change = start_with_windows.filter(|&enabled| Some(enabled) != initial_startup);
+        (st.config_dir.clone(), st.config.clone(), startup_change)
+    };
+
+    #[cfg(windows)]
+    let hotkey_changed = config.global_hotkey != settings.global_hotkey;
+    settings.apply_to(&mut config);
+    // Synchronous IPC runs on the UI thread alongside the other config writers.
+    save_config(&dir, &config).map_err(|error| format!("Could not save settings: {error}"))?;
+    // Other threads may have edited apps while the file was written.
+    settings.apply_to(&mut lock_state(&shared).config);
+    shared.hibernate_cvar.notify_one();
+    sync_tray_menu(&app);
+
+    #[cfg(windows)]
+    {
+        let mut warnings = Vec::new();
+        if hotkey_changed {
+            if let Err(warning) = replace_global_hotkey(&app, settings.global_hotkey.as_deref()) {
+                warnings.push(warning);
+            }
+        }
+        if let Some(enabled) = startup_change {
+            let brand = lock_state(&shared).branding.name;
+            if let Err(error) = startup_registry::set_enabled(brand, enabled) {
+                warnings.push(format!("Could not change Windows startup: {error}"));
+            }
+        }
+        if !warnings.is_empty() {
+            let warning = warnings.join(" ");
+            log_warn(&warning);
+            let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warning);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = startup_change;
+
+    close_editor_overlay(&app, true);
+    Ok(())
 }
 
 #[tauri::command]
 async fn close_app_editor(app: AppHandle, caller: Webview) {
-    if caller.label() != "app-editor" && caller.label() != "sidebar" {
+    if caller.label() != EDITOR_LABEL && caller.label() != SIDEBAR_LABEL {
         return;
     }
     close_editor_overlay(&app, true);
@@ -1576,21 +1748,22 @@ async fn close_app_editor(app: AppHandle, caller: Webview) {
 
 #[tauri::command]
 fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> {
-    if caller.label() != "app-editor" {
+    if caller.label() != EDITOR_LABEL {
         return None;
     }
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
-    let target = st
-        .editor_target_id
-        .as_deref()
-        .and_then(|id| st.config.apps.iter().find(|a| a.id == id))
-        .cloned();
+    let view = st.editor_view.as_ref()?;
+    let target = match view {
+        EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
+        _ => None,
+    };
     let preview_url = target
         .as_ref()
         .and_then(|a| icon_ref_to_preview_url(&a.icon));
     let can_delete = target.is_some() && st.config.apps.len() > 1;
     Some(EditorContext {
+        settings: matches!(view, EditorView::Settings(_)),
         app: target,
         preview_url,
         can_delete,
@@ -1635,7 +1808,7 @@ async fn fetch_website_icon(
 fn editor_generation(app: &AppHandle) -> Result<u64, String> {
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
-    st.editor_open
+    matches!(st.editor_view, Some(EditorView::App(_)))
         .then_some(st.editor_generation)
         .ok_or_else(|| "Editor is closed.".to_string())
 }
@@ -1649,7 +1822,8 @@ fn save_editor_icon(
     let _io = shared.icon_io.lock().unwrap_or_else(|e| e.into_inner());
     let dir = {
         let st = lock_state(&shared);
-        if !st.editor_open || st.editor_generation != generation {
+        if !matches!(st.editor_view, Some(EditorView::App(_))) || st.editor_generation != generation
+        {
             return Err("Editor context changed.".to_string());
         }
         st.config_dir.clone()
@@ -1737,6 +1911,9 @@ fn save_app_entry(
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
 
+        if !matches!(st.editor_view, Some(EditorView::App(_))) {
+            return Err("Editor is closed.".to_owned());
+        }
         if let Some(ref target_id) = existing_id {
             let Some(entry) = st.config.apps.iter_mut().find(|a| a.id == *target_id) else {
                 return Err("Website to edit no longer exists.".to_string());
@@ -1781,6 +1958,9 @@ async fn delete_app_entry(app: AppHandle, caller: Webview, id: String) -> Result
     if caller.label() != "app-editor" && caller.label() != "sidebar" {
         return Err("Unauthorized".to_string());
     }
+    if caller.label() == EDITOR_LABEL {
+        editor_generation(&app)?;
+    }
     let res = remove_app_internal(&app, &id);
     if res.is_ok() {
         close_editor_overlay(&app, true);
@@ -1797,6 +1977,9 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
     let (labels_to_close, first_id) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
+        if !matches!(st.editor_view, Some(EditorView::App(_))) {
+            return Err("Editor is closed.".to_owned());
+        }
         let mut defaults = default_config();
         let default_ids: HashSet<&str> = defaults.apps.iter().map(|a| a.id.as_str()).collect();
 
@@ -2231,7 +2414,10 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
             let label = label.to_owned();
             let _ = app.run_on_main_thread(move || {
                 if action == ShortcutAction::ToggleAlwaysOnTop
-                    && matches!(label.as_str(), TITLEBAR_LABEL | "sidebar" | "app-editor")
+                    && matches!(
+                        label.as_str(),
+                        TITLEBAR_LABEL | SIDEBAR_LABEL | EDITOR_LABEL
+                    )
                 {
                     toggle_window_pin(&handle);
                     return;
@@ -2242,7 +2428,7 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
                     let st = lock_state(&shared);
                     let id = &st.active_id;
                     if st.minimized
-                        || st.editor_open
+                        || st.editor_view.is_some()
                         || st.live_labels.get(id).map(String::as_str) != Some(label.as_str())
                     {
                         return;
@@ -2296,7 +2482,7 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
             }
         }
         ContextMenuAction::HibernateNow => {
-            if hibernate_tab(app, app_id, true) {
+            if hibernate_tab(app, app_id, |st, id| can_hibernate_tab(st, id, true)) {
                 trim_process_working_set();
                 emit_rail_state(app);
                 emit_rail_announcement(app, format!("Put {} to sleep", entry.name));
@@ -2309,7 +2495,9 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
         ContextMenuAction::MoveDown => {
             let _ = move_app_internal(app, app_id, 1);
         }
-        ContextMenuAction::EditApp => open_editor_overlay(app, Some(app_id.to_string())),
+        ContextMenuAction::EditApp => {
+            open_editor_overlay(app, EditorView::App(Some(app_id.to_string())))
+        }
         ContextMenuAction::RemoveApp => {
             let _ = remove_app_internal(app, app_id);
         }
@@ -2635,7 +2823,7 @@ fn sleep_all_inactive_tabs(app: AppHandle, caller: Webview) -> Option<usize> {
     };
     let count = ids
         .iter()
-        .filter(|id| hibernate_tab(&app, id, false))
+        .filter(|id| hibernate_tab(&app, id, |st, id| can_hibernate_tab(st, id, false)))
         .count();
     trim_process_working_set();
     emit_rail_state(&app);
@@ -2786,8 +2974,11 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             reorder_apps,
             move_app,
             open_app_editor,
+            open_settings_overlay,
             close_app_editor,
             get_editor_context,
+            get_settings_state,
+            save_settings,
             fetch_website_icon,
             upload_custom_icon,
             save_app_entry,
@@ -2860,9 +3051,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     branding,
                     config: cfg,
                     config_dir,
-                    editor_open: false,
+                    editor_view: None,
                     editor_generation: 0,
-                    editor_target_id: None,
                     active_id: String::new(),
                     next_gen: 0,
                     minimized: false,
@@ -3022,7 +3212,9 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                             drop(st);
                             let mut closed_any = false;
                             for id in due_ids {
-                                if hibernate_tab(&bg_app, &id, true) {
+                                if hibernate_tab(&bg_app, &id, |st, id| {
+                                    is_hibernation_due(st, id, Instant::now())
+                                }) {
                                     closed_any = true;
                                 }
                             }
@@ -3127,11 +3319,14 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             });
 
             #[cfg(windows)]
-            app.manage(Mutex::new(GlobalHotkey::start(
-                app.handle().clone(),
-                global_hotkey.as_deref(),
-                |handle| handle_tray_action(handle, TrayAction::ToggleWindow),
-            )));
+            {
+                let hotkey = register_global_hotkey(app.handle(), global_hotkey.as_deref())
+                    .unwrap_or_else(|error| {
+                        log_warn(error);
+                        None
+                    });
+                app.manage(Mutex::new(hotkey));
+            }
             Ok(())
         })
         .build(context)
@@ -3142,7 +3337,9 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 if let Some(state) = _app.try_state::<Mutex<Option<GlobalHotkey>>>() {
                     let hotkey = state.lock().unwrap_or_else(|error| error.into_inner()).take();
                     if let Some(hotkey) = hotkey {
-                        hotkey.stop();
+                        if let Err((_, error)) = hotkey.stop() {
+                            log_warn(format!("Could not stop global hotkey during shutdown: {error}"));
+                        }
                     }
                 }
             }
