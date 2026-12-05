@@ -141,6 +141,7 @@ pub struct AppState {
     pub editor_view: Option<EditorView>,
     pub editor_generation: u64,
     pub overlay_backdrop: OverlayBackdrop,
+    pub editor_revealed: bool,
     pub active_id: String,
     pub next_gen: u64,
     pub minimized: bool,
@@ -166,24 +167,37 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn invalidate_overlay_backdrop(&mut self) -> Option<u64> {
+    pub fn invalidate_editor_overlay(&mut self) -> Option<u64> {
         let previous = self
             .editor_view
             .as_ref()
             .map(|_| self.overlay_backdrop.generation);
         self.overlay_backdrop.invalidate();
+        self.editor_revealed = false;
         previous
     }
 
     pub fn mark_window_minimized(&mut self) -> Option<u64> {
         self.minimized = true;
-        self.invalidate_overlay_backdrop()
+        self.invalidate_editor_overlay()
     }
 
     pub fn overlay_is_current(&self, overlay_generation: u64) -> bool {
         self.editor_view.is_some()
             && !self.minimized
             && self.overlay_backdrop.generation == overlay_generation
+    }
+
+    pub fn claim_editor_reveal(&mut self, overlay_generation: u64, editor_generation: u64) -> bool {
+        if !self.overlay_is_current(overlay_generation)
+            || self.shutting_down
+            || self.editor_generation != editor_generation
+            || self.editor_revealed
+        {
+            return false;
+        }
+        self.editor_revealed = true;
+        true
     }
 
     pub fn store_overlay_backdrop(&mut self, overlay_generation: u64, jpeg: Vec<u8>) -> bool {
@@ -496,6 +510,7 @@ mod tests {
             editor_view: None,
             editor_generation: 0,
             overlay_backdrop: OverlayBackdrop::default(),
+            editor_revealed: false,
             active_id: active_id.to_string(),
             next_gen: 3,
             minimized: false,
@@ -517,16 +532,16 @@ mod tests {
     #[test]
     fn backdrop_rejects_a_closed_generation_after_reopen() {
         let mut state = make_test_state("neria");
-        state.invalidate_overlay_backdrop();
+        state.invalidate_editor_overlay();
         state.editor_view = Some(EditorView::App(None));
         let first = state.overlay_backdrop.generation;
         assert!(state.store_overlay_backdrop(first, vec![1]));
-        assert_eq!(state.invalidate_overlay_backdrop(), Some(first));
+        assert_eq!(state.invalidate_editor_overlay(), Some(first));
         state.editor_view = None;
         assert!(state.overlay_backdrop.jpeg.is_none());
         assert!(!state.store_overlay_backdrop(first, vec![2]));
 
-        state.invalidate_overlay_backdrop();
+        state.invalidate_editor_overlay();
         state.editor_view = Some(EditorView::Settings(None));
         let second = state.overlay_backdrop.generation;
         assert!(second > first);
@@ -539,7 +554,7 @@ mod tests {
     #[test]
     fn backdrop_survives_an_overlay_mode_change_and_is_fetched_once() {
         let mut state = make_test_state("neria");
-        state.invalidate_overlay_backdrop();
+        state.invalidate_editor_overlay();
         state.editor_view = Some(EditorView::App(None));
         let generation = state.overlay_backdrop.generation;
         assert!(state.store_overlay_backdrop(generation, vec![1]));
@@ -553,7 +568,7 @@ mod tests {
     #[test]
     fn minimizing_clears_the_slot_and_invalidates_in_flight_backdrops() {
         let mut state = make_test_state("neria");
-        state.invalidate_overlay_backdrop();
+        state.invalidate_editor_overlay();
         state.editor_view = Some(EditorView::Settings(None));
         let generation = state.overlay_backdrop.generation;
         assert!(state.store_overlay_backdrop(generation, vec![1]));
@@ -564,6 +579,49 @@ mod tests {
         assert!(!state.store_overlay_backdrop(state.overlay_backdrop.generation, vec![3]));
         state.minimized = false;
         assert!(!state.store_overlay_backdrop(generation, vec![4]));
+    }
+
+    #[test]
+    fn editor_reveal_requires_the_current_overlay_and_latest_mode_once() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let overlay = state.overlay_backdrop.generation;
+        state.editor_generation = 12;
+        assert!(!state.claim_editor_reveal(overlay - 1, 12));
+        assert!(!state.claim_editor_reveal(overlay + 1, 12));
+        state.editor_view = Some(EditorView::Settings(None));
+        state.editor_generation += 1;
+        assert!(!state.claim_editor_reveal(overlay, 12));
+        assert!(!state.editor_revealed);
+        assert!(state.claim_editor_reveal(overlay, 13));
+        assert!(!state.claim_editor_reveal(overlay, 13));
+        state.editor_generation += 1;
+        assert!(!state.claim_editor_reveal(overlay, 14));
+    }
+
+    #[test]
+    fn closing_or_minimizing_clears_editor_reveal() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::App(None));
+        let first = state.overlay_backdrop.generation;
+        assert!(state.claim_editor_reveal(first, 0));
+
+        assert_eq!(state.invalidate_editor_overlay(), Some(first));
+        state.editor_view = None;
+        assert!(!state.editor_revealed);
+        assert!(!state.claim_editor_reveal(first, 0));
+
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let reopened = state.overlay_backdrop.generation;
+        assert!(state.claim_editor_reveal(reopened, 0));
+        assert_eq!(state.mark_window_minimized(), Some(reopened));
+        assert!(!state.editor_revealed);
+        assert!(!state.claim_editor_reveal(state.overlay_backdrop.generation, 0));
+        state.minimized = false;
+        assert!(!state.claim_editor_reveal(reopened, 0));
     }
 
     #[test]

@@ -36,10 +36,10 @@ use crate::{
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
         attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, copy_text_to_clipboard,
-        hide_window_reliable, is_window_really_visible, open_folder_in_file_manager,
-        open_in_system_browser, perform_webview_navigation, post_webview_message, resume_webview,
-        set_keep_alive_low_memory, show_window_reliable, suspend_webview, trim_process_working_set,
-        NavAction, ProcessFailedReport,
+        focus_visible_webview, hide_window_reliable, is_window_really_visible,
+        open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
+        post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
+        suspend_webview, trim_process_working_set, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
@@ -62,8 +62,8 @@ use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, Position, Size, Url,
-    Webview, WebviewUrl, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, Position, Rect, Size,
+    Url, Webview, WebviewUrl, Window, WindowEvent,
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
@@ -72,6 +72,7 @@ const TITLEBAR_HEIGHT: f64 = 32.0;
 const TITLEBAR_LABEL: &str = "titlebar";
 const SIDEBAR_LABEL: &str = "sidebar";
 const EDITOR_LABEL: &str = "app-editor";
+const OVERLAY_REVEAL_TIMEOUT: Duration = Duration::from_millis(280);
 const MAX_CHROME_RECOVERY_ATTEMPTS: u8 = 3;
 // Dark background painted by every webview before its page renders (avoids white flashes).
 const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
@@ -79,6 +80,27 @@ const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_editor_keeps_a_full_viewport_clipped_across_resizes() {
+        for logical in [
+            LogicalSize::new(301.0, 205.0),
+            LogicalSize::new(1400.5, 920.25),
+        ] {
+            for scale in [1.0, 1.25, 2.0] {
+                let pending = editor_bounds(logical, false);
+                let revealed = editor_bounds(logical, true);
+                let parked = pending.position.to_physical::<i32>(scale);
+                let size = pending.size.to_physical::<u32>(scale);
+                assert!(parked.x + (size.width as i32) < 0);
+                assert_eq!(revealed.size.to_physical::<u32>(scale), size);
+                assert_eq!(
+                    revealed.position.to_physical::<i32>(scale),
+                    content_origin().to_physical::<i32>(scale)
+                );
+            }
+        }
+    }
 
     #[test]
     fn copy_url_prefers_live_http_or_https_and_falls_back_to_config() {
@@ -247,6 +269,19 @@ fn content_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
     )
 }
 
+fn editor_bounds(logical: LogicalSize<f64>, revealed: bool) -> Rect {
+    let origin = if revealed {
+        content_origin()
+    } else {
+        // Keep the child clipped by its parent while its controller can still paint.
+        LogicalPosition::new(-logical.width.max(0.0) - 1.0, TITLEBAR_HEIGHT)
+    };
+    Rect {
+        position: origin.into(),
+        size: content_size(logical).into(),
+    }
+}
+
 // Shared Chromium/WebView2 arguments applied identically to EVERY webview (required by WebView2
 // when sharing a user data directory):
 // - Keeps wry defaults (disables mini menu, PDF OOUI, SmartScreen)
@@ -399,15 +434,15 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
         let _ = sidebar.set_size(sidebar_size(logical.height));
     }
 
-    let (active_label, editor_open) = {
+    let (active_label, editor_revealed) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
         if st.minimized {
-            (None, false)
+            (None, None)
         } else {
             (
                 st.live_labels.get(&st.active_id).cloned(),
-                st.editor_view.is_some(),
+                st.editor_view.as_ref().map(|_| st.editor_revealed),
             )
         }
     };
@@ -419,11 +454,8 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
         }
     }
 
-    if editor_open {
-        if let Some(editor) = app.get_webview("app-editor") {
-            let _ = editor.set_position(content_origin());
-            let _ = editor.set_size(content_size(logical));
-        }
+    if let Some((revealed, editor)) = editor_revealed.zip(app.get_webview(EDITOR_LABEL)) {
+        let _ = editor.set_bounds(editor_bounds(logical, revealed));
     }
 }
 
@@ -1325,6 +1357,7 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
 struct EditorContext {
     settings: bool,
     overlay_generation: u64,
+    editor_generation: u64,
     app: Option<AppConfigEntry>,
     preview_url: Option<String>,
     can_delete: bool,
@@ -1363,21 +1396,29 @@ fn schedule_icon_sweep(app: &AppHandle) {
     });
 }
 
-fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
+fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let shared = handle.state::<SharedState>();
         let (closed_generation, active_label) = {
             let mut st = lock_state(&shared);
-            let closed_generation = st.invalidate_overlay_backdrop();
+            let closed_generation = st.invalidate_editor_overlay();
             st.editor_view = None;
-            let active_label = if restore_active && !st.minimized {
-                st.live_labels.get(&st.active_id).cloned()
+            let active_label = if !st.minimized {
+                st.live_labels
+                    .get(&st.active_id)
+                    .filter(|label| !st.power_low.contains(*label))
+                    .cloned()
             } else {
                 None
             };
             (closed_generation, active_label)
         };
+        let content = active_label.and_then(|label| handle.get_webview(&label));
+        if let Some(content) = &content {
+            resize_webview_to_window(&handle, content);
+            let _ = content.show();
+        }
         if closed_generation.is_some() {
             notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
             if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
@@ -1389,10 +1430,8 @@ fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
             }
             schedule_icon_sweep(&handle);
         }
-        if let Some(wv) = active_label.and_then(|label| handle.get_webview(&label)) {
-            resize_webview_to_window(&handle, &wv);
-            let _ = wv.show();
-            let _ = wv.set_focus();
+        if let Some(content) = content.filter(|_| focus_active) {
+            let _ = content.set_focus();
         }
     });
 }
@@ -1413,7 +1452,6 @@ fn capture_overlay_backdrop(app: &AppHandle, source: &Webview, generation: u64) 
     }
     let app = app.clone();
     let handle = app.clone();
-    let content = source.clone();
     capture_webview_preview(
         source,
         move || lock_state(&handle.state::<SharedState>()).overlay_is_current(generation),
@@ -1426,7 +1464,6 @@ fn capture_overlay_backdrop(app: &AppHandle, source: &Webview, generation: u64) 
                 }
                 jpeg.is_some_and(|bytes| st.store_overlay_backdrop(generation, bytes))
             };
-            let _ = content.hide();
             if ready {
                 notify_overlay_backdrop(&app, "overlay-backdrop-ready", Some(generation));
             }
@@ -1434,8 +1471,66 @@ fn capture_overlay_backdrop(app: &AppHandle, source: &Webview, generation: u64) 
     );
 }
 
+fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_generation: u64) {
+    let shared = app.state::<SharedState>();
+    if !lock_state(&shared).claim_editor_reveal(overlay_generation, editor_generation) {
+        return;
+    }
+    let reveal = || -> Option<()> {
+        let window = app.get_window("main")?;
+        let editor = app.get_webview(EDITOR_LABEL)?;
+        let physical = window.inner_size().ok()?;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let bounds = editor_bounds(physical.to_logical::<f64>(scale), true);
+        if physical.width == 0 || physical.height == 0 {
+            return None;
+        }
+        editor.set_bounds(bounds).ok()?;
+        editor.show().ok()?;
+        let actual = editor.bounds().ok()?;
+        if actual.position.to_physical::<i32>(scale) != bounds.position.to_physical::<i32>(scale)
+            || actual.size.to_physical::<u32>(scale) != bounds.size.to_physical::<u32>(scale)
+        {
+            return None;
+        }
+        let handle = app.clone();
+        focus_visible_webview(&editor, move |focused| {
+            let shared = handle.state::<SharedState>();
+            let active = {
+                let st = lock_state(&shared);
+                if !st.overlay_is_current(overlay_generation) {
+                    return;
+                }
+                st.live_labels.get(&st.active_id).cloned()
+            };
+            if !focused {
+                close_editor_overlay(&handle, true);
+                return;
+            }
+            if let Some(content) = active.and_then(|label| handle.get_webview(&label)) {
+                let _ = content.hide();
+            }
+        })
+        .ok()
+    };
+    if reveal().is_none() && lock_state(&shared).overlay_is_current(overlay_generation) {
+        close_editor_overlay(app, true);
+    }
+}
+
+fn schedule_editor_reveal(app: &AppHandle, overlay_generation: u64, editor_generation: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        thread::sleep(OVERLAY_REVEAL_TIMEOUT);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            reveal_editor_overlay(&handle, overlay_generation, editor_generation);
+        });
+    });
+}
+
 fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
-    let (should_close, active_label, opening, capture_generation) = {
+    let (should_close, capture, opening, pending_reveal) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.minimized {
@@ -1456,18 +1551,21 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
         } else {
             let opening = st.editor_view.is_none();
             if opening {
-                st.invalidate_overlay_backdrop();
+                st.invalidate_editor_overlay();
             }
             st.editor_view = Some(view);
             st.editor_generation += 1;
-            let active_label = st.live_labels.get(&st.active_id).cloned();
-            let capture_generation = active_label
-                .as_ref()
+            let overlay_generation = st.overlay_backdrop.generation;
+            let capture = st
+                .live_labels
+                .get(&st.active_id)
                 .filter(|label| {
                     opening && label.as_str() != EDITOR_LABEL && !st.power_low.contains(*label)
                 })
-                .map(|_| st.overlay_backdrop.generation);
-            (false, active_label, opening, capture_generation)
+                .map(|label| (label.clone(), overlay_generation));
+            let pending_reveal =
+                (!st.editor_revealed).then_some((overlay_generation, st.editor_generation));
+            (false, capture, opening, pending_reveal)
         }
     };
 
@@ -1491,28 +1589,32 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = phys.to_logical::<f64>(scale);
 
-    let (editor, created) = if let Some(existing) = app.get_webview(EDITOR_LABEL) {
-        let _ = existing.set_position(content_origin());
-        let _ = existing.set_size(content_size(logical));
-        resume_webview(&existing);
-        let _ = existing.show();
-        (existing, false)
+    if let Some(existing) = app.get_webview(EDITOR_LABEL) {
+        if opening {
+            let _ = existing.set_bounds(editor_bounds(logical, false));
+            resume_webview(&existing);
+            let _ = existing.show();
+        }
+        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
     } else {
+        let bounds = editor_bounds(logical, false);
+        // Tauri 2.12's child builder exposes focus, but no initial visibility option.
         let editor = match window.add_child(
             WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
                 .background_color(DARK_BG)
+                .focused(false)
                 .additional_browser_args(BROWSER_ARGS)
                 .disable_drag_drop_handler()
                 .zoom_hotkeys_enabled(false),
-            content_origin(),
-            content_size(logical),
+            bounds.position,
+            bounds.size,
         ) {
             Ok(editor) => editor,
             Err(err) => {
                 log_error(format!("Failed to create app-editor webview: {err}"));
                 let shared = app.state::<SharedState>();
                 let mut st = lock_state(&shared);
-                st.invalidate_overlay_backdrop();
+                st.invalidate_editor_overlay();
                 st.editor_view = None;
                 return;
             }
@@ -1525,23 +1627,14 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
             &editor,
             handle_webview_process_failed,
         );
-        (editor, true)
-    };
-
-    if let Some(content) = active_label.and_then(|label| app.get_webview(&label)) {
-        if let Some(generation) = capture_generation {
-            // Wry stacks a new editor above the source, which can stay visible until capture completes.
+    }
+    if let Some((label, generation)) = capture {
+        if let Some(content) = app.get_webview(&label) {
             capture_overlay_backdrop(app, &content, generation);
-            if !created {
-                let _ = content.hide();
-            }
-        } else if opening || created {
-            let _ = content.hide();
         }
     }
-    let _ = editor.set_focus();
-    if !created {
-        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
+    if let Some((overlay_generation, editor_generation)) = pending_reveal {
+        schedule_editor_reveal(app, overlay_generation, editor_generation);
     }
 }
 
@@ -1820,10 +1913,28 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     Some(EditorContext {
         settings: matches!(view, EditorView::Settings(_)),
         overlay_generation: st.overlay_backdrop.generation,
+        editor_generation: st.editor_generation,
         app: target,
         preview_url,
         can_delete,
     })
+}
+
+#[tauri::command]
+fn overlay_ready(
+    app: AppHandle,
+    caller: Webview,
+    overlay_generation: u64,
+    editor_generation: u64,
+) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        reveal_editor_overlay(&handle, overlay_generation, editor_generation);
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3052,6 +3163,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             open_settings_overlay,
             close_app_editor,
             get_editor_context,
+            overlay_ready,
             get_overlay_backdrop,
             get_settings_state,
             save_settings,
@@ -3130,6 +3242,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     editor_view: None,
                     editor_generation: 0,
                     overlay_backdrop: Default::default(),
+                    editor_revealed: false,
                     active_id: String::new(),
                     next_gen: 0,
                     minimized: false,
@@ -3390,7 +3503,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 WindowEvent::Destroyed => {
                     let shared = app_handle.state::<SharedState>();
                     let mut st = lock_state(&shared);
-                    st.invalidate_overlay_backdrop();
+                    st.invalidate_editor_overlay();
                     st.shutting_down = true;
                     shared.hibernate_cvar.notify_all();
                 }

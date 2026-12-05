@@ -1428,6 +1428,43 @@ pub fn post_webview_message(wv: &Webview, message: String) {
 #[cfg(not(windows))]
 pub fn post_webview_message(_wv: &Webview, _message: String) {}
 
+#[cfg(windows)]
+pub fn focus_visible_webview(
+    wv: &Webview,
+    on_focus: impl FnOnce(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    wv.with_webview(move |pw| unsafe {
+        let controller = pw.controller();
+        let mut parent = Default::default();
+        let mut visible = BOOL::default();
+        // Wry logs controller visibility/focus errors without returning them to Tauri.
+        let focused = controller.ParentWindow(&mut parent).is_ok()
+            && IsWindowVisible(parent.0) != 0
+            && controller.IsVisible(&mut visible).is_ok()
+            && visible.as_bool()
+            && controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                .is_ok();
+        on_focus(focused);
+    })
+}
+
+#[cfg(not(windows))]
+pub fn focus_visible_webview(
+    wv: &Webview,
+    on_focus: impl FnOnce(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    on_focus(wv.set_focus().is_ok());
+    Ok(())
+}
+
 #[cfg(test)]
 mod webview_preview_tests {
     use super::*;

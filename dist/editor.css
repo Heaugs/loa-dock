@@ -40,7 +40,7 @@ body {
 }
 
 body {
-  background: var(--bg-backdrop);
+  background-image: var(--bg-backdrop);
 }
 
 .overlay-backdrop {

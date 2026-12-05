@@ -4,6 +4,7 @@ const { listen } = window.__TAURI__.event;
 document.addEventListener("contextmenu", (event) => event.preventDefault());
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const BACKDROP_WAIT_MS = 135;
 
 const backdrop = document.getElementById("backdrop");
 const backdropImage = document.getElementById("overlay-backdrop");
@@ -56,6 +57,21 @@ let initialStartup = null;
 let overlayGeneration = 0;
 let clearedGeneration = 0;
 let backdropUrl = null;
+let backdropReady = Promise.resolve();
+let finishBackdropWait = null;
+
+function waitForBackdrop() {
+  finishBackdropWait?.();
+  backdropReady = new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      finishBackdropWait = null;
+      resolve();
+    };
+    const timer = setTimeout(finish, BACKDROP_WAIT_MS);
+    finishBackdropWait = finish;
+  });
+}
 
 function clearBackdropImage() {
   if (!backdropUrl) return;
@@ -65,12 +81,13 @@ function clearBackdropImage() {
   backdropUrl = null;
 }
 
-function discardOverlayBackdrop(generation) {
+function discardOverlayBackdrop(generation, keepPaintedBackdrop = false) {
   if (!Number.isSafeInteger(generation)) return;
   clearedGeneration = Math.max(clearedGeneration, generation);
   if (overlayGeneration <= clearedGeneration) {
     overlayGeneration = 0;
-    clearBackdropImage();
+    finishBackdropWait?.();
+    if (!keepPaintedBackdrop) clearBackdropImage();
   }
 }
 
@@ -88,15 +105,19 @@ async function loadOverlayBackdrop(generation) {
     await backdropImage.decode();
     if (backdropUrl === url && overlayGeneration === generation) {
       backdropImage.classList.add("is-ready");
+      finishBackdropWait?.();
     }
   } catch {
-    if (backdropUrl === url) clearBackdropImage();
+    if (backdropUrl === url && overlayGeneration === generation) {
+      clearBackdropImage();
+      finishBackdropWait?.();
+    }
   }
 }
 
 function closeEditor() {
   ++contextRequest;
-  discardOverlayBackdrop(overlayGeneration);
+  discardOverlayBackdrop(overlayGeneration, true);
   clearTimeout(fetchTimer);
   invoke("close_app_editor").catch(() => {});
 }
@@ -269,15 +290,29 @@ async function loadContext() {
   if (ctx.overlayGeneration !== overlayGeneration) {
     clearBackdropImage();
     overlayGeneration = ctx.overlayGeneration;
+    waitForBackdrop();
     loadOverlayBackdrop(overlayGeneration);
   }
   backdrop.hidden = ctx.settings;
   settingsBackdrop.hidden = !ctx.settings;
   if (ctx.settings) {
     await loadSettings(request);
-    return;
+  } else {
+    loadWebsiteContext(ctx);
   }
 
+  const isCurrent = () => request === contextRequest && ctx.overlayGeneration === overlayGeneration;
+  await backdropReady;
+  if (!isCurrent()) return;
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  if (!isCurrent()) return;
+  await invoke("overlay_ready", {
+    overlayGeneration: ctx.overlayGeneration,
+    editorGeneration: ctx.editorGeneration,
+  }).catch(() => {});
+}
+
+function loadWebsiteContext(ctx) {
   if (ctx.app) {
     editingId = ctx.app.id;
     titleEl.textContent = "Edit Website";
