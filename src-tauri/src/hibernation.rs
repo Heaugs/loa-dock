@@ -625,6 +625,17 @@ mod tests {
     }
 
     #[test]
+    fn qa_editor_reveal_rejected_when_shutting_down() {
+        let mut state = make_test_state("neria");
+        state.invalidate_editor_overlay();
+        state.editor_view = Some(EditorView::Settings(None));
+        let generation = state.overlay_backdrop.generation;
+        state.shutting_down = true;
+        assert!(!state.claim_editor_reveal(generation, state.editor_generation));
+        assert!(!state.editor_revealed);
+    }
+
+    #[test]
     fn hibernate_scheduler_respects_keep_alive_and_minimized_timeout() {
         let now = Instant::now();
         let mut st = make_test_state("maxroll");

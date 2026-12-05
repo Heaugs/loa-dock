@@ -103,6 +103,25 @@ mod tests {
     }
 
     #[test]
+    fn qa_parked_editor_bounds_stay_clipped_on_zero_tiny_and_high_dpi_windows() {
+        for logical in [
+            LogicalSize::new(0.0, 0.0),
+            LogicalSize::new(31.0, 16.0),
+            LogicalSize::new(1920.0, 1080.0),
+        ] {
+            for scale in [1.0, 1.5, 2.5] {
+                let pending = editor_bounds(logical, false);
+                let parked = pending.position.to_physical::<i32>(scale);
+                let size = pending.size.to_physical::<u32>(scale);
+                assert!(
+                    parked.x + (size.width as i32) < 0,
+                    "logical={logical:?} scale={scale} parked={parked:?} size={size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn copy_url_prefers_live_http_or_https_and_falls_back_to_config() {
         let home = "https://configured.example/tool";
         for live in [
