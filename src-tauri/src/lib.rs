@@ -110,6 +110,37 @@ mod tests {
     }
 
     #[test]
+    fn qa_copy_url_rejects_padded_and_file_localhost_urls_and_accepts_mixed_case_https() {
+        let home = "https://configured.example/tool";
+        assert_eq!(
+            select_copy_url(Some("HTTPS://Live.Example/path"), home)
+                .unwrap()
+                .as_str(),
+            "https://live.example/path"
+        );
+        for unsafe_live in [
+            " https://live.example/ ",
+            "https://live.example/a b",
+            "file://localhost/C:/Windows/win.ini",
+            "blob:https://live.example/uuid",
+            "https://live.example/\r\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                select_copy_url(Some(unsafe_live), home).unwrap().as_str(),
+                home,
+                "{unsafe_live:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_working_set_mb_returns_positive_value_on_windows() {
+        let mb = process_working_set_mb().expect("K32GetProcessMemoryInfo should succeed");
+        assert!(mb > 0, "expected positive working set MB, got {mb}");
+    }
+
+    #[test]
     fn native_window_title_uses_active_tool_and_falls_back_to_branding() {
         assert_eq!(
             format_window_title("LOA Dock", Some("Bid Calculator")),

@@ -140,6 +140,20 @@ mod hotkey_tests {
             assert!(parse_hotkey(invalid).is_err(), "{invalid}");
         }
     }
+
+    #[test]
+    fn qa_hotkey_handles_all_four_modifiers_and_rejects_control_chars() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+Shift+Win+F12"),
+            Ok(Some(Hotkey {
+                modifiers: 0x0F,
+                key: 0x7B,
+            }))
+        );
+        for invalid in ["Ctrl+\0", "Ctrl+L\0", "Ctrl+ ", "\tCtrl+\n", "Win+Alt+Shift+Ctrl"] {
+            assert!(parse_hotkey(invalid).is_err(), "{invalid:?}");
+        }
+    }
 }
 
 #[cfg(windows)]

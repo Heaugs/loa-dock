@@ -536,6 +536,26 @@ mod tests {
     }
 
     #[test]
+    fn qa_config_handles_json_null_hotkey_negative_zoom_and_non_finite_steps() {
+        let raw = r#"{
+            "globalHotkey": null,
+            "apps": [{"id": "one", "name": "One", "url": "https://one.example/", "zoomFactor": -5.0}]
+        }"#;
+        let cfg = parse_config_str(raw).unwrap();
+        assert_eq!(cfg.global_hotkey, None);
+        assert_eq!(cfg.apps[0].zoom_factor, Some(0.50));
+
+        let bad_zoom_type = r#"{
+            "apps": [{"id": "one", "name": "One", "url": "https://one.example/", "zoomFactor": "1.5"}]
+        }"#;
+        assert!(parse_config_str(bad_zoom_type).is_none());
+
+        assert_eq!(ZoomStep::Out.apply(f64::NEG_INFINITY), 0.90);
+        assert_eq!(ZoomStep::Reset.apply(f64::NAN), DEFAULT_ZOOM);
+        assert_eq!(ZoomStep::Reset.apply(f64::INFINITY), DEFAULT_ZOOM);
+    }
+
+    #[test]
     fn maximizing_preserves_the_previous_normal_rectangle() {
         let normal = WindowBounds {
             x: 240,
