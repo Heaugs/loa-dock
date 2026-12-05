@@ -1,5 +1,5 @@
 use crate::{
-    config::{AppConfig, AppConfigEntry, WindowBounds},
+    config::{AppConfig, AppConfigEntry, WindowBounds, ZoomStep},
     AppBranding, ChromeRecovery,
 };
 use serde::Serialize;
@@ -45,6 +45,13 @@ pub struct RailState {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub tabs: Vec<TabStateInfo>,
+    pub power: TabPowerSummary,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct TabPowerSummary {
+    pub awake: usize,
+    pub sleeping: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,8 @@ pub enum ShortcutAction {
     GoForward,
     Reload,
     ResetHome,
+    ToggleAlwaysOnTop,
+    Zoom(ZoomStep),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +167,20 @@ pub fn is_keep_alive_state(st: &AppState, id: &str) -> bool {
     st.keep_alive_ids.contains(id)
 }
 
+pub fn can_hibernate_tab(st: &AppState, id: &str, allow_minimized_active: bool) -> bool {
+    !is_keep_alive_state(st, id)
+        && (st.active_id != id || (allow_minimized_active && st.minimized))
+        && st.live_labels.contains_key(id)
+}
+
+pub fn sleep_all_inactive_ids(st: &AppState) -> Vec<String> {
+    st.live_labels
+        .keys()
+        .filter(|id| can_hibernate_tab(st, id, false))
+        .cloned()
+        .collect()
+}
+
 pub fn set_keep_alive_state(
     st: &mut AppState,
     id: &str,
@@ -240,7 +263,7 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         .copied()
         .unwrap_or((false, false));
 
-    let tabs = st
+    let tabs: Vec<_> = st
         .config
         .apps
         .iter()
@@ -269,11 +292,21 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         })
         .collect();
 
+    let awake = tabs
+        .iter()
+        .filter(|tab| matches!(tab.status, TabPowerStatus::Active | TabPowerStatus::Awake))
+        .count();
+    let power = TabPowerSummary {
+        awake,
+        sleeping: tabs.len() - awake,
+    };
+
     RailState {
         active_id: st.active_id.clone(),
         can_go_back,
         can_go_forward,
         tabs,
+        power,
     }
 }
 
@@ -638,6 +671,51 @@ mod tests {
         assert!(by_id("neria").keep_alive);
         assert_eq!(by_id("loa-sim").status, TabPowerStatus::Suspended);
         assert_eq!(by_id("maxroll").status, TabPowerStatus::Hibernated);
+        assert_eq!(
+            rail.power,
+            TabPowerSummary {
+                awake: 2,
+                sleeping: 5
+            }
+        );
+
+        st.minimized = true;
+        st.power_low.insert("lostark-bible-1".to_string());
+        assert_eq!(
+            build_rail_state(&st).power,
+            TabPowerSummary {
+                awake: 1,
+                sleeping: 6
+            }
+        );
+        st.live_labels.clear();
+        assert_eq!(
+            build_rail_state(&st).power,
+            TabPowerSummary {
+                awake: 0,
+                sleeping: 7
+            }
+        );
+    }
+
+    #[test]
+    fn sleep_all_excludes_active_keep_alive_and_already_hibernated_tabs() {
+        let mut st = make_test_state("lostark-bible");
+        for id in ["lostark-bible", "neria", "loa-sim", "loseii"] {
+            st.live_labels.insert(id.to_string(), format!("{id}-1"));
+        }
+        st.power_low.insert("loa-sim-1".to_string());
+        for minimized in [false, true] {
+            st.minimized = minimized;
+            let mut eligible = sleep_all_inactive_ids(&st);
+            eligible.sort();
+            assert_eq!(eligible, ["loa-sim", "loseii"]);
+            assert_eq!(can_hibernate_tab(&st, "lostark-bible", true), minimized);
+        }
+        st.active_id = "loa-sim".to_string();
+        assert!(!can_hibernate_tab(&st, "loa-sim", false));
+        set_keep_alive_state(&mut st, "loseii", Some(true), Instant::now()).unwrap();
+        assert!(!can_hibernate_tab(&st, "loseii", false));
     }
 
     #[test]

@@ -7,19 +7,22 @@ mod security;
 mod tray;
 mod updater;
 
+#[cfg(windows)]
+use crate::platform::GlobalHotkey;
 use crate::{
     config::{
         default_config, is_valid_icon_ref, load_or_init_config, load_session_state,
         move_app_by_offset, normalize_user_url, reorder_apps_in_place, save_config,
         save_session_state, slugify_unique_id, AppConfigEntry, SessionState, WindowBounds,
-        INITIAL_HEIGHT, INITIAL_WIDTH,
+        DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
-        build_rail_state, classify_window_resize, collect_due_hibernations, format_context_menu_id,
-        is_keep_alive_state, is_suspended_background_tab, keep_alive_ids_from_apps, lock_state,
-        mark_minimized_active_tab, next_hibernate_wait, next_tab_id, parse_context_menu_id,
-        plan_startup_tabs, set_keep_alive_state, take_post_restore_actions, AppState,
-        ContextMenuAction, PostRestoreAction, RailState, ResizeAction, SharedState, ShortcutAction,
+        build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
+        format_context_menu_id, is_keep_alive_state, is_suspended_background_tab,
+        keep_alive_ids_from_apps, lock_state, mark_minimized_active_tab, next_hibernate_wait,
+        next_tab_id, parse_context_menu_id, plan_startup_tabs, set_keep_alive_state,
+        sleep_all_inactive_ids, take_post_restore_actions, AppState, ContextMenuAction,
+        PostRestoreAction, RailState, ResizeAction, SharedState, ShortcutAction,
     },
     icons::{
         fetch_favicon_for_url, icon_ref_to_preview_url, read_custom_icon, save_icon_bytes,
@@ -27,11 +30,11 @@ use crate::{
     },
     logging::{
         init_logging, log_error, log_info, log_warn, logs_dir_for, mark_clean_shutdown,
-        record_crash_report,
+        process_working_set_mb, record_crash_report,
     },
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
-        attach_shortcut_hook, copy_text_to_clipboard, hide_window_reliable,
+        attach_shortcut_hook, attach_zoom_hook, copy_text_to_clipboard, hide_window_reliable,
         is_window_really_visible, open_folder_in_file_manager, open_in_system_browser,
         perform_webview_navigation, resume_webview, set_keep_alive_low_memory,
         show_window_reliable, suspend_webview, trim_process_working_set, NavAction,
@@ -73,6 +76,38 @@ const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_url_prefers_live_http_or_https_and_falls_back_to_config() {
+        let home = "https://configured.example/tool";
+        for live in [
+            "http://live.example/tool",
+            "https://live.example/?q=1#result",
+        ] {
+            assert_eq!(select_copy_url(Some(live), home).unwrap().as_str(), live);
+        }
+        assert_eq!(select_copy_url(None, home).unwrap().as_str(), home);
+        for live in [
+            "about:blank",
+            "file:///C:/secret",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "ftp://live.example/",
+            "https:",
+            "https:///missing-authority",
+            "https://",
+            "https://live.example/\0tail",
+            "https://live.example/\npath",
+            "https://live.example/\\path",
+        ] {
+            assert_eq!(
+                select_copy_url(Some(live), home).unwrap().as_str(),
+                home,
+                "{live:?}"
+            );
+        }
+        assert!(select_copy_url(Some("about:blank"), "file:///C:/secret").is_none());
+    }
 
     #[test]
     fn native_window_title_uses_active_tool_and_falls_back_to_branding() {
@@ -283,6 +318,19 @@ fn persist_session_state(app: &AppHandle) {
     save_session_state(&dir, &snapshot);
 }
 
+fn persist_app_config(app: &AppHandle) {
+    let handle = app.clone();
+    // Take the latest snapshot on the UI thread, where all config writes are serialized.
+    let _ = app.run_on_main_thread(move || {
+        let shared = handle.state::<SharedState>();
+        let (dir, config) = {
+            let st = lock_state(&shared);
+            (st.config_dir.clone(), st.config.clone())
+        };
+        save_config(&dir, &config);
+    });
+}
+
 fn save_webview_url(app: &AppHandle, id: &str, label: &str) {
     let saved_url = app
         .get_webview(label)
@@ -368,14 +416,11 @@ fn power_down_tab(app: &AppHandle, app_id: &str, label: &str) {
     }
 }
 
-fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
+fn hibernate_tab(app: &AppHandle, id: &str, allow_minimized_active: bool) -> bool {
     let label = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
-        if is_keep_alive_state(&st, id) {
-            return false;
-        }
-        if !st.minimized && st.active_id == id {
+        if !can_hibernate_tab(&st, id, allow_minimized_active) {
             return false;
         }
         st.live_labels.get(id).cloned()
@@ -393,7 +438,7 @@ fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
     let should_close = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if is_keep_alive_state(&st, id) || (!st.minimized && st.active_id == id) {
+        if !can_hibernate_tab(&st, id, allow_minimized_active) {
             false
         } else if st.live_labels.get(id).map(|s| s.as_str()) == Some(label.as_str()) {
             st.live_labels.remove(id);
@@ -415,7 +460,6 @@ fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
         if let Some(wv) = app.get_webview(&label) {
             let _ = wv.close();
         }
-        emit_rail_state(app);
     }
 
     should_close
@@ -462,7 +506,7 @@ fn add_chrome_webview(
         size,
     )?;
     let app = window.app_handle();
-    attach_shortcut_hook(app, &webview, current_app_count, execute_shortcut);
+    attach_shortcut_hook(app, &webview, false, current_app_count, execute_shortcut);
     attach_process_failed_hook(
         app,
         label.to_string(),
@@ -680,7 +724,12 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
 }
 
 fn attach_app_hooks(app: &AppHandle, app_id: String, wv: &Webview) {
-    attach_shortcut_hook(app, wv, current_app_count, execute_shortcut);
+    let stored_factor = find_config_app(app, &app_id).and_then(|entry| entry.zoom_factor);
+    let zoom_id = app_id.clone();
+    attach_zoom_hook(app, wv, stored_factor, move |app, label, factor| {
+        store_app_zoom(app, &zoom_id, label, factor);
+    });
+    attach_shortcut_hook(app, wv, true, current_app_count, execute_shortcut);
     attach_process_failed_hook(app, app_id.clone(), wv, handle_webview_process_failed);
     attach_history_hook(app, app_id, wv, |handle, id, can_back, can_fwd| {
         let changed = {
@@ -709,6 +758,7 @@ fn build_app_webview(
         .background_color(DARK_BG)
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
+        .zoom_hotkeys_enabled(true)
         .on_page_load(move |_wv, payload| {
             let changed = {
                 let shared = load_handle.state::<SharedState>();
@@ -963,8 +1013,9 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if immediate_hibernate {
         if let Some(old_id) = prev_id {
-            if hibernate_tab(app, &old_id) {
+            if hibernate_tab(app, &old_id, true) {
                 trim_process_working_set();
+                emit_rail_state(app);
             }
         }
     }
@@ -1026,6 +1077,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         power_down_tab(app, &app_id, &label);
     }
 
+    emit_rail_state(app);
     if suspend_sidebar {
         if let Some(sidebar) = app.get_webview("sidebar") {
             suspend_webview(&sidebar);
@@ -1160,22 +1212,20 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
             show_main_window(app, Some(PostRestoreAction::SwitchApp(id)));
         }
         TrayAction::ToggleMinimizeToTray => {
-            let (dir, cfg) = {
-                let shared = app.state::<SharedState>();
+            let shared = app.state::<SharedState>();
+            {
                 let mut st = lock_state(&shared);
                 st.config.minimize_to_tray = !st.config.minimize_to_tray;
-                (st.config_dir.clone(), st.config.clone())
-            };
-            save_config(&dir, &cfg);
+            }
+            persist_app_config(app);
         }
         TrayAction::ToggleCloseToTray => {
-            let (dir, cfg) = {
-                let shared = app.state::<SharedState>();
+            let shared = app.state::<SharedState>();
+            {
                 let mut st = lock_state(&shared);
                 st.config.close_to_tray = !st.config.close_to_tray;
-                (st.config_dir.clone(), st.config.clone())
-            };
-            save_config(&dir, &cfg);
+            }
+            persist_app_config(app);
         }
         TrayAction::OpenConfigFolder => {
             let dir = {
@@ -1351,6 +1401,7 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
         content_size(logical),
     ) {
         Ok(editor) => {
+            attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
             attach_process_failed_hook(
                 app,
                 "app-editor".to_string(),
@@ -1375,14 +1426,14 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
 }
 
 fn move_app_internal(app: &AppHandle, id: &str, delta: isize) -> Option<usize> {
-    let (new_pos, app_name, dir, cfg) = {
+    let (new_pos, app_name) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         let pos = move_app_by_offset(&mut st.config.apps, id, delta)?;
         let name = st.config.apps[pos].name.clone();
-        (pos, name, st.config_dir.clone(), st.config.clone())
+        (pos, name)
     };
-    save_config(&dir, &cfg);
+    persist_app_config(app);
     sync_tray_menu(app);
     emit_rail_state(app);
     emit_rail_announcement(app, format!("Moved {app_name} to position {}", new_pos + 1));
@@ -1390,7 +1441,7 @@ fn move_app_internal(app: &AppHandle, id: &str, delta: isize) -> Option<usize> {
 }
 
 fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
-    let (removed, live_label, next_active, dir, cfg) = {
+    let (removed, live_label, next_active) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.config.apps.len() <= 1 {
@@ -1417,7 +1468,7 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
             None
         };
 
-        (removed, live_label, next_active, st.config_dir.clone(), st.config.clone())
+        (removed, live_label, next_active)
     };
 
     if let Some(label) = live_label {
@@ -1426,7 +1477,7 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
 
-    save_config(&dir, &cfg);
+    persist_app_config(app);
     schedule_icon_sweep(app);
     sync_tray_menu(app);
 
@@ -1448,16 +1499,12 @@ fn reorder_apps(app: AppHandle, caller: Webview, ordered_ids: Vec<String>) -> bo
     let updated = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if reorder_apps_in_place(&mut st.config.apps, &ordered_ids) {
-            Some((st.config_dir.clone(), st.config.clone()))
-        } else {
-            None
-        }
+        reorder_apps_in_place(&mut st.config.apps, &ordered_ids)
     };
-    let Some((dir, cfg)) = updated else {
+    if !updated {
         return false;
-    };
-    save_config(&dir, &cfg);
+    }
+    persist_app_config(&app);
     sync_tray_menu(&app);
     emit_rail_state(&app);
     emit_rail_announcement(&app, "Reordered sidebar apps");
@@ -1677,6 +1724,7 @@ fn save_app_entry(
                 url: parsed_url.as_str().to_string(),
                 icon: clean_icon,
                 keep_alive: false,
+                zoom_factor: None,
             });
             (new_id, true, None)
         }
@@ -1715,10 +1763,10 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         return Err("Unauthorized".to_string());
     }
 
-    let (labels_to_close, first_id, dir, cfg) = {
+    let (labels_to_close, first_id) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        let defaults = default_config();
+        let mut defaults = default_config();
         let default_ids: HashSet<&str> = defaults.apps.iter().map(|a| a.id.as_str()).collect();
 
         let mut labels_to_close = Vec::new();
@@ -1739,6 +1787,14 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             st.nav_history.remove(&id);
         }
 
+        for entry in &mut defaults.apps {
+            entry.zoom_factor = st
+                .config
+                .apps
+                .iter()
+                .find(|app| app.id == entry.id)
+                .and_then(|app| app.zoom_factor);
+        }
         st.config.apps = defaults.apps;
         st.keep_alive_ids = keep_alive_ids_from_apps(&st.config.apps);
         let first_id = st
@@ -1748,12 +1804,7 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             .map(|a| a.id.clone())
             .unwrap_or_default();
 
-        (
-            labels_to_close,
-            first_id,
-            st.config_dir.clone(),
-            st.config.clone(),
-        )
+        (labels_to_close, first_id)
     };
 
     for lbl in labels_to_close {
@@ -1761,7 +1812,7 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             let _ = wv.close();
         }
     }
-    save_config(&dir, &cfg);
+    persist_app_config(&app);
     sync_tray_menu(&app);
     if !first_id.is_empty() {
         activate_app(&app, &first_id, None, true);
@@ -1975,7 +2026,7 @@ fn sync_app_keep_alive(
     navigate_to: Option<Url>,
 ) -> Option<(bool, String)> {
     let shared = app.state::<SharedState>();
-    let (enabled, entry_name, power_change, existing_label, spawn_hidden, dir, cfg) = {
+    let (enabled, entry_name, power_change, existing_label, spawn_hidden) = {
         let mut st = lock_state(&shared);
         let was_enabled = is_keep_alive_state(&st, id);
         let entry = set_keep_alive_state(&mut st, id, requested, Instant::now())?;
@@ -2014,11 +2065,9 @@ fn sync_app_keep_alive(
             power_change,
             existing_label,
             spawn_hidden,
-            st.config_dir.clone(),
-            st.config.clone(),
         )
     };
-    save_config(&dir, &cfg);
+    persist_app_config(app);
 
     if let Some((label, url)) = spawn_hidden {
         let mut created = false;
@@ -2086,7 +2135,25 @@ fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
     emit_rail_announcement(app, msg);
 }
 
-fn execute_shortcut(app: &AppHandle, action: ShortcutAction) {
+fn store_app_zoom(app: &AppHandle, id: &str, label: &str, factor: f64) {
+    let shared = app.state::<SharedState>();
+    {
+        let mut st = lock_state(&shared);
+        if st.live_labels.get(id).map(String::as_str) != Some(label) {
+            return;
+        }
+        let Some(entry) = st.config.apps.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        if entry.zoom_factor.unwrap_or(DEFAULT_ZOOM) == factor {
+            return;
+        }
+        entry.zoom_factor = Some(factor);
+    }
+    persist_app_config(app);
+}
+
+fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
     match action {
         ShortcutAction::SwitchIndex(idx) => {
             let target = {
@@ -2128,6 +2195,49 @@ fn execute_shortcut(app: &AppHandle, action: ShortcutAction) {
             let active_id = current_active_id(app);
             reset_app_to_home(app, &active_id);
         }
+        ShortcutAction::ToggleAlwaysOnTop | ShortcutAction::Zoom(_) => {
+            let handle = app.clone();
+            let label = label.to_owned();
+            let _ = app.run_on_main_thread(move || {
+                if action == ShortcutAction::ToggleAlwaysOnTop
+                    && matches!(label.as_str(), TITLEBAR_LABEL | "sidebar" | "app-editor")
+                {
+                    toggle_window_pin(&handle);
+                    return;
+                }
+
+                let (id, zoom) = {
+                    let shared = handle.state::<SharedState>();
+                    let st = lock_state(&shared);
+                    let id = &st.active_id;
+                    if st.minimized
+                        || st.editor_open
+                        || st.live_labels.get(id).map(String::as_str) != Some(label.as_str())
+                    {
+                        return;
+                    }
+                    let zoom = st
+                        .config
+                        .apps
+                        .iter()
+                        .find(|entry| &entry.id == id)
+                        .and_then(|entry| entry.zoom_factor)
+                        .unwrap_or(DEFAULT_ZOOM);
+                    (id.clone(), zoom)
+                };
+                if let ShortcutAction::Zoom(step) = action {
+                    let next = step.apply(zoom);
+                    if let Some(wv) = handle.get_webview(&label) {
+                        // Wry applies this through ICoreWebView2Controller::SetZoomFactor.
+                        if wv.set_zoom(next).is_ok() {
+                            store_app_zoom(&handle, &id, &label, next);
+                        }
+                    }
+                } else {
+                    toggle_window_pin(&handle);
+                }
+            });
+        }
     }
 }
 
@@ -2140,8 +2250,10 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
         ContextMenuAction::Reload => reload_specific_app(app, app_id),
         ContextMenuAction::ResetHome => reset_app_to_home(app, app_id),
         ContextMenuAction::CopyUrl => {
-            if let Some(url) = resolve_app_current_url(app, app_id) {
-                if copy_text_to_clipboard(url.as_str()) {
+            if let (Some(window), Some(url)) =
+                (app.get_window("main"), resolve_app_current_url(app, app_id))
+            {
+                if copy_text_to_clipboard(&window, url.as_str()) {
                     emit_rail_announcement(app, format!("Copied URL for {}", entry.name));
                 }
             }
@@ -2153,8 +2265,9 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
             }
         }
         ContextMenuAction::HibernateNow => {
-            if hibernate_tab(app, app_id) {
+            if hibernate_tab(app, app_id, true) {
                 trim_process_working_set();
+                emit_rail_state(app);
                 emit_rail_announcement(app, format!("Put {} to sleep", entry.name));
             }
         }
@@ -2428,6 +2541,7 @@ struct TitlebarState {
     app_name: String,
     maximized: bool,
     focused: bool,
+    always_on_top: bool,
     rail: RailState,
 }
 
@@ -2439,14 +2553,98 @@ fn get_titlebar_state(app: AppHandle, caller: Webview) -> Option<TitlebarState> 
     let window = caller.window();
     let maximized = window.is_maximized().unwrap_or(false);
     let focused = window.is_focused().unwrap_or(false);
+    let always_on_top = window.is_always_on_top().unwrap_or(false);
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
     Some(TitlebarState {
         app_name: st.branding.name.to_string(),
         maximized,
         focused,
+        always_on_top,
         rail: build_rail_state(&st),
     })
+}
+
+fn toggle_window_pin(app: &AppHandle) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if let Ok(pinned) = window.is_always_on_top() {
+        if window.set_always_on_top(!pinned).is_ok() {
+            let _ = app.emit_to(TITLEBAR_LABEL, "always-on-top-changed", !pinned);
+        }
+    }
+}
+
+#[tauri::command]
+fn toggle_always_on_top(app: AppHandle, caller: Webview) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    toggle_window_pin(&app);
+}
+
+#[tauri::command]
+fn get_working_set_mb(caller: Webview) -> Option<u64> {
+    if caller.label() != TITLEBAR_LABEL {
+        return None;
+    }
+    process_working_set_mb()
+}
+
+#[tauri::command]
+fn sleep_all_inactive_tabs(app: AppHandle, caller: Webview) -> Option<usize> {
+    if caller.label() != TITLEBAR_LABEL {
+        return None;
+    }
+    let ids = {
+        let shared = app.state::<SharedState>();
+        let ids = sleep_all_inactive_ids(&lock_state(&shared));
+        ids
+    };
+    let count = ids
+        .iter()
+        .filter(|id| hibernate_tab(&app, id, false))
+        .count();
+    trim_process_working_set();
+    emit_rail_state(&app);
+    Some(count)
+}
+
+fn select_copy_url(live: Option<&str>, configured: &str) -> Option<Url> {
+    fn parse(raw: &str) -> Option<Url> {
+        let (scheme, address) = raw.split_once("://")?;
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || address.starts_with('/')
+            || raw.contains('\\')
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        raw.parse::<Url>().ok().filter(|url| url.has_host())
+    }
+    live.and_then(parse).or_else(|| parse(configured))
+}
+
+#[tauri::command]
+fn copy_active_app_url(app: AppHandle, caller: Webview) -> bool {
+    if caller.label() != TITLEBAR_LABEL {
+        return false;
+    }
+    let (label, configured) = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        let Some(entry) = st.config.apps.iter().find(|entry| entry.id == st.active_id) else {
+            return false;
+        };
+        (st.live_labels.get(&entry.id).cloned(), entry.url.clone())
+    };
+    // On Windows, Webview::url reads the live WebView2 Source().
+    let live = label
+        .and_then(|label| app.get_webview(&label))
+        .and_then(|wv| wv.url().ok());
+    select_copy_url(live.as_ref().map(Url::as_str), &configured)
+        .is_some_and(|url| copy_text_to_clipboard(&caller.window(), url.as_str()))
 }
 
 // Sync command: runs on the main thread, so `start_dragging` starts the native move loop
@@ -2544,6 +2742,10 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
         .invoke_handler(tauri::generate_handler![
             get_titlebar_state,
             titlebar_action,
+            toggle_always_on_top,
+            get_working_set_mb,
+            sleep_all_inactive_tabs,
+            copy_active_app_url,
             get_rail_state,
             switch_app,
             reload_app,
@@ -2568,6 +2770,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             let config_dir = resolve_config_dir(app.handle());
             let _logs_dir = init_logging(&config_dir, branding.name, APP_VERSION);
             let cfg = load_or_init_config(&config_dir);
+            #[cfg(windows)]
+            let global_hotkey = cfg.global_hotkey.clone();
             sweep_orphan_icons(&config_dir, &cfg.apps);
             let session = load_session_state(&config_dir);
             log_info(format!(
@@ -2787,12 +2991,13 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                             drop(st);
                             let mut closed_any = false;
                             for id in due_ids {
-                                if hibernate_tab(&bg_app, &id) {
+                                if hibernate_tab(&bg_app, &id, true) {
                                     closed_any = true;
                                 }
                             }
                             if closed_any {
                                 trim_process_working_set();
+                                emit_rail_state(&bg_app);
                             }
                             st = lock_state(&shared);
                             continue;
@@ -2890,8 +3095,25 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 _ => {}
             });
 
+            #[cfg(windows)]
+            app.manage(Mutex::new(GlobalHotkey::start(
+                app.handle().clone(),
+                global_hotkey.as_deref(),
+                |handle| handle_tray_action(handle, TrayAction::ToggleWindow),
+            )));
             Ok(())
         })
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                #[cfg(windows)]
+                if let Some(state) = _app.try_state::<Mutex<Option<GlobalHotkey>>>() {
+                    let hotkey = state.lock().unwrap_or_else(|error| error.into_inner()).take();
+                    if let Some(hotkey) = hotkey {
+                        hotkey.stop();
+                    }
+                }
+            }
+        });
 }

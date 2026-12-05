@@ -1,3 +1,8 @@
+#[cfg(windows)]
+use crate::{
+    config::{sanitize_zoom, ZoomStep, DEFAULT_ZOOM},
+    logging::log_warn,
+};
 use crate::{
     hibernation::{resolve_shortcut, ShortcutAction},
     security::is_safe_external_browser_url,
@@ -12,6 +17,7 @@ use tauri::{AppHandle, Url, Webview, Window};
 
 #[cfg(windows)]
 use webview2_com::{
+    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2ProcessFailedEventArgs2, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -26,11 +32,266 @@ use webview2_com::{
         COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     },
-    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler, ProcessFailedEventHandler,
-    TrySuspendCompletedHandler,
+    ProcessFailedEventHandler, TrySuspendCompletedHandler, ZoomFactorChangedEventHandler,
 };
 #[cfg(windows)]
 use windows_core::{Interface, BOOL};
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct Hotkey {
+    modifiers: u32,
+    key: u32,
+}
+
+#[cfg(any(windows, test))]
+fn parse_hotkey(value: &str) -> Result<Option<Hotkey>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+
+    let value = value.to_ascii_uppercase();
+    let mut parts = value.split('+').map(str::trim);
+    let key = parts.next_back().unwrap_or_default();
+    let mut modifiers = 0;
+    for part in parts {
+        let flag = match part {
+            "ALT" => 0x0001,
+            "CTRL" => 0x0002,
+            "SHIFT" => 0x0004,
+            "WIN" => 0x0008,
+            _ => return Err("expected Ctrl, Alt, Shift or Win before the key"),
+        };
+        if modifiers & flag != 0 {
+            return Err("duplicate modifier");
+        }
+        modifiers |= flag;
+    }
+    if modifiers == 0 {
+        return Err("at least one modifier is required");
+    }
+
+    let key = match key.as_bytes() {
+        [key @ (b'A'..=b'Z' | b'0'..=b'9')] => u32::from(*key),
+        [b'F', key @ b'1'..=b'9'] => 0x70 + u32::from(*key - b'1'),
+        [b'F', b'1', key @ b'0'..=b'2'] => 0x79 + u32::from(*key - b'0'),
+        b"SPACE" => 0x20,
+        b"TAB" => 0x09,
+        b"`" | b"~" => 0xC0,
+        _ => return Err("unsupported key"),
+    };
+    Ok(Some(Hotkey { modifiers, key }))
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_accepts_documented_keys_and_case_insensitive_modifiers() {
+        for (value, modifiers, key) in [
+            ("Ctrl+Shift+L", 0x06, 0x4C),
+            (" alt + cTrl + WIN + 0 ", 0x0B, 0x30),
+            ("Ctrl+9", 0x02, 0x39),
+            ("Win+F1", 0x08, 0x70),
+            ("Alt+F9", 0x01, 0x78),
+            ("Alt+F10", 0x01, 0x79),
+            ("Alt+F12", 0x01, 0x7B),
+            ("Shift+Space", 0x04, 0x20),
+            ("Ctrl+Tab", 0x02, 0x09),
+            ("Ctrl+`", 0x02, 0xC0),
+            ("Ctrl+Shift+~", 0x06, 0xC0),
+        ] {
+            assert_eq!(
+                parse_hotkey(value),
+                Ok(Some(Hotkey { modifiers, key })),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_accepts_disabled_and_rejects_malformed_combinations() {
+        for disabled in ["", "   ", "none", " None "] {
+            assert_eq!(parse_hotkey(disabled), Ok(None));
+        }
+        for invalid in [
+            "A",
+            "F1",
+            "Ctrl",
+            "Ctrl+Shift",
+            "Ctrl+F0",
+            "Ctrl+F13",
+            "Ctrl+F01",
+            "Ctrl+Escape",
+            "Control+L",
+            "Ctrl+ctrl+L",
+            "Shift+Alt+shift+L",
+            "Ctrl+L+K",
+            "L+Ctrl",
+            "Ctrl+",
+            "+Ctrl+L",
+            "Ctrl++L",
+            "Ctrl+L+",
+            "Ctrl+Ł",
+            "Ctrl+None",
+        ] {
+            assert!(parse_hotkey(invalid).is_err(), "{invalid}");
+        }
+    }
+}
+
+#[cfg(windows)]
+mod global_hotkey {
+    use super::{log_warn, parse_hotkey};
+    use std::{
+        ffi::c_void,
+        io,
+        ptr::{null, null_mut},
+        sync::mpsc::{self, Receiver},
+        thread::{self, JoinHandle},
+    };
+    use tauri::AppHandle;
+
+    type Hwnd = *mut c_void;
+    const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_QUIT: u32 = 0x0012;
+    const HOTKEY_ID: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Message {
+        window: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        point: [i32; 2],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn RegisterHotKey(window: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
+        fn UnregisterHotKey(window: Hwnd, id: i32) -> i32;
+        fn GetMessageW(message: *mut Message, window: Hwnd, min: u32, max: u32) -> i32;
+        fn PostThreadMessageW(id: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn DestroyWindow(window: Hwnd) -> i32;
+    }
+
+    pub struct GlobalHotkey {
+        ready: Receiver<u32>,
+        thread: JoinHandle<()>,
+    }
+
+    impl GlobalHotkey {
+        pub fn start(
+            app: AppHandle,
+            value: Option<&str>,
+            on_hotkey: fn(&AppHandle),
+        ) -> Option<Self> {
+            let hotkey = match parse_hotkey(value?) {
+                Ok(hotkey) => hotkey?,
+                Err(error) => {
+                    log_warn(format!("Invalid globalHotkey: {error}"));
+                    return None;
+                }
+            };
+            let (ready_tx, ready) = mpsc::channel();
+            let thread = thread::Builder::new()
+                .name("global-hotkey".into())
+                .spawn(move || unsafe {
+                    let class = super::to_wide_null("STATIC");
+                    let window = CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    );
+                    if window.is_null() {
+                        log_warn(format!(
+                            "Could not create global hotkey window: {}",
+                            io::Error::last_os_error()
+                        ));
+                        return;
+                    }
+                    if RegisterHotKey(
+                        window,
+                        HOTKEY_ID,
+                        hotkey.modifiers | MOD_NOREPEAT,
+                        hotkey.key,
+                    ) == 0
+                    {
+                        log_warn(format!(
+                            "Could not register global hotkey: {}",
+                            io::Error::last_os_error()
+                        ));
+                    } else {
+                        if ready_tx.send(GetCurrentThreadId()).is_ok() {
+                            let mut message = Message::default();
+                            while GetMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY) > 0 {
+                                if message.window == window && message.wparam == HOTKEY_ID as usize
+                                {
+                                    on_hotkey(&app);
+                                }
+                            }
+                        }
+                        let _ = UnregisterHotKey(window, HOTKEY_ID);
+                    }
+                    let _ = DestroyWindow(window);
+                })
+                .map_err(|error| log_warn(format!("Could not start global hotkey thread: {error}")))
+                .ok()?;
+            Some(Self { ready, thread })
+        }
+
+        pub fn stop(self) {
+            if let Ok(thread_id) = self.ready.recv() {
+                // Creating the message-only window guarantees the queue exists before this post.
+                if unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) } == 0 {
+                    log_warn(format!(
+                        "Could not stop global hotkey thread: {}",
+                        io::Error::last_os_error()
+                    ));
+                    return;
+                }
+            }
+            let _ = self.thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use global_hotkey::GlobalHotkey;
 
 #[derive(Clone, Copy)]
 pub enum NavAction {
@@ -628,7 +889,7 @@ pub fn open_folder_in_file_manager(dir: &Path) {
 }
 
 #[cfg(windows)]
-pub fn copy_text_to_clipboard(text: &str) -> bool {
+pub fn copy_text_to_clipboard(window: &Window, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -648,31 +909,32 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
 
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    if text.contains('\0') {
+        return false;
+    }
     let wide = to_wide_null(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        if EmptyClipboard() == 0 {
-            let _ = CloseClipboard();
-            return false;
-        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
         if hmem.is_null() {
-            let _ = CloseClipboard();
             return false;
         }
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
             let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if OpenClipboard(hwnd.0) == 0 {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
         if !ok {
             let _ = GlobalFree(hmem);
         }
@@ -682,7 +944,7 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn copy_text_to_clipboard(_text: &str) -> bool {
+pub fn copy_text_to_clipboard(_window: &Window, _text: &str) -> bool {
     false
 }
 
@@ -795,11 +1057,12 @@ pub fn trim_process_working_set() {}
 pub fn attach_shortcut_hook<C, F>(
     app: &AppHandle,
     wv: &Webview,
+    is_content: bool,
     app_count_fn: C,
     on_shortcut: F,
 ) where
     C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
-    F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
+    F: Fn(&AppHandle, &str, ShortcutAction) + Send + Sync + 'static,
 {
     #[link(name = "user32")]
     extern "system" {
@@ -809,8 +1072,11 @@ pub fn attach_shortcut_hook<C, F>(
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
+    const VK_LWIN: i32 = 0x5B;
+    const VK_RWIN: i32 = 0x5C;
 
     let app_handle = app.clone();
+    let label = Arc::new(wv.label().to_owned());
     let count_cb = std::sync::Arc::new(app_count_fn);
     let callback = std::sync::Arc::new(on_shortcut);
     let _ = wv.with_webview(move |pw| unsafe {
@@ -835,14 +1101,38 @@ pub fn attach_shortcut_hook<C, F>(
             let ctrl = GetKeyState(VK_CONTROL) < 0;
             let alt = GetKeyState(VK_MENU) < 0;
             let shift = GetKeyState(VK_SHIFT) < 0;
-            let app_count = count_cb(&app_handle);
+            let win = GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0;
+            let action = if ctrl && shift && !alt && !win && vk == u32::from(b'P') {
+                let _ = args.SetHandled(true);
+                let mut status = Default::default();
+                if args.PhysicalKeyStatus(&mut status).is_ok() && status.WasKeyDown.as_bool() {
+                    return Ok(());
+                }
+                Some(ShortcutAction::ToggleAlwaysOnTop)
+            } else if label.as_str() == "app-editor" {
+                None
+            } else {
+                let zoom = if is_content && ctrl && !alt && !win {
+                    match (vk, shift) {
+                        (0xBB, _) | (0x6B, false) => Some(ZoomStep::In),
+                        (0xBD | 0x6D, false) => Some(ZoomStep::Out),
+                        (0x30 | 0x60, false) => Some(ZoomStep::Reset),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                zoom.map(ShortcutAction::Zoom)
+                    .or_else(|| resolve_shortcut(count_cb(&app_handle), vk, ctrl, alt, shift))
+            };
 
-            if let Some(action) = resolve_shortcut(app_count, vk, ctrl, alt, shift) {
+            if let Some(action) = action {
                 let _ = args.SetHandled(true);
                 let handle = app_handle.clone();
                 let cb = callback.clone();
+                let label = label.clone();
                 tauri::async_runtime::spawn(async move {
-                    cb(&handle, action);
+                    cb(&handle, &label, action);
                 });
             }
             Ok(())
@@ -856,11 +1146,82 @@ pub fn attach_shortcut_hook<C, F>(
 pub fn attach_shortcut_hook<C, F>(
     _app: &AppHandle,
     _wv: &Webview,
+    _is_content: bool,
     _app_count_fn: C,
     _on_shortcut: F,
 ) where
     C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
-    F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
+    F: Fn(&AppHandle, &str, ShortcutAction) + Send + Sync + 'static,
+{
+}
+
+#[cfg(windows)]
+pub fn attach_zoom_hook<F>(app: &AppHandle, wv: &Webview, stored_factor: Option<f64>, on_zoom: F)
+where
+    F: Fn(&AppHandle, &str, f64) + Send + 'static,
+{
+    use tauri::Manager;
+
+    let app = app.clone();
+    let label = wv.label().to_owned();
+    let initial = stored_factor
+        .and_then(sanitize_zoom)
+        .unwrap_or(DEFAULT_ZOOM);
+    let _ = wv.with_webview(move |pw| unsafe {
+        let controller = pw.controller();
+        if let Err(error) = controller.SetZoomFactor(initial) {
+            log_warn(format!(
+                "Could not apply WebView2 zoom for '{label}': {error}"
+            ));
+        }
+
+        let log_label = label.clone();
+        let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+            let Some(controller) = sender else {
+                return Ok(());
+            };
+            let mut factor = DEFAULT_ZOOM;
+            controller.ZoomFactor(&mut factor)?;
+            if let Some(sanitized) = sanitize_zoom(factor) {
+                on_zoom(&app, &label, sanitized);
+            }
+            if !(0.50..=2.00).contains(&factor) {
+                let app = app.clone();
+                let label = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(wv) = app.get_webview(&label) {
+                        let _ = wv.with_webview(move |pw| {
+                            let controller = pw.controller();
+                            let mut current = DEFAULT_ZOOM;
+                            if controller.ZoomFactor(&mut current).is_ok()
+                                && !(0.50..=2.00).contains(&current)
+                            {
+                                let _ = controller
+                                    .SetZoomFactor(sanitize_zoom(current).unwrap_or(DEFAULT_ZOOM));
+                            }
+                        });
+                    }
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(error) = controller.add_ZoomFactorChanged(&handler, &mut token) {
+            log_warn(format!(
+                "Could not observe WebView2 zoom for '{log_label}': {error}"
+            ));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn attach_zoom_hook<F>(
+    _app: &AppHandle,
+    _wv: &Webview,
+    _stored_factor: Option<f64>,
+    _on_zoom: F,
+) where
+    F: Fn(&AppHandle, &str, f64) + Send + 'static,
 {
 }
 

@@ -19,7 +19,7 @@ pub const MIN_WINDOW_WIDTH: u32 = 480;
 pub const MIN_WINDOW_HEIGHT: u32 = 360;
 const MAX_WINDOW_DIM: u32 = 16_384;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigEntry {
     pub id: String,
@@ -29,9 +29,11 @@ pub struct AppConfigEntry {
     pub icon: String,
     #[serde(default)]
     pub keep_alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_factor: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_schema_version")]
@@ -44,6 +46,8 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_close_to_tray")]
     pub close_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: Option<String>,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
 }
@@ -145,6 +149,37 @@ fn default_close_to_tray() -> bool {
     true
 }
 
+fn default_global_hotkey() -> Option<String> {
+    Some("Ctrl+Shift+L".to_owned())
+}
+
+pub const DEFAULT_ZOOM: f64 = 1.0;
+
+pub fn sanitize_zoom(factor: f64) -> Option<f64> {
+    factor
+        .is_finite()
+        .then(|| (factor.clamp(0.50, 2.00) * 100.0).round() / 100.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomStep {
+    In,
+    Out,
+    Reset,
+}
+
+impl ZoomStep {
+    pub fn apply(self, current: f64) -> f64 {
+        let current = sanitize_zoom(current).unwrap_or(DEFAULT_ZOOM);
+        let next = match self {
+            Self::In => current + 0.10,
+            Self::Out => current - 0.10,
+            Self::Reset => DEFAULT_ZOOM,
+        };
+        sanitize_zoom(next).unwrap_or(DEFAULT_ZOOM)
+    }
+}
+
 pub fn default_config() -> AppConfig {
     AppConfig {
         version: 1,
@@ -152,6 +187,7 @@ pub fn default_config() -> AppConfig {
         minimized_hibernate_after_secs: DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS,
         minimize_to_tray: true,
         close_to_tray: true,
+        global_hotkey: default_global_hotkey(),
         apps: vec![
             AppConfigEntry {
                 id: "neria".to_string(),
@@ -159,6 +195,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://neria.lol/".to_string(),
                 icon: "icons/app2.png".to_string(),
                 keep_alive: true,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "lostark-bible".to_string(),
@@ -166,6 +203,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://lostark.bible/".to_string(),
                 icon: "icons/app1.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "loa-sim".to_string(),
@@ -173,6 +211,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://loa-sim.pages.dev/".to_string(),
                 icon: "icons/app3.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "loseii".to_string(),
@@ -180,6 +219,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://www.loseii.com/".to_string(),
                 icon: "icons/app4.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "maxroll".to_string(),
@@ -187,6 +227,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://maxroll.gg/lost-ark/upgrade-calculator".to_string(),
                 icon: "icons/app5.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "honing-forecast".to_string(),
@@ -194,6 +235,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://honing-forecast.com/".to_string(),
                 icon: "icons/app6.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
             AppConfigEntry {
                 id: "bid-calc".to_string(),
@@ -201,6 +243,7 @@ pub fn default_config() -> AppConfig {
                 url: "https://lostarkstuff.vercel.app/bid-calculator".to_string(),
                 icon: "icons/app7.png".to_string(),
                 keep_alive: false,
+                zoom_factor: None,
             },
         ],
     }
@@ -360,6 +403,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             url: url.into(),
             icon,
             keep_alive: entry.keep_alive,
+            zoom_factor: entry.zoom_factor.and_then(sanitize_zoom),
         });
     }
 
@@ -375,6 +419,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             .min(MAX_HIBERNATE_SECS),
         minimize_to_tray: parsed.minimize_to_tray,
         close_to_tray: parsed.close_to_tray,
+        global_hotkey: parsed.global_hotkey,
         apps: valid_apps,
     })
 }
@@ -441,6 +486,54 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_rounds_clamps_and_rejects_non_finite_values() {
+        assert_eq!(sanitize_zoom(0.01), Some(0.50));
+        assert_eq!(sanitize_zoom(0.50), Some(0.50));
+        assert_eq!(sanitize_zoom(1.234), Some(1.23));
+        assert_eq!(sanitize_zoom(1.236), Some(1.24));
+        assert_eq!(sanitize_zoom(2.00), Some(2.00));
+        assert_eq!(sanitize_zoom(3.0), Some(2.00));
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(sanitize_zoom(invalid), None);
+        }
+    }
+
+    #[test]
+    fn zoom_steps_accumulate_without_drift_and_reset_to_default() {
+        let mut current = DEFAULT_ZOOM;
+        for expected in [
+            1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 1.70, 1.80, 1.90, 2.00, 2.00,
+        ] {
+            current = ZoomStep::In.apply(current);
+            assert_eq!(current, expected);
+        }
+        assert_eq!(ZoomStep::Out.apply(1.25), 1.15);
+        assert_eq!(ZoomStep::Out.apply(0.55), 0.50);
+        assert_eq!(ZoomStep::Out.apply(0.50), 0.50);
+        assert_eq!(ZoomStep::Reset.apply(1.60), DEFAULT_ZOOM);
+        assert_eq!(ZoomStep::In.apply(f64::NAN), 1.10);
+    }
+
+    #[test]
+    fn legacy_config_defaults_hotkey_and_omits_unset_zoom_on_roundtrip() {
+        let legacy = r#"{"apps":[{"id":"one","name":"One","url":"https://one.example/"}]}"#;
+        let mut cfg = parse_config_str(legacy).unwrap();
+        assert_eq!(cfg.global_hotkey.as_deref(), Some("Ctrl+Shift+L"));
+        assert_eq!(cfg.apps[0].zoom_factor, None);
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("zoomFactor"));
+        assert_eq!(parse_config_str(&serialized), Some(cfg.clone()));
+
+        for disabled in [None, Some(String::new()), Some("none".to_string())] {
+            cfg.global_hotkey = disabled.clone();
+            cfg.apps[0].zoom_factor = Some(3.25);
+            let parsed = parse_config_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(parsed.global_hotkey, disabled);
+            assert_eq!(parsed.apps[0].zoom_factor, Some(2.00));
+        }
+    }
 
     #[test]
     fn maximizing_preserves_the_previous_normal_rectangle() {
