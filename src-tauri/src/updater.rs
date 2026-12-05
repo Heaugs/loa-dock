@@ -34,7 +34,8 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
 const EXPECTED_ASSET_NAMES: &[&str] = &["LOA Dock.exe", "LOA.Dock.exe", "loa-dock.exe"];
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
-const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str = "";
+const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
+    "f8b0f800ade2daece35220d03733f28fabf5e4771fb68c3ce44cda5bfb8888dd";
 const UPDATE_PUBLIC_KEY_HEX: &str = match option_env!("LOA_DOCK_UPDATE_PUBKEY") {
     Some(key) => key,
     None => RELEASE_SIGNING_PUBLIC_KEY_HEX,
@@ -988,6 +989,11 @@ mod tests {
                 .contains("128-digit hex"));
         }
         println!("Node sign and verify and Rust verify_strict accepted {} exact UTF-8 bytes with CRLF; Rust rejected tampering and LF conversion, and both rejected the wrong key.", raw.len());
+    }
+
+    #[test]
+    fn pinned_release_signing_key_is_valid() {
+        assert!(release_signing_key(RELEASE_SIGNING_PUBLIC_KEY_HEX).is_ok());
     }
 
     #[test]
