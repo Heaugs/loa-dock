@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Title bar</title>
+  <link rel="stylesheet" href="titlebar.css" />
+  <script src="titlebar.js" defer></script>
+</head>
+<body>
+  <header class="titlebar" id="titlebar">
+    <div class="title" id="drag-region">
+      <span class="title-icon" id="title-icon" aria-hidden="true"></span>
+      <span class="title-text">
+        <span class="title-page" id="title-page"></span>
+        <span class="title-sep" id="title-sep" aria-hidden="true">—</span>
+        <span class="title-app" id="title-app"></span>
+      </span>
+    </div>
+
+    <div class="controls" role="group" aria-label="Window controls">
+      <button type="button" class="ctl" id="min-btn" title="Minimize" aria-label="Minimize" tabindex="-1">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
+      </button>
+      <button type="button" class="ctl" id="max-btn" title="Maximize" aria-label="Maximize" tabindex="-1">
+        <svg class="icon-max" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1" /></svg>
+        <svg class="icon-restore" viewBox="0 0 10 10" aria-hidden="true">
+          <rect x="0.5" y="2.5" width="7" height="7" rx="1" />
+          <path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" />
+        </svg>
+      </button>
+      <button type="button" class="ctl ctl-close" id="close-btn" title="Close" aria-label="Close" tabindex="-1">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" /></svg>
+      </button>
+    </div>
+  </header>
+</body>
+</html>
