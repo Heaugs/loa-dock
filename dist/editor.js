@@ -1,6 +1,8 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 
 const backdrop = document.getElementById("backdrop");
@@ -178,10 +180,10 @@ async function handleImageFile(file) {
 
   try {
     const buf = await file.arrayBuffer();
-    const bytes = Array.from(new Uint8Array(buf));
-    const res = await invoke("upload_custom_icon", {
-      bytes,
-      nameHint: nameInput.value.trim() || urlInput.value.trim() || "custom",
+    const hint = nameInput.value.trim() || urlInput.value.trim() || "custom";
+    const name = hint.replace(/[^a-z0-9]/gi, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+    const res = await invoke("upload_custom_icon", buf, {
+      headers: { "x-icon-name": name || "site" },
     });
     currentIconRef = res.icon;
     currentPreviewUrl = res.previewUrl;

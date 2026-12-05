@@ -402,16 +402,15 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
     }
 }
 
+pub fn load_saved_config(dir: &Path) -> Option<AppConfig> {
+    parse_config_str(&fs::read_to_string(dir.join(CONFIG_FILE_NAME)).ok()?)
+}
+
 pub fn load_or_init_config(dir: &Path) -> AppConfig {
     let path = dir.join(CONFIG_FILE_NAME);
     if path.exists() {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(cfg) = parse_config_str(&raw) {
-                return cfg;
-            }
-        }
         // Keep broken user file untouched so edits aren't lost; run with safe defaults.
-        return default_config();
+        return load_saved_config(dir).unwrap_or_else(default_config);
     }
 
     let defaults = default_config();

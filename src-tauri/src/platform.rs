@@ -40,8 +40,192 @@ pub enum NavAction {
 }
 
 #[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+pub(crate) mod winhttp {
+    use super::to_wide_null;
+    use std::{ffi::c_void, ptr::null};
+    use tauri::Url;
+
+    type HInternet = *mut c_void;
+
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+    pub(crate) const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    pub(crate) const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    pub(crate) const WINHTTP_QUERY_LOCATION: u32 = 33;
+    pub(crate) const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *const c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+        pub(crate) fn WinHttpAddRequestHeaders(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            dw_modifiers: u32,
+        ) -> i32;
+        pub(crate) fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *mut c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        pub(crate) fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void)
+            -> i32;
+        pub(crate) fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        pub(crate) fn WinHttpQueryDataAvailable(
+            h_request: HInternet,
+            lpdw_number_of_bytes: *mut u32,
+        ) -> i32;
+        pub(crate) fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    pub(crate) struct Handle(HInternet);
+
+    impl Handle {
+        pub(crate) fn raw(&self) -> HInternet {
+            self.0
+        }
+
+        pub(crate) fn open(
+            user_agent: &str,
+            [resolve, connect, send, receive]: [i32; 4],
+        ) -> Result<Self, String> {
+            let user_agent = to_wide_null(user_agent);
+            let session = Self(unsafe {
+                WinHttpOpen(
+                    user_agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    0,
+                )
+            });
+            if session.0.is_null() {
+                return Err("Could not open HTTP session.".to_string());
+            }
+            if unsafe { WinHttpSetTimeouts(session.0, resolve, connect, send, receive) } == 0 {
+                return Err("Could not set HTTP timeouts.".to_string());
+            }
+            Ok(session)
+        }
+
+        pub(crate) fn get(&self, url: &Url) -> Result<(Self, Self), String> {
+            let host = to_wide_null(url.host_str().ok_or("Missing host in URL.")?);
+            let port = url.port_or_known_default().unwrap_or(443);
+            let connect = Self(unsafe { WinHttpConnect(self.0, host.as_ptr(), port, 0) });
+            if connect.0.is_null() {
+                return Err("Could not connect to host.".to_string());
+            }
+
+            let mut path = url.path().to_string();
+            if path.is_empty() {
+                path.push('/');
+            }
+            if let Some(query) = url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            let path = to_wide_null(&path);
+            let verb = to_wide_null("GET");
+            let flags = if url.scheme() == "https" {
+                WINHTTP_FLAG_SECURE
+            } else {
+                0
+            };
+            let request = Self(unsafe {
+                WinHttpOpenRequest(
+                    connect.0,
+                    verb.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    flags,
+                )
+            });
+            if request.0.is_null() {
+                return Err("Could not create HTTP request.".to_string());
+            }
+            let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if unsafe {
+                WinHttpSetOption(
+                    request.0,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    (&never as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            } == 0
+            {
+                return Err("Could not disable automatic HTTP redirects.".to_string());
+            }
+            Ok((connect, request))
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
 }
 
 #[cfg(windows)]

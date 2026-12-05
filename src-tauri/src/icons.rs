@@ -258,7 +258,7 @@ fn sanitize_hint(hint: &str) -> String {
     }
 }
 
-fn save_icon_bytes(
+pub fn save_icon_bytes(
     config_dir: &Path,
     bytes: &[u8],
     format: ImageFormat,
@@ -269,20 +269,17 @@ fn save_icon_bytes(
 
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let slug = sanitize_hint(hint);
     let filename = format!("{slug}-{ts}.{}", format.ext());
     let dest = icons_dir.join(&filename);
-    let tmp = icons_dir.join(format!("{filename}.tmp"));
-
-    fs::write(&tmp, bytes).map_err(|_| "Failed to write icon file.".to_string())?;
-    if fs::rename(&tmp, &dest).is_err() {
+    let mut file =
+        fs::File::create_new(&dest).map_err(|_| "Failed to create icon file.".to_string())?;
+    if std::io::Write::write_all(&mut file, bytes).is_err() {
+        drop(file);
         let _ = fs::remove_file(&dest);
-        fs::rename(&tmp, &dest).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "Failed to finalize icon file.".to_string()
-        })?;
+        return Err("Failed to write icon file.".to_string());
     }
 
     Ok(format!("{CUSTOM_ICONS_DIR}/{filename}"))
@@ -321,202 +318,87 @@ pub fn read_custom_icon(config_dir: &Path, filename: &str) -> Option<(Vec<u8>, &
     Some((bytes, fmt.mime_type()))
 }
 
-pub fn delete_custom_icon_if_unreferenced(
-    config_dir: &Path,
-    icon_ref: &str,
-    remaining_apps: &[AppConfigEntry],
-) {
-    let Some(filename) = icon_ref.strip_prefix("custom-icons/") else {
-        return;
-    };
-    if !is_safe_icon_filename(filename) {
-        return;
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and other reparse points as well as symlinks.
+        metadata.file_attributes() & 0x400 != 0
     }
-    if remaining_apps.iter().any(|a| a.icon == icon_ref) {
-        return;
-    }
-    let Ok(icons_dir) = fs::canonicalize(config_dir.join(CUSTOM_ICONS_DIR)) else {
-        return;
-    };
-    let Ok(target) = fs::canonicalize(icons_dir.join(filename)) else {
-        return;
-    };
-    if target.starts_with(&icons_dir) && target.is_file() {
-        let _ = fs::remove_file(target);
-    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
 }
 
-#[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub fn sweep_orphan_icons(config_dir: &Path, apps: &[AppConfigEntry]) {
+    // Preserve references from the last successful save if a config write failed.
+    let Some(saved) = crate::config::load_saved_config(config_dir) else {
+        return;
+    };
+    let icons_dir = config_dir.join(CUSTOM_ICONS_DIR);
+    #[cfg(windows)]
+    let Ok(directory) = ({
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+            .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+            .open(&icons_dir)
+    }) else {
+        return;
+    };
+    #[cfg(windows)]
+    let metadata = directory.metadata();
+    #[cfg(not(windows))]
+    let metadata = fs::symlink_metadata(&icons_dir);
+    if !metadata.is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&icons_dir) else {
+        return;
+    };
+    let referenced: Vec<_> = apps
+        .iter()
+        .chain(&saved.apps)
+        .filter_map(|app| app.icon.strip_prefix("custom-icons/"))
+        .collect();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let keep = name.to_str().is_some_and(|name| {
+            referenced.iter().any(|reference| {
+                if cfg!(windows) {
+                    reference.trim_end_matches('.').eq_ignore_ascii_case(name)
+                } else {
+                    *reference == name
+                }
+            })
+        });
+        if !keep && entry.metadata().is_ok_and(|m| m.is_file() && !is_link(&m)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(windows)]
 fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, Vec<u8>), String> {
-    use std::ffi::c_void;
+    use crate::platform::winhttp::*;
 
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_LOCATION: u32 = 33;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-
-    #[link(name = "winhttp")]
-    extern "system" {
-        fn WinHttpOpen(
-            pszagentw: *const u16,
-            dwaccesstype: u32,
-            pszproxyw: *const u16,
-            pszproxybypassw: *const u16,
-            dwflags: u32,
-        ) -> *mut c_void;
-        fn WinHttpSetTimeouts(
-            hinternet: *mut c_void,
-            nresolvetimeout: i32,
-            nconnecttimeout: i32,
-            nsendtimeout: i32,
-            nreceivetimeout: i32,
-        ) -> i32;
-        fn WinHttpConnect(
-            hsession: *mut c_void,
-            pswzservername: *const u16,
-            nserverport: u16,
-            dwreserved: u32,
-        ) -> *mut c_void;
-        fn WinHttpOpenRequest(
-            hconnect: *mut c_void,
-            pwszverb: *const u16,
-            pwszobjectname: *const u16,
-            pwszversion: *const u16,
-            pwszreferrer: *const u16,
-            ppwszaccepttypes: *const *const u16,
-            dwflags: u32,
-        ) -> *mut c_void;
-        fn WinHttpSetOption(
-            hinternet: *mut c_void,
-            dwoption: u32,
-            lpbuffer: *const c_void,
-            dwbufferlength: u32,
-        ) -> i32;
-        fn WinHttpSendRequest(
-            hrequest: *mut c_void,
-            lpszheaders: *const u16,
-            dwheaderslength: u32,
-            lpoptional: *mut c_void,
-            dwoptionallength: u32,
-            dwtotallength: u32,
-            dwcontext: usize,
-        ) -> i32;
-        fn WinHttpReceiveResponse(hrequest: *mut c_void, lpreserved: *mut c_void) -> i32;
-        fn WinHttpQueryHeaders(
-            hrequest: *mut c_void,
-            dwinfolevel: u32,
-            pwszname: *const u16,
-            lpbuffer: *mut c_void,
-            lpdwbufferlength: *mut u32,
-            lpdwindex: *mut u32,
-        ) -> i32;
-        fn WinHttpQueryDataAvailable(hrequest: *mut c_void, lpdwnumberofbytesavailable: *mut u32) -> i32;
-        fn WinHttpReadData(
-            hrequest: *mut c_void,
-            lpbuffer: *mut c_void,
-            dwnumberofbytestoread: u32,
-            lpdwnumberofbytesread: *mut u32,
-        ) -> i32;
-        fn WinHttpCloseHandle(hinternet: *mut c_void) -> i32;
-    }
-
-    struct Handle(*mut c_void);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    let host = url.host_str().ok_or_else(|| "Missing host.".to_string())?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    let mut path = url.path().to_string();
-    if let Some(q) = url.query() {
-        path.push('?');
-        path.push_str(q);
-    }
-
-    let ua = to_wide_null("Arkesia/0.1");
-    let host_w = to_wide_null(host);
-    let verb_w = to_wide_null("GET");
-    let path_w = to_wide_null(&path);
+    let session = Handle::open("Arkesia/0.1", [4000, 4000, 4000, 5000])?;
+    let (_connect, request) = session.get(url)?;
+    let raw = request.raw();
 
     unsafe {
-        let session = Handle(WinHttpOpen(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        ));
-        if session.0.is_null() {
-            return Err("Could not open HTTP session.".to_string());
-        }
-        let _ = WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 5000);
-
-        let connect = Handle(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
-        if connect.0.is_null() {
-            return Err("Could not connect to website.".to_string());
-        }
-
-        let flags = if url.scheme() == "https" {
-            WINHTTP_FLAG_SECURE
-        } else {
-            0
-        };
-        let request = Handle(WinHttpOpenRequest(
-            connect.0,
-            verb_w.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            flags,
-        ));
-        if request.0.is_null() {
-            return Err("Could not create HTTP request.".to_string());
-        }
-
-        let no_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        let _ = WinHttpSetOption(
-            request.0,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&no_redirect as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        if WinHttpSendRequest(
-            request.0,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            0,
-            0,
-        ) == 0
-        {
+        if WinHttpSendRequest(raw, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
             return Err("Failed to send HTTP request.".to_string());
         }
 
-        if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+        if WinHttpReceiveResponse(raw, std::ptr::null_mut()) == 0 {
             return Err("No HTTP response received.".to_string());
         }
 
         let mut status_code: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         let _ = WinHttpQueryHeaders(
-            request.0,
+            raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
             (&mut status_code as *mut u32).cast(),
@@ -529,7 +411,7 @@ fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, 
             let mut loc_buf = vec![0u16; 2048];
             let mut loc_bytes = (loc_buf.len() * 2) as u32;
             if WinHttpQueryHeaders(
-                request.0,
+                raw,
                 WINHTTP_QUERY_LOCATION,
                 std::ptr::null(),
                 loc_buf.as_mut_ptr().cast(),
@@ -546,7 +428,7 @@ fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, 
         let mut body = Vec::new();
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(request.0, &mut avail) == 0 || avail == 0 {
+            if WinHttpQueryDataAvailable(raw, &mut avail) == 0 || avail == 0 {
                 break;
             }
             let remaining = max_bytes.saturating_sub(body.len());
@@ -556,12 +438,7 @@ fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, 
             let to_read = (avail as usize).min(remaining).min(16_384);
             let mut chunk = vec![0u8; to_read];
             let mut read: u32 = 0;
-            if WinHttpReadData(
-                request.0,
-                chunk.as_mut_ptr().cast(),
-                to_read as u32,
-                &mut read,
-            ) == 0
+            if WinHttpReadData(raw, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0
                 || read == 0
             {
                 break;
@@ -578,13 +455,19 @@ fn http_get_single(_url: &Url, _max_bytes: usize) -> Result<(u32, Option<String>
     Err("Direct favicon fetch is only implemented on Windows.".to_string())
 }
 
-fn http_get_following_safe_redirects(start_url: &Url, max_bytes: usize) -> Result<Vec<u8>, String> {
+type HttpResponse = (u32, Option<String>, Vec<u8>);
+
+fn http_get_following_safe_redirects(
+    start_url: &Url,
+    max_bytes: usize,
+    mut get: impl FnMut(&Url, usize) -> Result<HttpResponse, String>,
+) -> Result<(Url, Vec<u8>), String> {
     let mut current = start_url.clone();
     for _ in 0..4 {
         validate_public_url(&current)?;
-        let (status, location, body) = http_get_single(&current, max_bytes)?;
+        let (status, location, body) = get(&current, max_bytes)?;
         if matches!(status, 200..=299) {
-            return Ok(body);
+            return Ok((current, body));
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = location else {
@@ -600,31 +483,38 @@ fn http_get_following_safe_redirects(start_url: &Url, max_bytes: usize) -> Resul
     Err("Too many redirects.".to_string())
 }
 
-pub fn fetch_favicon_for_url(
-    config_dir: &Path,
-    site_url: &Url,
-    hint: &str,
-) -> Result<String, String> {
-    validate_public_url(site_url)?;
-
+fn favicon_candidates(site_url: &Url, page: Option<(Url, Vec<u8>)>) -> Vec<Url> {
     let mut candidates = Vec::new();
-    if let Ok(html_bytes) = http_get_following_safe_redirects(site_url, MAX_HTML_BYTES) {
+    if let Some((final_url, html_bytes)) = page {
         let html = String::from_utf8_lossy(&html_bytes);
-        candidates.extend(extract_favicon_urls(site_url, &html));
-    }
-
-    if let Ok(root_favicon) = site_url.join("/favicon.ico") {
-        if !candidates.iter().any(|u| u.as_str() == root_favicon.as_str()) {
-            candidates.push(root_favicon);
+        candidates.extend(extract_favicon_urls(&final_url, &html));
+        if let Ok(root_favicon) = final_url.join("/favicon.ico") {
+            if !candidates.contains(&root_favicon) {
+                candidates.push(root_favicon);
+            }
         }
     }
 
-    for candidate in candidates.into_iter().take(6) {
-        let Ok(bytes) = http_get_following_safe_redirects(&candidate, MAX_FETCH_ICON_BYTES) else {
+    if let Ok(root_favicon) = site_url.join("/favicon.ico") {
+        if !candidates.contains(&root_favicon) {
+            candidates.push(root_favicon);
+        }
+    }
+    candidates
+}
+
+pub fn fetch_favicon_for_url(site_url: &Url) -> Result<(Vec<u8>, ImageFormat), String> {
+    validate_public_url(site_url)?;
+
+    let page = http_get_following_safe_redirects(site_url, MAX_HTML_BYTES, http_get_single).ok();
+    for candidate in favicon_candidates(site_url, page).into_iter().take(6) {
+        let Ok((_, bytes)) =
+            http_get_following_safe_redirects(&candidate, MAX_FETCH_ICON_BYTES, http_get_single)
+        else {
             continue;
         };
         if let Some(format) = detect_image_format(&bytes) {
-            return save_icon_bytes(config_dir, &bytes, format, hint);
+            return Ok((bytes, format));
         }
     }
 
@@ -721,6 +611,116 @@ mod tests {
         assert!(strs.contains(&"https://example.com/app/icons/32.png"));
         assert!(strs.contains(&"https://example.com/favicon.ico"));
         assert!(!strs.iter().any(|u| u.ends_with(".svg")));
+    }
+
+    #[test]
+    fn favicon_candidates_resolve_against_the_final_redirect_url() {
+        let start = Url::parse("https://1.1.1.1/start").unwrap();
+        let page = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |url, limit| {
+            assert_eq!(limit, MAX_HTML_BYTES);
+            match url.as_str() {
+                "https://1.1.1.1/start" => Ok((
+                    302,
+                    Some("https://8.8.8.8/locale/de/home".to_string()),
+                    Vec::new(),
+                )),
+                "https://8.8.8.8/locale/de/home" => Ok((
+                    200,
+                    None,
+                    b"<link rel='icon' href='assets/logo.png'>".to_vec(),
+                )),
+                other => panic!("Unexpected URL {other}"),
+            }
+        })
+        .unwrap();
+        let urls = favicon_candidates(&start, Some(page));
+        assert_eq!(
+            urls[0].as_str(),
+            "https://8.8.8.8/locale/de/assets/logo.png"
+        );
+        assert_eq!(urls[1].as_str(), "https://8.8.8.8/favicon.ico");
+        assert_eq!(urls[2].as_str(), "https://1.1.1.1/favicon.ico");
+    }
+
+    #[test]
+    fn redirect_guard_still_checks_the_destination_before_requesting_it() {
+        let start = Url::parse("https://1.1.1.1/start").unwrap();
+        let err = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |url, _| {
+            assert_eq!(url, &start);
+            Ok((
+                302,
+                Some("https://127.0.0.1/private".to_string()),
+                Vec::new(),
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("private or local network"));
+    }
+
+    #[test]
+    fn orphan_sweep_preserves_config_references_and_skips_links_and_directories() {
+        use crate::config::{default_config, save_config};
+        let dir = std::env::temp_dir().join(format!(
+            "arkesia-sweep-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let icons = dir.join(CUSTOM_ICONS_DIR);
+        let outside = dir.join("outside");
+        fs::create_dir_all(icons.join("nested")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        for file in [
+            icons.join("saved.png"),
+            icons.join("current.png"),
+            icons.join("orphan.png"),
+            icons.join("nested/untouched.png"),
+            outside.join("untouched.png"),
+        ] {
+            fs::write(file, b"test").unwrap();
+        }
+        directory_link(&icons.join("link"), &outside);
+        let mut cfg = default_config();
+        cfg.apps[0].icon = if cfg!(windows) {
+            "custom-icons/SAVED.png".to_string()
+        } else {
+            "custom-icons/saved.png".to_string()
+        };
+        // Without a readable saved config the sweep has no authoritative references.
+        sweep_orphan_icons(&dir, &cfg.apps);
+        assert!(icons.join("orphan.png").is_file());
+        save_config(&dir, &cfg);
+        cfg.apps[0].icon = "custom-icons/current.png".to_string();
+
+        sweep_orphan_icons(&dir, &cfg.apps);
+        assert!(!icons.join("orphan.png").exists());
+        assert!(icons.join("saved.png").is_file());
+        assert!(icons.join("current.png").is_file());
+        assert!(icons.join("nested/untouched.png").is_file());
+        assert!(icons.join("link").exists());
+        assert!(outside.join("untouched.png").is_file());
+
+        fs::rename(&icons, dir.join("old-icons")).unwrap();
+        directory_link(&icons, &outside);
+        sweep_orphan_icons(&dir, &cfg.apps);
+        assert!(outside.join("untouched.png").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn directory_link(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     #[test]

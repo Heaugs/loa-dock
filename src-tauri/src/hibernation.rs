@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, AppConfigEntry, WindowBounds};
+use crate::{
+    config::{AppConfig, AppConfigEntry, WindowBounds},
+    AppBranding, ChromeRecovery,
+};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -13,14 +16,6 @@ pub struct StartupTabSpec {
     pub id: String,
     pub url: String,
     pub visible: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AppInfo {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-    pub icon: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -112,10 +107,11 @@ pub fn classify_window_resize(
 }
 
 pub struct AppState {
-    pub app_name: &'static str,
+    pub branding: AppBranding,
     pub config: AppConfig,
     pub config_dir: PathBuf,
     pub editor_open: bool,
+    pub editor_generation: u64,
     pub editor_target_id: Option<String>,
     pub active_id: String,
     pub next_gen: u64,
@@ -123,7 +119,7 @@ pub struct AppState {
     pub shutting_down: bool,
     pub quitting: bool,
     pub window_bounds: Option<WindowBounds>,
-    pub chrome_recovery_attempts: HashMap<String, u8>,
+    pub chrome_recovery: HashMap<&'static str, ChromeRecovery>,
     pub pending_restore_actions: Vec<PostRestoreAction>,
     // app_id -> active WebView label (only present while awake)
     pub live_labels: HashMap<String, String>,
@@ -144,6 +140,7 @@ pub struct AppState {
 pub struct SharedState {
     pub inner: Mutex<AppState>,
     pub hibernate_cvar: Condvar,
+    pub icon_io: Mutex<()>,
 }
 
 pub fn lock_state(shared: &SharedState) -> MutexGuard<'_, AppState> {
@@ -400,10 +397,11 @@ mod tests {
         let config = default_config();
         let keep_alive_ids = keep_alive_ids_from_apps(&config.apps);
         AppState {
-            app_name: "Arkesia",
+            branding: crate::ARKESIA_BRANDING,
             config,
             config_dir: PathBuf::new(),
             editor_open: false,
+            editor_generation: 0,
             editor_target_id: None,
             active_id: active_id.to_string(),
             next_gen: 3,
@@ -411,7 +409,7 @@ mod tests {
             shutting_down: false,
             quitting: false,
             window_bounds: None,
-            chrome_recovery_attempts: HashMap::new(),
+            chrome_recovery: HashMap::new(),
             pending_restore_actions: Vec::new(),
             live_labels: HashMap::new(),
             inactive_since: HashMap::new(),
@@ -598,6 +596,7 @@ mod tests {
         let shared = Arc::new(SharedState {
             inner: Mutex::new(make_test_state("lostark-bible")),
             hibernate_cvar: Condvar::new(),
+            icon_io: Mutex::new(()),
         });
 
         let cloned = shared.clone();

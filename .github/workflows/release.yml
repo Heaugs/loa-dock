@@ -31,8 +31,10 @@ jobs:
       - name: Verify frontend JavaScript
         shell: pwsh
         run: |
-          node --check dist/sidebar.js
-          node --check dist/editor.js
+          foreach ($script in Get-ChildItem dist -Filter *.js -File) {
+            node --check $script.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Run tests and Clippy
         shell: pwsh

@@ -1,3 +1,4 @@
+use crate::AppBranding;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -240,7 +241,8 @@ pub fn is_current_exe_dir_writable() -> bool {
     }
 }
 
-pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
+pub fn check_latest_release(branding: AppBranding) -> Result<UpdateCheckResult, String> {
+    ensure_updates_enabled(branding)?;
     let api_url =
         Url::parse(LATEST_RELEASE_API_URL).map_err(|_| "Invalid GitHub API URL.".to_string())?;
     let body = fetch_github_bytes(&api_url, MAX_API_BYTES, true)?;
@@ -248,7 +250,11 @@ pub fn check_latest_release() -> Result<UpdateCheckResult, String> {
     parse_latest_release_json(APP_VERSION, &body, writable)
 }
 
-pub fn download_and_verify_update(info: &UpdateCheckResult) -> Result<PathBuf, String> {
+pub fn download_and_verify_update(
+    branding: AppBranding,
+    info: &UpdateCheckResult,
+) -> Result<PathBuf, String> {
+    ensure_updates_enabled(branding)?;
     let dl_str = info
         .download_url
         .as_deref()
@@ -296,7 +302,8 @@ pub fn download_and_verify_update(info: &UpdateCheckResult) -> Result<PathBuf, S
     Ok(staged_path)
 }
 
-pub fn spawn_staged_updater(staged_path: &Path) -> Result<(), String> {
+pub fn spawn_staged_updater(branding: AppBranding, staged_path: &Path) -> Result<(), String> {
+    ensure_updates_enabled(branding)?;
     let current_exe = std::env::current_exe()
         .map_err(|_| "Could not locate the running executable.".to_string())?;
     let pid = std::process::id().to_string();
@@ -340,10 +347,21 @@ fn is_valid_same_dir_path(self_exe: &Path, candidate: &Path, expected_suffix: &s
         .unwrap_or(false)
 }
 
+fn ensure_updates_enabled(branding: AppBranding) -> Result<(), String> {
+    if branding.updates_enabled {
+        Ok(())
+    } else {
+        Err(format!("Self-update is disabled for {}.", branding.name))
+    }
+}
+
 /// Runs early at process startup (before single-instance lock or Tauri init).
 /// Returns `true` if this invocation was `--apply-update` and should exit immediately.
-pub fn handle_update_cli_args() -> bool {
-    let args: Vec<OsString> = std::env::args_os().collect();
+pub fn handle_update_cli_args(branding: AppBranding, args: impl Iterator<Item = OsString>) -> bool {
+    if ensure_updates_enabled(branding).is_err() {
+        return false;
+    }
+    let args: Vec<OsString> = args.collect();
     if args.len() >= 4 && args[1] == "--apply-update" {
         let parent_pid = args[2].to_string_lossy().parse::<u32>().ok();
         let target = PathBuf::from(&args[3]);
@@ -544,196 +562,47 @@ fn fetch_github_bytes(
     max_bytes: usize,
     is_json_api: bool,
 ) -> Result<Vec<u8>, String> {
-    type HInternet = *mut std::ffi::c_void;
-
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-    const WINHTTP_QUERY_LOCATION: u32 = 33;
-    const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
-
-    #[link(name = "winhttp")]
-    extern "system" {
-        fn WinHttpOpen(
-            psz_agent_w: *const u16,
-            dw_access_type: u32,
-            psz_proxy_w: *const u16,
-            psz_proxy_bypass_w: *const u16,
-            dw_flags: u32,
-        ) -> HInternet;
-        fn WinHttpSetTimeouts(
-            h_internet: HInternet,
-            n_resolve_timeout: i32,
-            n_connect_timeout: i32,
-            n_send_timeout: i32,
-            n_receive_timeout: i32,
-        ) -> i32;
-        fn WinHttpConnect(
-            h_session: HInternet,
-            pswz_server_name: *const u16,
-            n_server_port: u16,
-            dw_reserved: u32,
-        ) -> HInternet;
-        fn WinHttpOpenRequest(
-            h_connect: HInternet,
-            pwsz_verb: *const u16,
-            pwsz_object_name: *const u16,
-            pwsz_version: *const u16,
-            pwsz_referrer: *const u16,
-            ppwsz_accept_types: *const *const u16,
-            dw_flags: u32,
-        ) -> HInternet;
-        fn WinHttpSetOption(
-            h_internet: HInternet,
-            dw_option: u32,
-            lp_buffer: *const std::ffi::c_void,
-            dw_buffer_length: u32,
-        ) -> i32;
-        fn WinHttpAddRequestHeaders(
-            h_request: HInternet,
-            lpsz_headers: *const u16,
-            dw_headers_length: u32,
-            dw_modifiers: u32,
-        ) -> i32;
-        fn WinHttpSendRequest(
-            h_request: HInternet,
-            lpsz_headers: *const u16,
-            dw_headers_length: u32,
-            lp_optional: *mut std::ffi::c_void,
-            dw_optional_length: u32,
-            dw_total_length: u32,
-            dw_context: usize,
-        ) -> i32;
-        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut std::ffi::c_void) -> i32;
-        fn WinHttpQueryHeaders(
-            h_request: HInternet,
-            dw_info_level: u32,
-            pwsz_name: *const u16,
-            lp_buffer: *mut std::ffi::c_void,
-            lpdw_buffer_length: *mut u32,
-            lpdw_index: *mut u32,
-        ) -> i32;
-        fn WinHttpQueryDataAvailable(h_request: HInternet, lpdw_number_of_bytes: *mut u32) -> i32;
-        fn WinHttpReadData(
-            h_request: HInternet,
-            lp_buffer: *mut std::ffi::c_void,
-            dw_number_of_bytes_to_read: u32,
-            lpdw_number_of_bytes_read: *mut u32,
-        ) -> i32;
-        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
-    }
-
-    struct HandleGuard(HInternet);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    use crate::platform::{to_wide_null, winhttp::*};
 
     let mut current_url = start_url.clone();
-    let user_agent = to_wide(&format!("LOA-Dock/{APP_VERSION}"));
-    let session = unsafe {
-        WinHttpOpen(
-            user_agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        )
-    };
-    if session.is_null() {
-        return Err("Failed to initialize Windows HTTP client.".to_string());
-    }
-    let _session_guard = HandleGuard(session);
-    unsafe {
-        let _ = WinHttpSetTimeouts(session, 5_000, 10_000, 10_000, 30_000);
-    }
+    let session = Handle::open(
+        &format!("LOA-Dock/{APP_VERSION}"),
+        [5_000, 10_000, 10_000, 30_000],
+    )?;
 
     for _hop in 0..=MAX_REDIRECTS {
         if !is_allowed_github_url(&current_url) {
             return Err("Blocked redirect to untrusted host.".to_string());
         }
 
-        let host = current_url
+        let (_connect, request) = session.get(&current_url)?;
+        let raw = request.raw();
+        let is_api_host = current_url
             .host_str()
-            .ok_or_else(|| "Missing host in URL.".to_string())?;
-        let port = current_url.port_or_known_default().unwrap_or(443);
-        let mut path_and_query = current_url.path().to_string();
-        if path_and_query.is_empty() {
-            path_and_query.push('/');
-        }
-        if let Some(q) = current_url.query() {
-            path_and_query.push('?');
-            path_and_query.push_str(q);
-        }
-
-        let host_w = to_wide(host);
-        let connect = unsafe { WinHttpConnect(session, host_w.as_ptr(), port, 0) };
-        if connect.is_null() {
-            return Err("Could not connect to GitHub.".to_string());
-        }
-        let _connect_guard = HandleGuard(connect);
-
-        let verb_w = to_wide("GET");
-        let path_w = to_wide(&path_and_query);
-        let request = unsafe {
-            WinHttpOpenRequest(
-                connect,
-                verb_w.as_ptr(),
-                path_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        };
-        if request.is_null() {
-            return Err("Failed to open GitHub HTTP request.".to_string());
-        }
-        let _request_guard = HandleGuard(request);
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.github.com"));
 
         unsafe {
-            let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            let _ = WinHttpSetOption(
-                request,
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                (&never as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let headers = if is_json_api && host.eq_ignore_ascii_case("api.github.com") {
-                to_wide("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n")
+            let headers = if is_json_api && is_api_host {
+                to_wide_null(
+                    "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
+                )
             } else {
-                to_wide("Accept: application/octet-stream\r\n")
+                to_wide_null("Accept: application/octet-stream\r\n")
             };
-            let _ = WinHttpAddRequestHeaders(
-                request,
-                headers.as_ptr(),
-                u32::MAX,
-                WINHTTP_ADDREQ_FLAG_ADD,
-            );
+            let _ =
+                WinHttpAddRequestHeaders(raw, headers.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD);
 
-            if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
+            if WinHttpSendRequest(raw, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
                 return Err("Could not reach GitHub (check your internet connection).".to_string());
             }
-            if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+            if WinHttpReceiveResponse(raw, std::ptr::null_mut()) == 0 {
                 return Err("No response received from GitHub.".to_string());
             }
 
             let mut status: u32 = 0;
             let mut status_len = std::mem::size_of::<u32>() as u32;
             let _ = WinHttpQueryHeaders(
-                request,
+                raw,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 std::ptr::null(),
                 (&mut status as *mut u32).cast(),
@@ -745,7 +614,7 @@ fn fetch_github_bytes(
                 let mut loc_buf = vec![0u16; 2048];
                 let mut loc_bytes = (loc_buf.len() * 2) as u32;
                 if WinHttpQueryHeaders(
-                    request,
+                    raw,
                     WINHTTP_QUERY_LOCATION,
                     std::ptr::null(),
                     loc_buf.as_mut_ptr().cast(),
@@ -771,7 +640,7 @@ fn fetch_github_bytes(
             let mut out = Vec::new();
             loop {
                 let mut avail: u32 = 0;
-                if WinHttpQueryDataAvailable(request, &mut avail) == 0 {
+                if WinHttpQueryDataAvailable(raw, &mut avail) == 0 {
                     return Err("Connection dropped while downloading from GitHub.".to_string());
                 }
                 if avail == 0 {
@@ -784,13 +653,7 @@ fn fetch_github_bytes(
                 let to_read = (avail as usize).min(remaining).min(65_536);
                 let mut chunk = vec![0u8; to_read];
                 let mut read: u32 = 0;
-                if WinHttpReadData(
-                    request,
-                    chunk.as_mut_ptr().cast(),
-                    to_read as u32,
-                    &mut read,
-                ) == 0
-                {
+                if WinHttpReadData(raw, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
                     return Err("Failed while reading response from GitHub.".to_string());
                 }
                 if read == 0 {
@@ -817,6 +680,29 @@ fn fetch_github_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arkesia_rejects_update_checks_and_downloads_before_io() {
+        use crate::{ARKESIA_BRANDING, LOA_DOCK_BRANDING};
+
+        let disabled = "Self-update is disabled for Arkesia.";
+        assert_eq!(
+            check_latest_release(ARKESIA_BRANDING).unwrap_err(),
+            disabled
+        );
+        let info = parse_latest_release_json("1.0.0", br#"{"tag_name":"v1.0.0"}"#, true).unwrap();
+        assert_eq!(
+            download_and_verify_update(ARKESIA_BRANDING, &info).unwrap_err(),
+            disabled
+        );
+        assert_eq!(
+            spawn_staged_updater(ARKESIA_BRANDING, Path::new("unused")).unwrap_err(),
+            disabled
+        );
+        let args = std::iter::from_fn(|| panic!("Disabled updater must ignore CLI arguments"));
+        assert!(!handle_update_cli_args(ARKESIA_BRANDING, args));
+        assert!(ensure_updates_enabled(LOA_DOCK_BRANDING).is_ok());
+    }
 
     #[test]
     fn semver_parsing_and_comparison_handles_v_prefix_and_ordering() {

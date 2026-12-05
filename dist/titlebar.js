@@ -6,24 +6,6 @@ const listen = window.__TAURI__.event.listen;
 let appName = "";
 let rail = null;
 
-function initials(name) {
-  return name
-    .trim()
-    .split(/\s+/)
-    .map((w) => w[0] || "")
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
-}
-
-function resolveIconUrl(path) {
-  if (typeof path !== "string" || !path) return null;
-  if (/^icons\/[a-zA-Z0-9._-]+$/.test(path)) return path;
-  const match = path.match(/^custom-icons\/([a-zA-Z0-9._-]+)$/);
-  if (match) return `http://appicon.localhost/${match[1]}`;
-  return null;
-}
-
 let renderedIconKey = null;
 
 function render() {
@@ -73,6 +55,10 @@ function setMaximized(maximized) {
   btn.setAttribute("aria-label", label);
 }
 
+function setFocused(focused) {
+  document.body.classList.toggle("blurred", !focused);
+}
+
 function setupDragRegion() {
   const region = document.getElementById("titlebar");
   region.addEventListener("mousedown", (e) => {
@@ -101,6 +87,7 @@ async function init() {
     invoke("titlebar_action", { action: "close" });
   });
 
+  let focusReceived = false;
   await Promise.all([
     listen("rail-state-changed", (event) => {
       rail = event.payload;
@@ -112,6 +99,10 @@ async function init() {
         render();
       }
     }),
+    listen("titlebar-focused", (event) => {
+      focusReceived = true;
+      setFocused(event.payload === true);
+    }),
     listen("titlebar-maximized", (event) => {
       setMaximized(event.payload === true);
     }),
@@ -122,6 +113,7 @@ async function init() {
     appName = state.appName || "";
     rail = state.rail;
     setMaximized(state.maximized);
+    if (!focusReceived) setFocused(state.focused);
     render();
   }
 }
