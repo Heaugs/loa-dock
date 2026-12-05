@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <title>Title bar</title>
   <link rel="stylesheet" href="titlebar.css" />
+  <script src="chrome-utils.js" defer></script>
   <script src="titlebar.js" defer></script>
 </head>
 <body>
@@ -15,9 +16,20 @@
         <span class="title-sep" id="title-sep" aria-hidden="true">—</span>
         <span class="title-app" id="title-app"></span>
       </span>
+      <button type="button" class="chip" id="copy-url-btn" aria-label="Copy active app URL" hidden>Copy URL</button>
     </div>
 
+    <button type="button" class="chip power-pill" id="power-pill"
+      title="Click to sleep all inactive tabs" disabled>—</button>
+    <span class="visually-hidden" id="titlebar-feedback" role="status"></span>
+
     <div class="controls" role="group" aria-label="Window controls">
+      <button type="button" class="ctl ctl-pin" id="pin-btn" title="Pin on top (Ctrl+Shift+P)"
+        aria-label="Always on top" aria-pressed="false" aria-keyshortcuts="Control+Shift+P">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M5 2.5h6M6 2.5v4L4 9v1h8V9l-2-2.5v-4M8 10v4" />
+        </svg>
+      </button>
       <button type="button" class="ctl" id="min-btn" title="Minimize" aria-label="Minimize" tabindex="-1">
         <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
       </button>

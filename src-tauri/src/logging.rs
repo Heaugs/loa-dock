@@ -354,7 +354,7 @@ fn describe_win32_exception(code: u32) -> &'static str {
 }
 
 #[cfg(windows)]
-pub fn process_memory_summary() -> String {
+fn process_memory_mb() -> Option<(f64, f64)> {
     #[repr(C)]
     #[derive(Default)]
     struct ProcessMemoryCountersEx {
@@ -385,16 +385,30 @@ pub fn process_memory_summary() -> String {
         cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
         ..Default::default()
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0
-    };
-    if !ok {
-        return "memory=unavailable".to_string();
-    }
+    let ok =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 };
+    const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    ok.then_some((
+        counters.working_set_size as f64 / BYTES_PER_MB,
+        counters.private_usage as f64 / BYTES_PER_MB,
+    ))
+}
 
-    let ws_mb = counters.working_set_size as f64 / (1024.0 * 1024.0);
-    let priv_mb = counters.private_usage as f64 / (1024.0 * 1024.0);
-    format!("working_set={ws_mb:.1}MB, private={priv_mb:.1}MB")
+#[cfg(not(windows))]
+fn process_memory_mb() -> Option<(f64, f64)> {
+    None
+}
+
+pub fn process_working_set_mb() -> Option<u64> {
+    process_memory_mb().map(|(working_set, _)| working_set.round() as u64)
+}
+
+#[cfg(windows)]
+pub fn process_memory_summary() -> String {
+    match process_memory_mb() {
+        Some((ws_mb, priv_mb)) => format!("working_set={ws_mb:.1}MB, private={priv_mb:.1}MB"),
+        None => "memory=unavailable".to_string(),
+    }
 }
 
 #[cfg(not(windows))]

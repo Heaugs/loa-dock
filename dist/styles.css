@@ -286,6 +286,10 @@ body {
   animation: spin 0.9s linear infinite;
 }
 
+.update-btn[hidden] {
+  display: none;
+}
+
 .update-btn {
   position: relative;
 }

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "app-editor",
   "description": "Minimal permissions scoped strictly to the local in-window Add/Edit Website modal overlay.",
-  "windows": ["main"],
+  "local": true,
   "webviews": ["app-editor"],
   "permissions": [
     "core:event:allow-listen",

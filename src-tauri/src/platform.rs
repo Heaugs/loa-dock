@@ -1,3 +1,8 @@
+#[cfg(windows)]
+use crate::{
+    config::{sanitize_zoom, ZoomStep, DEFAULT_ZOOM},
+    logging::log_warn,
+};
 use crate::{
     hibernation::{resolve_shortcut, ShortcutAction},
     security::is_safe_external_browser_url,
@@ -12,6 +17,7 @@ use tauri::{AppHandle, Url, Webview, Window};
 
 #[cfg(windows)]
 use webview2_com::{
+    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         ICoreWebView2ProcessFailedEventArgs2, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -26,11 +32,562 @@ use webview2_com::{
         COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     },
-    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler, ProcessFailedEventHandler,
-    TrySuspendCompletedHandler,
+    ProcessFailedEventHandler, TrySuspendCompletedHandler, ZoomFactorChangedEventHandler,
 };
 #[cfg(windows)]
 use windows_core::{Interface, BOOL};
+
+#[derive(Debug, PartialEq, Eq)]
+struct Hotkey {
+    modifiers: u32,
+    key: u32,
+}
+
+fn parse_hotkey(value: &str) -> Result<Option<Hotkey>, &'static str> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+
+    let value = value.to_ascii_uppercase();
+    let mut parts = value.split('+').map(str::trim);
+    let key = parts.next_back().unwrap_or_default();
+    let mut modifiers = 0;
+    for part in parts {
+        let flag = match part {
+            "ALT" => 0x0001,
+            "CTRL" => 0x0002,
+            "SHIFT" => 0x0004,
+            "WIN" => 0x0008,
+            _ => return Err("expected Ctrl, Alt, Shift or Win before the key"),
+        };
+        if modifiers & flag != 0 {
+            return Err("duplicate modifier");
+        }
+        modifiers |= flag;
+    }
+    if modifiers == 0 {
+        return Err("at least one modifier is required");
+    }
+
+    let key = match key.as_bytes() {
+        [key @ (b'A'..=b'Z' | b'0'..=b'9')] => u32::from(*key),
+        [b'F', key @ b'1'..=b'9'] => 0x70 + u32::from(*key - b'1'),
+        [b'F', b'1', key @ b'0'..=b'2'] => 0x79 + u32::from(*key - b'0'),
+        b"SPACE" => 0x20,
+        b"TAB" => 0x09,
+        b"`" | b"~" => 0xC0,
+        _ => return Err("unsupported key"),
+    };
+    Ok(Some(Hotkey { modifiers, key }))
+}
+
+pub fn validate_global_hotkey(value: Option<&str>) -> Result<Option<String>, &'static str> {
+    let value = value.unwrap_or_default().trim();
+    Ok(parse_hotkey(value)?.map(|_| value.to_owned()))
+}
+
+#[cfg(any(windows, test))]
+fn quote_startup_executable(path: &str) -> Result<String, &'static str> {
+    let invalid = "The executable path cannot be used for Windows startup.";
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(path) => match path.strip_prefix(r"UNC\") {
+            Some(unc) => format!(r"\\{unc}"),
+            None => path.to_owned(),
+        },
+        None => path.to_owned(),
+    };
+    let drive_path = matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    );
+    let unc_path = path.strip_prefix(r"\\").is_some_and(|unc| {
+        let mut parts = unc.splitn(3, '\\');
+        matches!(parts.next(), Some(server) if !matches!(server, "" | "." | "?"))
+            && parts.next().is_some_and(|share| !share.is_empty())
+            && parts.next().is_some_and(|file| !file.is_empty())
+    });
+    let body = if drive_path { &path[2..] } else { &path };
+    if !(drive_path || unc_path)
+        || path.ends_with('\\')
+        || body
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | ':' | '<' | '>' | '|' | '?' | '*' | '/'))
+        || body.split('\\').any(|part| part.ends_with(['.', ' ']))
+    {
+        return Err(invalid);
+    }
+    Ok(format!("\"{path}\""))
+}
+
+#[cfg(any(windows, test))]
+fn startup_command_matches(data: &[u16], command: &str) -> bool {
+    data.iter().copied().eq(command.encode_utf16().chain([0]))
+}
+
+#[cfg(windows)]
+pub mod startup_registry {
+    use super::{quote_startup_executable, startup_command_matches, to_wide_null};
+    use std::{ffi::c_void, io, mem::size_of_val, ptr::null_mut};
+
+    type Hkey = *mut c_void;
+    const HKCU: Hkey = 0x8000_0001_u32 as i32 as isize as Hkey;
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_MORE_DATA: i32 = 234;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: Hkey,
+            subkey: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: Hkey,
+            name: *const u16,
+            reserved: *mut u32,
+            kind: *mut u32,
+            data: *mut u8,
+            bytes: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: Hkey,
+            name: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            bytes: u32,
+        ) -> i32;
+        fn RegDeleteValueW(key: Hkey, name: *const u16) -> i32;
+        fn RegCloseKey(key: Hkey) -> i32;
+    }
+
+    struct RunKey(Hkey);
+
+    impl RunKey {
+        fn open(access: u32) -> io::Result<Option<Self>> {
+            let mut key = null_mut();
+            match unsafe {
+                RegOpenKeyExW(HKCU, to_wide_null(RUN_KEY).as_ptr(), 0, access, &mut key)
+            } {
+                0 => Ok(Some(Self(key))),
+                ERROR_FILE_NOT_FOUND => Ok(None),
+                error => Err(io::Error::from_raw_os_error(error)),
+            }
+        }
+    }
+
+    impl Drop for RunKey {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn current_command() -> io::Result<String> {
+        let path = std::env::current_exe()?;
+        path.to_str()
+            .ok_or("The executable path is not valid Unicode.")
+            .and_then(quote_startup_executable)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    pub fn is_enabled(brand: &str) -> io::Result<bool> {
+        let Some(key) = RunKey::open(KEY_QUERY_VALUE)? else {
+            return Ok(false);
+        };
+        let command = current_command()?;
+        let mut data = vec![0_u16; command.encode_utf16().count() + 1];
+        let mut bytes = size_of_val(data.as_slice()) as u32;
+        let mut kind = 0;
+        let name = to_wide_null(brand);
+        // The Run value can only confirm the command. Task Manager may retain a separate disablement.
+        match unsafe {
+            RegQueryValueExW(
+                key.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } {
+            0 => Ok(kind == REG_SZ
+                && bytes as usize == size_of_val(data.as_slice())
+                && startup_command_matches(&data, &command)),
+            ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA => Ok(false),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    }
+
+    pub fn set_enabled(brand: &str, enabled: bool) -> io::Result<()> {
+        let Some(key) = RunKey::open(KEY_SET_VALUE)? else {
+            return if enabled {
+                Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND))
+            } else {
+                Ok(())
+            };
+        };
+        let name = to_wide_null(brand);
+        let result = if enabled {
+            let command = to_wide_null(&current_command()?);
+            unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    command.as_ptr().cast(),
+                    size_of_val(command.as_slice()) as u32,
+                )
+            }
+        } else {
+            match unsafe { RegDeleteValueW(key.0, name.as_ptr()) } {
+                ERROR_FILE_NOT_FOUND => 0,
+                result => result,
+            }
+        };
+        match result {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_accepts_documented_keys_and_case_insensitive_modifiers() {
+        for (value, modifiers, key) in [
+            ("Ctrl+Shift+L", 0x06, 0x4C),
+            (" alt + cTrl + WIN + 0 ", 0x0B, 0x30),
+            ("Ctrl+9", 0x02, 0x39),
+            ("Win+F1", 0x08, 0x70),
+            ("Alt+F9", 0x01, 0x78),
+            ("Alt+F10", 0x01, 0x79),
+            ("Alt+F12", 0x01, 0x7B),
+            ("Shift+Space", 0x04, 0x20),
+            ("Ctrl+Tab", 0x02, 0x09),
+            ("Ctrl+`", 0x02, 0xC0),
+            ("Ctrl+Shift+~", 0x06, 0xC0),
+        ] {
+            assert_eq!(
+                parse_hotkey(value),
+                Ok(Some(Hotkey { modifiers, key })),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn hotkey_accepts_disabled_and_rejects_malformed_combinations() {
+        for disabled in ["", "   ", "none", " None "] {
+            assert_eq!(parse_hotkey(disabled), Ok(None));
+        }
+        for invalid in [
+            "A",
+            "F1",
+            "Ctrl",
+            "Ctrl+Shift",
+            "Ctrl+F0",
+            "Ctrl+F13",
+            "Ctrl+F01",
+            "Ctrl+Escape",
+            "Control+L",
+            "Ctrl+ctrl+L",
+            "Shift+Alt+shift+L",
+            "Ctrl+L+K",
+            "L+Ctrl",
+            "Ctrl+",
+            "+Ctrl+L",
+            "Ctrl++L",
+            "Ctrl+L+",
+            "Ctrl+Ł",
+            "Ctrl+None",
+        ] {
+            assert!(parse_hotkey(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn qa_hotkey_handles_all_four_modifiers_and_rejects_control_chars() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+Shift+Win+F12"),
+            Ok(Some(Hotkey {
+                modifiers: 0x0F,
+                key: 0x7B,
+            }))
+        );
+        for invalid in ["Ctrl+\0", "Ctrl+L\0", "Ctrl+ ", "\tCtrl+\n", "Win+Alt+Shift+Ctrl"] {
+            assert!(parse_hotkey(invalid).is_err(), "{invalid:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_command_tests {
+    use super::*;
+
+    #[test]
+    fn startup_command_quotes_paths_and_strips_verbatim_prefixes() {
+        for (path, clean) in [
+            (
+                r"C:\Program Files\LOA Dock\loa-dock.exe",
+                r"C:\Program Files\LOA Dock\loa-dock.exe",
+            ),
+            (r"\\?\D:\Tools\Arkesia.exe", r"D:\Tools\Arkesia.exe"),
+            (
+                r"\\?\UNC\server\shared apps\Arkesia.exe",
+                r"\\server\shared apps\Arkesia.exe",
+            ),
+            (
+                r"\\server\shared apps\LOA Dock.exe",
+                r"\\server\shared apps\LOA Dock.exe",
+            ),
+        ] {
+            assert_eq!(
+                quote_startup_executable(path).unwrap(),
+                format!("\"{clean}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn startup_command_rejects_unsafe_paths() {
+        for path in [
+            "",
+            " ",
+            r"\\?\",
+            r"arkesia.exe",
+            r"C:arkesia.exe",
+            r"C:\",
+            r"\\.\pipe\arkesia.exe",
+            r"\\server\share",
+            r#"C:\a"b.exe"#,
+            "C:\\a\0b.exe",
+            "C:\\a\nb.exe",
+            "C:\\a\rb.exe",
+            "C:\\a\tb.exe",
+            "C:\\a\u{007f}b.exe",
+            r"C:\a?.exe",
+            r"C:\a.exe:stream",
+            r"C:\a.exe ",
+        ] {
+            assert!(quote_startup_executable(path).is_err(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn startup_command_matches_only_the_quoted_executable() {
+        let path = r"C:\Program Files\LOA Dock\loa-dock.exe";
+        let command = quote_startup_executable(path).unwrap();
+        let valid: Vec<u16> = command.encode_utf16().chain([0]).collect();
+        assert!(startup_command_matches(&valid, &command));
+        assert!(!startup_command_matches(
+            &valid[..valid.len() - 1],
+            &command
+        ));
+        for other in [
+            path.to_owned(),
+            format!("{command} --argument"),
+            command.replace("loa-dock.exe", "arkesia.exe"),
+            format!("{command}\0extra"),
+        ] {
+            let data: Vec<u16> = other.encode_utf16().chain([0]).collect();
+            assert!(!startup_command_matches(&data, &command), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn qa_startup_command_rejects_device_namespaces_slashes_and_extra_nuls() {
+        for unsafe_path in [
+            r"\\?\GlobalRoot\Device\HarddiskVolume1\loa-dock.exe",
+            r"\\.\PhysicalDrive0",
+            r"\\?\CON",
+            "C:/Program Files/LOA Dock/loa-dock.exe",
+            r"C:\Program Files\LOA Dock\loa-dock.exe.",
+            r#"\\server\share\a"b.exe"#,
+        ] {
+            assert!(quote_startup_executable(unsafe_path).is_err(), "{unsafe_path:?}");
+        }
+
+        let command = quote_startup_executable(r"C:\Tools\loa-dock.exe").unwrap();
+        let double_nul: Vec<u16> = command.encode_utf16().chain([0, 0]).collect();
+        assert!(!startup_command_matches(&double_nul, &command));
+    }
+}
+
+#[cfg(windows)]
+mod global_hotkey {
+    use super::parse_hotkey;
+    use std::{
+        ffi::c_void,
+        io,
+        ptr::{null, null_mut},
+        sync::mpsc,
+        thread::{self, JoinHandle},
+    };
+    use tauri::AppHandle;
+
+    type Hwnd = *mut c_void;
+    const HWND_MESSAGE: Hwnd = -3isize as Hwnd;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const WM_HOTKEY: u32 = 0x0312;
+    const WM_QUIT: u32 = 0x0012;
+    const HOTKEY_ID: i32 = 1;
+    const ERROR_HOTKEY_ALREADY_REGISTERED: i32 = 1409;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Message {
+        window: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        point: [i32; 2],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn RegisterHotKey(window: Hwnd, id: i32, modifiers: u32, key: u32) -> i32;
+        fn UnregisterHotKey(window: Hwnd, id: i32) -> i32;
+        fn GetMessageW(message: *mut Message, window: Hwnd, min: u32, max: u32) -> i32;
+        fn PostThreadMessageW(id: u32, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn DestroyWindow(window: Hwnd) -> i32;
+    }
+
+    pub struct GlobalHotkey {
+        thread_id: u32,
+        thread: JoinHandle<()>,
+    }
+
+    impl GlobalHotkey {
+        pub fn start(
+            app: AppHandle,
+            value: Option<&str>,
+            on_hotkey: fn(&AppHandle),
+        ) -> Result<Option<Self>, String> {
+            let Some(hotkey) = parse_hotkey(value.unwrap_or_default())
+                .map_err(|error| format!("Invalid global hotkey: {error}."))?
+            else {
+                return Ok(None);
+            };
+            let (ready_tx, ready) = mpsc::channel();
+            let thread = thread::Builder::new()
+                .name("global-hotkey".into())
+                .spawn(move || unsafe {
+                    let class = super::to_wide_null("STATIC");
+                    let window = CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                    );
+                    if window.is_null() {
+                        let _ = ready_tx.send(Err(format!(
+                            "Could not create global hotkey window: {}",
+                            io::Error::last_os_error()
+                        )));
+                        return;
+                    }
+                    if RegisterHotKey(
+                        window,
+                        HOTKEY_ID,
+                        hotkey.modifiers | MOD_NOREPEAT,
+                        hotkey.key,
+                    ) == 0
+                    {
+                        let error = io::Error::last_os_error();
+                        let warning =
+                            if error.raw_os_error() == Some(ERROR_HOTKEY_ALREADY_REGISTERED) {
+                                "Global hotkey is already in use.".to_owned()
+                            } else {
+                                format!("Could not register global hotkey: {error}")
+                            };
+                        let _ = ready_tx.send(Err(warning));
+                    } else {
+                        if ready_tx.send(Ok(GetCurrentThreadId())).is_ok() {
+                            let mut message = Message::default();
+                            while GetMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY) > 0 {
+                                if message.window == window && message.wparam == HOTKEY_ID as usize
+                                {
+                                    // Keep UI dispatch off this thread so it can always be joined.
+                                    let app = app.clone();
+                                    tauri::async_runtime::spawn(async move { on_hotkey(&app) });
+                                }
+                            }
+                        }
+                        let _ = UnregisterHotKey(window, HOTKEY_ID);
+                    }
+                    let _ = DestroyWindow(window);
+                })
+                .map_err(|error| format!("Could not start global hotkey thread: {error}"))?;
+            match ready
+                .recv()
+                .map_err(|error| format!("Global hotkey thread exited: {error}"))
+                .and_then(|result| result)
+            {
+                Ok(thread_id) => Ok(Some(Self { thread_id, thread })),
+                Err(error) => {
+                    let _ = thread.join();
+                    Err(error)
+                }
+            }
+        }
+
+        pub fn stop(self) -> Result<(), (Self, io::Error)> {
+            // Creating the message-only window guarantees the queue exists before this post.
+            if !self.thread.is_finished()
+                && unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } == 0
+            {
+                let error = io::Error::last_os_error();
+                if !self.thread.is_finished() {
+                    return Err((self, error));
+                }
+            }
+            let _ = self.thread.join();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use global_hotkey::GlobalHotkey;
 
 #[derive(Clone, Copy)]
 pub enum NavAction {
@@ -40,8 +597,192 @@ pub enum NavAction {
 }
 
 #[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+pub(crate) mod winhttp {
+    use super::to_wide_null;
+    use std::{ffi::c_void, ptr::null};
+    use tauri::Url;
+
+    type HInternet = *mut c_void;
+
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+    pub(crate) const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    pub(crate) const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    pub(crate) const WINHTTP_QUERY_LOCATION: u32 = 33;
+    pub(crate) const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *const c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+        pub(crate) fn WinHttpAddRequestHeaders(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            dw_modifiers: u32,
+        ) -> i32;
+        pub(crate) fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *mut c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        pub(crate) fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void)
+            -> i32;
+        pub(crate) fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        pub(crate) fn WinHttpQueryDataAvailable(
+            h_request: HInternet,
+            lpdw_number_of_bytes: *mut u32,
+        ) -> i32;
+        pub(crate) fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    pub(crate) struct Handle(HInternet);
+
+    impl Handle {
+        pub(crate) fn raw(&self) -> HInternet {
+            self.0
+        }
+
+        pub(crate) fn open(
+            user_agent: &str,
+            [resolve, connect, send, receive]: [i32; 4],
+        ) -> Result<Self, String> {
+            let user_agent = to_wide_null(user_agent);
+            let session = Self(unsafe {
+                WinHttpOpen(
+                    user_agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    0,
+                )
+            });
+            if session.0.is_null() {
+                return Err("Could not open HTTP session.".to_string());
+            }
+            if unsafe { WinHttpSetTimeouts(session.0, resolve, connect, send, receive) } == 0 {
+                return Err("Could not set HTTP timeouts.".to_string());
+            }
+            Ok(session)
+        }
+
+        pub(crate) fn get(&self, url: &Url) -> Result<(Self, Self), String> {
+            let host = to_wide_null(url.host_str().ok_or("Missing host in URL.")?);
+            let port = url.port_or_known_default().unwrap_or(443);
+            let connect = Self(unsafe { WinHttpConnect(self.0, host.as_ptr(), port, 0) });
+            if connect.0.is_null() {
+                return Err("Could not connect to host.".to_string());
+            }
+
+            let mut path = url.path().to_string();
+            if path.is_empty() {
+                path.push('/');
+            }
+            if let Some(query) = url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            let path = to_wide_null(&path);
+            let verb = to_wide_null("GET");
+            let flags = if url.scheme() == "https" {
+                WINHTTP_FLAG_SECURE
+            } else {
+                0
+            };
+            let request = Self(unsafe {
+                WinHttpOpenRequest(
+                    connect.0,
+                    verb.as_ptr(),
+                    path.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    flags,
+                )
+            });
+            if request.0.is_null() {
+                return Err("Could not create HTTP request.".to_string());
+            }
+            let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if unsafe {
+                WinHttpSetOption(
+                    request.0,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    (&never as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            } == 0
+            {
+                return Err("Could not disable automatic HTTP redirects.".to_string());
+            }
+            Ok((connect, request))
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -444,7 +1185,14 @@ pub fn open_folder_in_file_manager(dir: &Path) {
 }
 
 #[cfg(windows)]
-pub fn copy_text_to_clipboard(text: &str) -> bool {
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+pub fn copy_text_to_clipboard(window: &Window, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -459,36 +1207,35 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalAlloc(uflags: u32, dwbytes: usize) -> *mut std::ffi::c_void;
-        fn GlobalLock(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn GlobalUnlock(hmem: *mut std::ffi::c_void) -> i32;
         fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
 
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    if text.contains('\0') {
+        return false;
+    }
     let wide = to_wide_null(text);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return false;
-        }
-        if EmptyClipboard() == 0 {
-            let _ = CloseClipboard();
-            return false;
-        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
         if hmem.is_null() {
-            let _ = CloseClipboard();
             return false;
         }
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
             let _ = GlobalFree(hmem);
-            let _ = CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
-        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if OpenClipboard(hwnd.0) == 0 {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
         if !ok {
             let _ = GlobalFree(hmem);
         }
@@ -498,7 +1245,7 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn copy_text_to_clipboard(_text: &str) -> bool {
+pub fn copy_text_to_clipboard(_window: &Window, _text: &str) -> bool {
     false
 }
 
@@ -521,6 +1268,251 @@ pub fn suspend_webview(wv: &Webview) {
 #[cfg(not(windows))]
 pub fn suspend_webview(wv: &Webview) {
     let _ = wv.hide();
+}
+
+#[cfg(any(windows, test))]
+const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn preview_length(logical_size: u64, capacity: usize) -> Option<usize> {
+    let len = usize::try_from(logical_size).ok()?;
+    ((5..=MAX_PREVIEW_BYTES).contains(&len) && len <= capacity).then_some(len)
+}
+
+#[cfg(any(windows, test))]
+fn is_jpeg_preview(bytes: &[u8]) -> bool {
+    preview_length(bytes.len() as u64, bytes.len()).is_some()
+        && bytes.starts_with(&[0xff, 0xd8, 0xff])
+        && bytes.ends_with(&[0xff, 0xd9])
+}
+
+#[cfg(windows)]
+mod webview_preview {
+    use super::{is_jpeg_preview, preview_length, GlobalLock, GlobalUnlock, Webview};
+    use std::{ffi::c_void, ptr::null_mut, slice};
+    use webview2_com::{
+        CapturePreviewCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+        },
+    };
+    use windows_core::{IUnknown, Interface, BOOL, HRESULT};
+
+    type HGlobal = *mut c_void;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(
+            global: HGlobal,
+            delete_on_release: BOOL,
+            stream: *mut *mut c_void,
+        ) -> HRESULT;
+        fn GetHGlobalFromStream(stream: *mut c_void, global: *mut HGlobal) -> HRESULT;
+    }
+
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn IStream_Size(stream: *mut c_void, size: *mut u64) -> HRESULT;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalSize(global: HGlobal) -> usize;
+    }
+
+    struct LockedGlobal(HGlobal);
+
+    impl Drop for LockedGlobal {
+        fn drop(&mut self) {
+            unsafe { GlobalUnlock(self.0) };
+        }
+    }
+
+    fn read_jpeg(stream: &IUnknown) -> Option<Vec<u8>> {
+        let mut global = null_mut();
+        let mut logical_size = 0;
+        unsafe {
+            IStream_Size(stream.as_raw(), &mut logical_size).ok().ok()?;
+            GetHGlobalFromStream(stream.as_raw(), &mut global)
+                .ok()
+                .ok()?;
+            let len = preview_length(logical_size, GlobalSize(global))?;
+            let ptr = GlobalLock(global).cast::<u8>();
+            if ptr.is_null() {
+                return None;
+            }
+            let _lock = LockedGlobal(global);
+            let bytes = slice::from_raw_parts(ptr, len);
+            is_jpeg_preview(bytes).then(|| bytes.to_vec())
+        }
+    }
+
+    struct Completion<F: FnOnce(Option<Vec<u8>>)>(Option<F>);
+
+    impl<F: FnOnce(Option<Vec<u8>>)> Drop for Completion<F> {
+        fn drop(&mut self) {
+            if let Some(on_complete) = self.0.take() {
+                on_complete(None);
+            }
+        }
+    }
+
+    pub fn capture_webview_preview(
+        wv: &Webview,
+        is_current: impl FnOnce() -> bool + Send + 'static,
+        on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+    ) {
+        let mut completion = Completion(Some(on_complete));
+        let _ = wv.with_webview(move |pw| unsafe {
+            let Ok(core) = pw.controller().CoreWebView2() else {
+                return;
+            };
+            let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
+                return;
+            };
+            let mut suspended = BOOL::default();
+            if core3.IsSuspended(&mut suspended).is_err() || suspended.as_bool() {
+                return;
+            }
+
+            let mut stream = null_mut();
+            if CreateStreamOnHGlobal(null_mut(), BOOL::from(true), &mut stream).is_err()
+                || stream.is_null()
+            {
+                return;
+            }
+            // The generated ABI accepts IStream directly; IUnknown owns its COM reference.
+            let stream = IUnknown::from_raw(stream);
+            let completed_stream = stream.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                let on_complete = completion.0.take().expect("capture completion called once");
+                let jpeg = result
+                    .ok()
+                    .filter(|()| is_current())
+                    .and_then(|()| read_jpeg(&completed_stream));
+                on_complete(jpeg);
+                Ok(())
+            }));
+            let _ = (core.vtable().CapturePreview)(
+                core.as_raw(),
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                stream.as_raw(),
+                handler.as_raw(),
+            );
+        });
+    }
+}
+
+#[cfg(windows)]
+pub use webview_preview::capture_webview_preview;
+
+#[cfg(not(windows))]
+pub fn capture_webview_preview(
+    _wv: &Webview,
+    _is_current: impl FnOnce() -> bool + Send + 'static,
+    on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+) {
+    on_complete(None);
+}
+
+#[cfg(windows)]
+pub fn post_webview_message(wv: &Webview, message: String) {
+    let message = to_wide_null(&message);
+    let _ = wv.with_webview(move |pw| unsafe {
+        if let Ok(core) = pw.controller().CoreWebView2() {
+            let _ = core.PostWebMessageAsJson(windows_core::PCWSTR(message.as_ptr()));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn post_webview_message(_wv: &Webview, _message: String) {}
+
+#[cfg(windows)]
+pub fn focus_visible_webview(
+    wv: &Webview,
+    on_focus: impl FnOnce(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    wv.with_webview(move |pw| unsafe {
+        let controller = pw.controller();
+        let mut parent = Default::default();
+        let mut visible = BOOL::default();
+        // Wry logs controller visibility/focus errors without returning them to Tauri.
+        let focused = controller.ParentWindow(&mut parent).is_ok()
+            && IsWindowVisible(parent.0) != 0
+            && controller.IsVisible(&mut visible).is_ok()
+            && visible.as_bool()
+            && controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                .is_ok();
+        on_focus(focused);
+    })
+}
+
+#[cfg(not(windows))]
+pub fn focus_visible_webview(
+    wv: &Webview,
+    on_focus: impl FnOnce(bool) + Send + 'static,
+) -> tauri::Result<()> {
+    on_focus(wv.set_focus().is_ok());
+    Ok(())
+}
+
+#[cfg(test)]
+mod webview_preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_length_respects_stream_size_and_allocation() {
+        let limit = MAX_PREVIEW_BYTES as u64;
+        assert_eq!(preview_length(0, MAX_PREVIEW_BYTES), None);
+        assert_eq!(preview_length(32, 31), None);
+        assert_eq!(preview_length(32, 64), Some(32));
+        assert_eq!(
+            preview_length(limit, MAX_PREVIEW_BYTES + 1),
+            Some(MAX_PREVIEW_BYTES)
+        );
+        assert_eq!(preview_length(limit + 1, MAX_PREVIEW_BYTES + 1), None);
+    }
+
+    #[test]
+    fn jpeg_preview_rejects_empty_malformed_and_oversized_buffers() {
+        // A 1×1 grayscale JPEG with a single zero block.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xc4, 0, 38]);
+        for table in [0, 0x10] {
+            jpeg.extend([table, 1]);
+            jpeg.extend([0; 16]);
+        }
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, 0x3f, 0xff, 0xd9]);
+        assert!(is_jpeg_preview(&jpeg));
+        assert!(!is_jpeg_preview(&[]));
+        assert!(!is_jpeg_preview(&[0xff, 0xd8, 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(&jpeg[1..]));
+        assert!(!is_jpeg_preview(&jpeg[..jpeg.len() - 1]));
+        jpeg.resize(MAX_PREVIEW_BYTES + 1, 0);
+        jpeg[MAX_PREVIEW_BYTES - 1..].copy_from_slice(&[0xff, 0xd9]);
+        assert!(!is_jpeg_preview(&jpeg));
+    }
+
+    #[test]
+    fn qa_preview_bounds_reject_u64_max_and_non_jpeg_magic() {
+        assert_eq!(preview_length(u64::MAX, usize::MAX), None);
+        assert_eq!(preview_length(4, 100), None);
+        assert_eq!(preview_length(5, 5), Some(5));
+        assert!(!is_jpeg_preview(&[0x89, b'P', b'N', b'G', 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(&[0xff, 0xd8, 0x00, 0xff, 0xd9]));
+        assert!(!is_jpeg_preview(b"<html>\xff\xd9"));
+    }
 }
 
 #[cfg(windows)]
@@ -611,11 +1603,12 @@ pub fn trim_process_working_set() {}
 pub fn attach_shortcut_hook<C, F>(
     app: &AppHandle,
     wv: &Webview,
+    is_content: bool,
     app_count_fn: C,
     on_shortcut: F,
 ) where
     C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
-    F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
+    F: Fn(&AppHandle, &str, ShortcutAction) + Send + Sync + 'static,
 {
     #[link(name = "user32")]
     extern "system" {
@@ -625,8 +1618,11 @@ pub fn attach_shortcut_hook<C, F>(
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
+    const VK_LWIN: i32 = 0x5B;
+    const VK_RWIN: i32 = 0x5C;
 
     let app_handle = app.clone();
+    let label = Arc::new(wv.label().to_owned());
     let count_cb = std::sync::Arc::new(app_count_fn);
     let callback = std::sync::Arc::new(on_shortcut);
     let _ = wv.with_webview(move |pw| unsafe {
@@ -651,14 +1647,38 @@ pub fn attach_shortcut_hook<C, F>(
             let ctrl = GetKeyState(VK_CONTROL) < 0;
             let alt = GetKeyState(VK_MENU) < 0;
             let shift = GetKeyState(VK_SHIFT) < 0;
-            let app_count = count_cb(&app_handle);
+            let win = GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0;
+            let action = if ctrl && shift && !alt && !win && vk == u32::from(b'P') {
+                let _ = args.SetHandled(true);
+                let mut status = Default::default();
+                if args.PhysicalKeyStatus(&mut status).is_ok() && status.WasKeyDown.as_bool() {
+                    return Ok(());
+                }
+                Some(ShortcutAction::ToggleAlwaysOnTop)
+            } else if label.as_str() == "app-editor" {
+                None
+            } else {
+                let zoom = if is_content && ctrl && !alt && !win {
+                    match (vk, shift) {
+                        (0xBB, _) | (0x6B, false) => Some(ZoomStep::In),
+                        (0xBD | 0x6D, false) => Some(ZoomStep::Out),
+                        (0x30 | 0x60, false) => Some(ZoomStep::Reset),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                zoom.map(ShortcutAction::Zoom)
+                    .or_else(|| resolve_shortcut(count_cb(&app_handle), vk, ctrl, alt, shift))
+            };
 
-            if let Some(action) = resolve_shortcut(app_count, vk, ctrl, alt, shift) {
+            if let Some(action) = action {
                 let _ = args.SetHandled(true);
                 let handle = app_handle.clone();
                 let cb = callback.clone();
+                let label = label.clone();
                 tauri::async_runtime::spawn(async move {
-                    cb(&handle, action);
+                    cb(&handle, &label, action);
                 });
             }
             Ok(())
@@ -672,11 +1692,82 @@ pub fn attach_shortcut_hook<C, F>(
 pub fn attach_shortcut_hook<C, F>(
     _app: &AppHandle,
     _wv: &Webview,
+    _is_content: bool,
     _app_count_fn: C,
     _on_shortcut: F,
 ) where
     C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
-    F: Fn(&AppHandle, ShortcutAction) + Send + Sync + 'static,
+    F: Fn(&AppHandle, &str, ShortcutAction) + Send + Sync + 'static,
+{
+}
+
+#[cfg(windows)]
+pub fn attach_zoom_hook<F>(app: &AppHandle, wv: &Webview, stored_factor: Option<f64>, on_zoom: F)
+where
+    F: Fn(&AppHandle, &str, f64) + Send + 'static,
+{
+    use tauri::Manager;
+
+    let app = app.clone();
+    let label = wv.label().to_owned();
+    let initial = stored_factor
+        .and_then(sanitize_zoom)
+        .unwrap_or(DEFAULT_ZOOM);
+    let _ = wv.with_webview(move |pw| unsafe {
+        let controller = pw.controller();
+        if let Err(error) = controller.SetZoomFactor(initial) {
+            log_warn(format!(
+                "Could not apply WebView2 zoom for '{label}': {error}"
+            ));
+        }
+
+        let log_label = label.clone();
+        let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+            let Some(controller) = sender else {
+                return Ok(());
+            };
+            let mut factor = DEFAULT_ZOOM;
+            controller.ZoomFactor(&mut factor)?;
+            if let Some(sanitized) = sanitize_zoom(factor) {
+                on_zoom(&app, &label, sanitized);
+            }
+            if !(0.50..=2.00).contains(&factor) {
+                let app = app.clone();
+                let label = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(wv) = app.get_webview(&label) {
+                        let _ = wv.with_webview(move |pw| {
+                            let controller = pw.controller();
+                            let mut current = DEFAULT_ZOOM;
+                            if controller.ZoomFactor(&mut current).is_ok()
+                                && !(0.50..=2.00).contains(&current)
+                            {
+                                let _ = controller
+                                    .SetZoomFactor(sanitize_zoom(current).unwrap_or(DEFAULT_ZOOM));
+                            }
+                        });
+                    }
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(error) = controller.add_ZoomFactorChanged(&handler, &mut token) {
+            log_warn(format!(
+                "Could not observe WebView2 zoom for '{log_label}': {error}"
+            ));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn attach_zoom_hook<F>(
+    _app: &AppHandle,
+    _wv: &Webview,
+    _stored_factor: Option<f64>,
+    _on_zoom: F,
+) where
+    F: Fn(&AppHandle, &str, f64) + Send + 'static,
 {
 }
 

@@ -1,4 +1,4 @@
-use crate::config::AppConfigEntry;
+use crate::{config::AppConfigEntry, AppBranding};
 use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -50,11 +50,12 @@ pub fn parse_tray_menu_id(apps: &[AppConfigEntry], raw: &str) -> Option<TrayActi
 
 pub fn build_tray_menu(
     app: &AppHandle,
-    app_name: &str,
+    branding: AppBranding,
     apps: &[AppConfigEntry],
     minimize_to_tray: bool,
     close_to_tray: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let app_name = branding.name;
     let mut menu_builder = MenuBuilder::new(app);
 
     let toggle_item = MenuItemBuilder::with_id(
@@ -104,39 +105,38 @@ pub fn build_tray_menu(
     )
     .build(app)?;
 
-    let updates_item = MenuItemBuilder::with_id(
-        format_tray_menu_id(&TrayAction::CheckForUpdates),
-        "Check for updates",
-    )
-    .build(app)?;
-
     let quit_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::Quit),
         format!("Quit {app_name}"),
     )
     .build(app)?;
 
-    menu_builder
+    menu_builder = menu_builder
         .separator()
         .item(&minimize_item)
         .item(&close_item)
         .item(&config_item)
-        .item(&logs_item)
-        .item(&updates_item)
-        .separator()
-        .item(&quit_item)
-        .build()
+        .item(&logs_item);
+    if branding.updates_enabled {
+        let updates_item = MenuItemBuilder::with_id(
+            format_tray_menu_id(&TrayAction::CheckForUpdates),
+            "Check for updates",
+        )
+        .build(app)?;
+        menu_builder = menu_builder.item(&updates_item);
+    }
+    menu_builder.separator().item(&quit_item).build()
 }
 
 pub fn refresh_tray_menu(
     app: &AppHandle,
-    app_name: &str,
+    branding: AppBranding,
     apps: &[AppConfigEntry],
     minimize_to_tray: bool,
     close_to_tray: bool,
 ) {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        if let Ok(menu) = build_tray_menu(app, app_name, apps, minimize_to_tray, close_to_tray) {
+        if let Ok(menu) = build_tray_menu(app, branding, apps, minimize_to_tray, close_to_tray) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -144,7 +144,7 @@ pub fn refresh_tray_menu(
 
 pub fn setup_tray<G, F>(
     app: &AppHandle,
-    app_name: &str,
+    branding: AppBranding,
     apps: &[AppConfigEntry],
     minimize_to_tray: bool,
     close_to_tray: bool,
@@ -155,7 +155,7 @@ where
     G: Fn(&AppHandle) -> Vec<AppConfigEntry> + Send + Sync + 'static,
     F: Fn(&AppHandle, TrayAction) + Send + Sync + 'static,
 {
-    let menu = build_tray_menu(app, app_name, apps, minimize_to_tray, close_to_tray)?;
+    let menu = build_tray_menu(app, branding, apps, minimize_to_tray, close_to_tray)?;
 
     let action_cb = std::sync::Arc::new(on_action);
     let get_apps_cb = std::sync::Arc::new(get_apps);
@@ -163,7 +163,7 @@ where
     let click_cb = action_cb;
 
     let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip(app_name)
+        .tooltip(branding.name)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {

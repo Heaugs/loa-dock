@@ -7,34 +7,39 @@ mod security;
 mod tray;
 mod updater;
 
+#[cfg(windows)]
+use crate::platform::{startup_registry, GlobalHotkey};
 use crate::{
     config::{
         default_config, is_valid_icon_ref, load_or_init_config, load_session_state,
         move_app_by_offset, normalize_user_url, reorder_apps_in_place, save_config,
-        save_session_state, slugify_unique_id, AppConfigEntry, SessionState, WindowBounds,
-        INITIAL_HEIGHT, INITIAL_WIDTH,
+        save_session_state, slugify_unique_id, AppConfigEntry, AppSettings, SessionState,
+        WindowBounds, DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
-        build_rail_state, classify_window_resize, collect_due_hibernations, format_context_menu_id,
-        is_keep_alive_state, keep_alive_ids_from_apps, lock_state, next_hibernate_wait,
-        next_tab_id, parse_context_menu_id, plan_startup_tabs, AppInfo, AppState,
-        ContextMenuAction, RailState, ResizeAction, SharedState, ShortcutAction,
+        build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
+        format_context_menu_id, is_hibernation_due, is_keep_alive_state,
+        is_suspended_background_tab, keep_alive_ids_from_apps, lock_state,
+        mark_minimized_active_tab, next_hibernate_wait, next_tab_id, parse_context_menu_id,
+        plan_startup_tabs, set_keep_alive_state, sleep_all_inactive_ids, take_post_restore_actions,
+        AppState, ContextMenuAction, EditorView, PostRestoreAction, RailState, ResizeAction,
+        SharedState, ShortcutAction,
     },
     icons::{
-        delete_custom_icon_if_unreferenced, fetch_favicon_for_url, icon_ref_to_preview_url,
-        read_custom_icon, save_uploaded_icon,
+        fetch_favicon_for_url, icon_ref_to_preview_url, read_custom_icon, save_icon_bytes,
+        save_uploaded_icon, sweep_orphan_icons, MAX_UPLOAD_ICON_BYTES,
     },
     logging::{
         init_logging, log_error, log_info, log_warn, logs_dir_for, mark_clean_shutdown,
-        record_crash_report,
+        process_working_set_mb, record_crash_report,
     },
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
-        attach_shortcut_hook, copy_text_to_clipboard, hide_window_reliable,
-        is_window_really_visible, open_folder_in_file_manager, open_in_system_browser,
-        perform_webview_navigation, resume_webview, set_keep_alive_low_memory,
-        show_window_reliable, suspend_webview, trim_process_working_set, NavAction,
-        ProcessFailedReport,
+        attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, copy_text_to_clipboard,
+        focus_visible_webview, hide_window_reliable, is_window_really_visible,
+        open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
+        post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
+        suspend_webview, trim_process_working_set, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
@@ -50,22 +55,215 @@ use std::{
     path::PathBuf,
     sync::{Condvar, Mutex},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tauri::{
+    ipc::{InvokeBody, Request, Response},
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, Url, Webview,
-    WebviewUrl, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, Position, Rect, Size,
+    Url, Webview, WebviewUrl, Window, WindowEvent,
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
 const TITLEBAR_HEIGHT: f64 = 32.0;
 const TITLEBAR_LABEL: &str = "titlebar";
+const SIDEBAR_LABEL: &str = "sidebar";
+const EDITOR_LABEL: &str = "app-editor";
+const OVERLAY_REVEAL_TIMEOUT: Duration = Duration::from_millis(280);
+const MAX_CHROME_RECOVERY_ATTEMPTS: u8 = 3;
 // Dark background painted by every webview before its page renders (avoids white flashes).
 const DARK_BG: tauri::window::Color = tauri::window::Color(13, 15, 22, 255);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_editor_keeps_a_full_viewport_clipped_across_resizes() {
+        for logical in [
+            LogicalSize::new(301.0, 205.0),
+            LogicalSize::new(1400.5, 920.25),
+        ] {
+            for scale in [1.0, 1.25, 2.0] {
+                let pending = editor_bounds(logical, false);
+                let revealed = editor_bounds(logical, true);
+                let parked = pending.position.to_physical::<i32>(scale);
+                let size = pending.size.to_physical::<u32>(scale);
+                assert!(parked.x + (size.width as i32) < 0);
+                assert_eq!(revealed.size.to_physical::<u32>(scale), size);
+                assert_eq!(
+                    revealed.position.to_physical::<i32>(scale),
+                    content_origin().to_physical::<i32>(scale)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qa_parked_editor_bounds_stay_clipped_on_zero_tiny_and_high_dpi_windows() {
+        for logical in [
+            LogicalSize::new(0.0, 0.0),
+            LogicalSize::new(31.0, 16.0),
+            LogicalSize::new(1920.0, 1080.0),
+        ] {
+            for scale in [1.0, 1.5, 2.5] {
+                let pending = editor_bounds(logical, false);
+                let parked = pending.position.to_physical::<i32>(scale);
+                let size = pending.size.to_physical::<u32>(scale);
+                assert!(
+                    parked.x + (size.width as i32) < 0,
+                    "logical={logical:?} scale={scale} parked={parked:?} size={size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copy_url_prefers_live_http_or_https_and_falls_back_to_config() {
+        let home = "https://configured.example/tool";
+        for live in [
+            "http://live.example/tool",
+            "https://live.example/?q=1#result",
+        ] {
+            assert_eq!(select_copy_url(Some(live), home).unwrap().as_str(), live);
+        }
+        assert_eq!(select_copy_url(None, home).unwrap().as_str(), home);
+        for live in [
+            "about:blank",
+            "file:///C:/secret",
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "ftp://live.example/",
+            "https:",
+            "https:///missing-authority",
+            "https://",
+            "https://live.example/\0tail",
+            "https://live.example/\npath",
+            "https://live.example/\\path",
+        ] {
+            assert_eq!(
+                select_copy_url(Some(live), home).unwrap().as_str(),
+                home,
+                "{live:?}"
+            );
+        }
+        assert!(select_copy_url(Some("about:blank"), "file:///C:/secret").is_none());
+    }
+
+    #[test]
+    fn qa_copy_url_rejects_padded_and_file_localhost_urls_and_accepts_mixed_case_https() {
+        let home = "https://configured.example/tool";
+        assert_eq!(
+            select_copy_url(Some("HTTPS://Live.Example/path"), home)
+                .unwrap()
+                .as_str(),
+            "https://live.example/path"
+        );
+        for unsafe_live in [
+            " https://live.example/ ",
+            "https://live.example/a b",
+            "file://localhost/C:/Windows/win.ini",
+            "blob:https://live.example/uuid",
+            "https://live.example/\r\nX-Injected: 1",
+        ] {
+            assert_eq!(
+                select_copy_url(Some(unsafe_live), home).unwrap().as_str(),
+                home,
+                "{unsafe_live:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_working_set_mb_returns_positive_value_on_windows() {
+        let mb = process_working_set_mb().expect("K32GetProcessMemoryInfo should succeed");
+        assert!(mb > 0, "expected positive working set MB, got {mb}");
+    }
+
+    #[test]
+    fn native_window_title_uses_active_tool_and_falls_back_to_branding() {
+        assert_eq!(
+            format_window_title("LOA Dock", Some("Bid Calculator")),
+            "Bid Calculator — LOA Dock"
+        );
+        assert_eq!(format_window_title("LOA Dock", None), "LOA Dock");
+        assert_eq!(
+            format_window_title("Arkesia", Some("neria.lol")),
+            "neria.lol — Arkesia"
+        );
+    }
+
+    #[test]
+    fn chrome_recovery_deduplicates_timers_and_caps_attempts_per_label() {
+        let mut sidebar = ChromeRecovery::default();
+        let mut titlebar = ChromeRecovery::default();
+        assert!(sidebar.start(true));
+        assert!(!sidebar.start(true));
+        assert!(!sidebar.start(false));
+        assert!(titlebar.start(false));
+        assert!(!titlebar.retry());
+        assert!(titlebar.start(true));
+        assert!(sidebar.retry());
+        assert!(sidebar.retry());
+        assert!(!sidebar.retry());
+        assert!(!sidebar.pending);
+        assert!(!sidebar.start(false));
+        assert_eq!(sidebar.attempts, 3);
+        assert_eq!(titlebar.attempts, 2);
+    }
+
+    #[test]
+    fn chrome_layout_clamps_small_and_zero_windows() {
+        for window in [LogicalSize::new(31.0, 16.0), LogicalSize::new(0.0, 0.0)] {
+            assert_eq!(
+                titlebar_size(window),
+                LogicalSize::new(window.width, TITLEBAR_HEIGHT)
+            );
+            assert_eq!(
+                sidebar_size(window.height),
+                LogicalSize::new(SIDEBAR_WIDTH, 0.0)
+            );
+            assert_eq!(content_size(window), LogicalSize::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn chrome_layout_keeps_fractional_logical_space_at_high_dpi() {
+        let window = PhysicalSize::new(161_u32, 81_u32).to_logical::<f64>(2.5);
+        assert_eq!(
+            titlebar_size(window).to_physical::<u32>(2.5),
+            PhysicalSize::new(161, 80)
+        );
+        assert_eq!(
+            sidebar_size(window.height).to_physical::<u32>(2.5),
+            PhysicalSize::new(160, 1)
+        );
+        assert_eq!(
+            content_size(window).to_physical::<u32>(2.5),
+            PhysicalSize::new(1, 1)
+        );
+    }
+
+    #[test]
+    fn tray_actions_require_a_visible_window_with_nonzero_dimensions() {
+        let size = PhysicalSize::new(1280, 800);
+        assert_eq!(visible_restore_size(false, Some(size)), None);
+        assert_eq!(visible_restore_size(true, None), None);
+        assert_eq!(
+            visible_restore_size(true, Some(PhysicalSize::new(0, 800))),
+            None
+        );
+        assert_eq!(
+            visible_restore_size(true, Some(PhysicalSize::new(1280, 0))),
+            None
+        );
+        assert_eq!(visible_restore_size(true, Some(size)), Some(size));
+    }
+}
 
 fn titlebar_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
     LogicalSize::new(logical.width.max(0.0), TITLEBAR_HEIGHT)
@@ -88,6 +286,19 @@ fn content_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
         (logical.width - SIDEBAR_WIDTH).max(0.0),
         (logical.height - TITLEBAR_HEIGHT).max(0.0),
     )
+}
+
+fn editor_bounds(logical: LogicalSize<f64>, revealed: bool) -> Rect {
+    let origin = if revealed {
+        content_origin()
+    } else {
+        // Keep the child clipped by its parent while its controller can still paint.
+        LogicalPosition::new(-logical.width.max(0.0) - 1.0, TITLEBAR_HEIGHT)
+    };
+    Rect {
+        position: origin.into(),
+        size: content_size(logical).into(),
+    }
 }
 
 // Shared Chromium/WebView2 arguments applied identically to EVERY webview (required by WebView2
@@ -143,10 +354,7 @@ fn emit_rail_announcement(app: &AppHandle, message: impl Into<String>) {
     let _ = app.emit_to("sidebar", "rail-announcement", message.into());
 }
 
-fn capture_window_bounds(window: &Window) -> Option<WindowBounds> {
-    if window.is_minimized().unwrap_or(false) {
-        return None;
-    }
+fn normal_window_bounds(window: &Window) -> Option<WindowBounds> {
     let scale = window.scale_factor().unwrap_or(1.0);
     let phys_size = window.inner_size().ok()?;
     if phys_size.width == 0 || phys_size.height == 0 {
@@ -155,16 +363,29 @@ fn capture_window_bounds(window: &Window) -> Option<WindowBounds> {
     let phys_pos = window.outer_position().ok()?;
     let logical_size = phys_size.to_logical::<f64>(scale);
     let logical_pos = phys_pos.to_logical::<f64>(scale);
-    let maximized = window.is_maximized().unwrap_or(false);
-
     WindowBounds {
         x: logical_pos.x.round() as i32,
         y: logical_pos.y.round() as i32,
         width: logical_size.width.round() as u32,
         height: logical_size.height.round() as u32,
-        maximized,
+        maximized: false,
     }
     .sanitized()
+}
+
+fn capture_window_bounds(window: &Window) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let shared = window.state::<SharedState>();
+    let maximized = window.is_maximized().unwrap_or(false);
+    let normal = if maximized {
+        None
+    } else {
+        normal_window_bounds(window)
+    };
+    let mut st = lock_state(&shared);
+    st.window_bounds = WindowBounds::captured(st.window_bounds, normal, maximized);
 }
 
 fn persist_session_state(app: &AppHandle) {
@@ -183,6 +404,21 @@ fn persist_session_state(app: &AppHandle) {
         (st.config_dir.clone(), state)
     };
     save_session_state(&dir, &snapshot);
+}
+
+fn persist_app_config(app: &AppHandle) {
+    let handle = app.clone();
+    // Take the latest snapshot on the UI thread, where all config writes are serialized.
+    let _ = app.run_on_main_thread(move || {
+        let shared = handle.state::<SharedState>();
+        let (dir, config) = {
+            let st = lock_state(&shared);
+            (st.config_dir.clone(), st.config.clone())
+        };
+        if let Err(error) = save_config(&dir, &config) {
+            log_warn(format!("Could not save configuration: {error}"));
+        }
+    });
 }
 
 fn save_webview_url(app: &AppHandle, id: &str, label: &str) {
@@ -217,13 +453,16 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
         let _ = sidebar.set_size(sidebar_size(logical.height));
     }
 
-    let (active_label, editor_open) = {
+    let (active_label, editor_revealed) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
         if st.minimized {
-            (None, false)
+            (None, None)
         } else {
-            (st.live_labels.get(&st.active_id).cloned(), st.editor_open)
+            (
+                st.live_labels.get(&st.active_id).cloned(),
+                st.editor_view.as_ref().map(|_| st.editor_revealed),
+            )
         }
     };
 
@@ -234,11 +473,8 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
         }
     }
 
-    if editor_open {
-        if let Some(editor) = app.get_webview("app-editor") {
-            let _ = editor.set_position(content_origin());
-            let _ = editor.set_size(content_size(logical));
-        }
+    if let Some((revealed, editor)) = editor_revealed.zip(app.get_webview(EDITOR_LABEL)) {
+        let _ = editor.set_bounds(editor_bounds(logical, revealed));
     }
 }
 
@@ -270,14 +506,11 @@ fn power_down_tab(app: &AppHandle, app_id: &str, label: &str) {
     }
 }
 
-fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
+fn hibernate_tab(app: &AppHandle, id: &str, eligible: impl Fn(&AppState, &str) -> bool) -> bool {
     let label = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
-        if is_keep_alive_state(&st, id) {
-            return false;
-        }
-        if !st.minimized && st.active_id == id {
+        if !eligible(&st, id) {
             return false;
         }
         st.live_labels.get(id).cloned()
@@ -295,7 +528,7 @@ fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
     let should_close = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if is_keep_alive_state(&st, id) || (!st.minimized && st.active_id == id) {
+        if !eligible(&st, id) {
             false
         } else if st.live_labels.get(id).map(|s| s.as_str()) == Some(label.as_str()) {
             st.live_labels.remove(id);
@@ -317,7 +550,6 @@ fn hibernate_tab(app: &AppHandle, id: &str) -> bool {
         if let Some(wv) = app.get_webview(&label) {
             let _ = wv.close();
         }
-        emit_rail_state(app);
     }
 
     should_close
@@ -330,17 +562,188 @@ fn current_app_count(app: &AppHandle) -> usize {
 }
 
 fn sync_tray_menu(app: &AppHandle) {
-    let (app_name, apps, minimize, close) = {
-        let shared = app.state::<SharedState>();
-        let st = lock_state(&shared);
-        (
-            st.app_name,
-            st.config.apps.clone(),
-            st.config.minimize_to_tray,
-            st.config.close_to_tray,
-        )
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let (branding, apps, minimize, close) = {
+            let shared = handle.state::<SharedState>();
+            let st = lock_state(&shared);
+            (
+                st.branding,
+                st.config.apps.clone(),
+                st.config.minimize_to_tray,
+                st.config.close_to_tray,
+            )
+        };
+        refresh_tray_menu(&handle, branding, &apps, minimize, close);
+    });
+}
+
+fn add_chrome_webview(
+    window: &Window,
+    label: &str,
+    position: impl Into<Position>,
+    size: impl Into<Size>,
+) -> tauri::Result<Webview> {
+    let page = if label == TITLEBAR_LABEL {
+        "titlebar.html"
+    } else {
+        "index.html"
     };
-    refresh_tray_menu(app, app_name, &apps, minimize, close);
+    let webview = window.add_child(
+        WebviewBuilder::new(label, WebviewUrl::App(page.into()))
+            .background_color(tauri::window::Color(20, 20, 24, 255))
+            .additional_browser_args(BROWSER_ARGS)
+            .disable_drag_drop_handler()
+            .zoom_hotkeys_enabled(false),
+        position,
+        size,
+    )?;
+    let app = window.app_handle();
+    attach_shortcut_hook(app, &webview, false, current_app_count, execute_shortcut);
+    attach_process_failed_hook(
+        app,
+        label.to_string(),
+        &webview,
+        handle_webview_process_failed,
+    );
+    Ok(webview)
+}
+
+#[derive(Default)]
+struct ChromeRecovery {
+    attempts: u8,
+    pending: bool,
+}
+
+impl ChromeRecovery {
+    fn take_attempt(&mut self) -> bool {
+        if self.attempts >= MAX_CHROME_RECOVERY_ATTEMPTS {
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
+
+    fn start(&mut self, browser_exited: bool) -> bool {
+        if self.pending || !self.take_attempt() {
+            return false;
+        }
+        self.pending = browser_exited;
+        true
+    }
+
+    fn retry(&mut self) -> bool {
+        self.pending = self.pending && self.take_attempt();
+        self.pending
+    }
+}
+
+fn recover_chrome_webview(app: &AppHandle, label: &'static str, browser_exited: bool) {
+    let shared = app.state::<SharedState>();
+    let Some(webview) = app.get_webview(label) else {
+        return;
+    };
+    let was_low = {
+        let mut st = lock_state(&shared);
+        if st.shutting_down
+            || !st
+                .chrome_recovery
+                .entry(label)
+                .or_default()
+                .start(browser_exited)
+        {
+            return;
+        }
+        st.power_low.contains(label)
+    };
+    if !browser_exited {
+        if was_low {
+            resume_webview(&webview);
+        }
+        perform_webview_navigation(&webview, NavAction::Reload);
+        if was_low {
+            suspend_webview(&webview);
+        }
+        return;
+    }
+
+    if let Err(err) = webview.close() {
+        log_warn(format!("Could not close failed WebView2 '{label}': {err}"));
+        finish_chrome_recovery(app, label);
+        return;
+    }
+    schedule_chrome_recovery(app.clone(), label);
+}
+
+fn finish_chrome_recovery(app: &AppHandle, label: &'static str) {
+    lock_state(&app.state::<SharedState>())
+        .chrome_recovery
+        .entry(label)
+        .or_default()
+        .pending = false;
+}
+
+fn schedule_chrome_recovery(app: AppHandle, label: &'static str) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || recreate_chrome_webview(&handle, label))
+            .is_err()
+        {
+            finish_chrome_recovery(&app, label);
+        }
+    });
+}
+
+fn recreate_chrome_webview(app: &AppHandle, label: &'static str) {
+    let shared = app.state::<SharedState>();
+    let Some(window) = app
+        .get_window("main")
+        .filter(|_| !lock_state(&shared).shutting_down)
+    else {
+        finish_chrome_recovery(app, label);
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let logical = window
+        .inner_size()
+        .ok()
+        .filter(|s| s.width > 0 && s.height > 0)
+        .map(|s| s.to_logical::<f64>(scale))
+        .unwrap_or_else(|| LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
+    let (position, size) = if label == TITLEBAR_LABEL {
+        (LogicalPosition::new(0.0, 0.0), titlebar_size(logical))
+    } else {
+        (sidebar_origin(), sidebar_size(logical.height))
+    };
+    match add_chrome_webview(&window, label, position, size) {
+        Ok(webview) => {
+            let mut st = lock_state(&shared);
+            st.chrome_recovery.entry(label).or_default().pending = false;
+            let minimized = st.minimized;
+            if !minimized {
+                st.power_low.remove(label);
+            }
+            drop(st);
+            if minimized {
+                suspend_webview(&webview);
+            }
+        }
+        Err(err) => {
+            log_warn(format!("Could not recreate WebView2 '{label}': {err}"));
+            let retry = lock_state(&shared)
+                .chrome_recovery
+                .entry(label)
+                .or_default()
+                .retry();
+            if retry {
+                schedule_chrome_recovery(app.clone(), label);
+            } else {
+                log_warn(format!("WebView2 recovery limit reached for '{label}'"));
+            }
+        }
+    }
 }
 
 fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: ProcessFailedReport) {
@@ -359,7 +762,21 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
     );
     let _ = record_crash_report("WEBVIEW2_PROCESS_FAILED", &summary, &detail);
 
-    if target_id == "sidebar" || target_id == "app-editor" || target_id == TITLEBAR_LABEL {
+    if target_id == "sidebar" || target_id == TITLEBAR_LABEL {
+        if report.is_render_process || report.is_browser_process {
+            let handle = app.clone();
+            let label = if target_id == TITLEBAR_LABEL {
+                TITLEBAR_LABEL
+            } else {
+                "sidebar"
+            };
+            let _ = app.run_on_main_thread(move || {
+                recover_chrome_webview(&handle, label, report.is_browser_process);
+            });
+        }
+        return;
+    }
+    if target_id == "app-editor" {
         return;
     }
 
@@ -400,7 +817,12 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
 }
 
 fn attach_app_hooks(app: &AppHandle, app_id: String, wv: &Webview) {
-    attach_shortcut_hook(app, wv, current_app_count, execute_shortcut);
+    let stored_factor = find_config_app(app, &app_id).and_then(|entry| entry.zoom_factor);
+    let zoom_id = app_id.clone();
+    attach_zoom_hook(app, wv, stored_factor, move |app, label, factor| {
+        store_app_zoom(app, &zoom_id, label, factor);
+    });
+    attach_shortcut_hook(app, wv, true, current_app_count, execute_shortcut);
     attach_process_failed_hook(app, app_id.clone(), wv, handle_webview_process_failed);
     attach_history_hook(app, app_id, wv, |handle, id, can_back, can_fwd| {
         let changed = {
@@ -429,6 +851,7 @@ fn build_app_webview(
         .background_color(DARK_BG)
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
+        .zoom_hotkeys_enabled(true)
         .on_page_load(move |_wv, payload| {
             let changed = {
                 let shared = load_handle.state::<SharedState>();
@@ -485,6 +908,30 @@ enum TabAction {
     None,
 }
 
+fn format_window_title(app_name: &str, active_name: Option<&str>) -> String {
+    match active_name {
+        Some(name) => format!("{name} — {app_name}"),
+        None => app_name.to_string(),
+    }
+}
+
+fn sync_window_title(app: &AppHandle) {
+    if let Some(window) = app.get_window("main") {
+        let title = {
+            let shared = app.state::<SharedState>();
+            let st = lock_state(&shared);
+            let active_name = st
+                .config
+                .apps
+                .iter()
+                .find(|entry| entry.id == st.active_id)
+                .map(|entry| entry.name.as_str());
+            format_window_title(st.branding.name, active_name)
+        };
+        let _ = window.set_title(&title);
+    }
+}
+
 fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sidebar: bool) {
     let Some(entry) = find_config_app(app, id) else {
         return;
@@ -492,13 +939,11 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     let shared = app.state::<SharedState>();
 
-    let (prev_id, action, notify_watcher, immediate_hibernate, hide_editor) = {
+    if lock_state(&shared).editor_view.is_some() {
+        close_editor_overlay(app, false);
+    }
+    let (prev_id, action, notify_watcher, immediate_hibernate) = {
         let mut st = lock_state(&shared);
-        let was_editor_open = st.editor_open;
-        if was_editor_open {
-            st.editor_open = false;
-            st.editor_target_id = None;
-        }
         let prev = if st.active_id != id {
             Some(st.active_id.clone())
         } else {
@@ -547,14 +992,11 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
         };
 
         let immediate = st.config.hibernate_after_secs == 0;
-        (prev, action, notify, immediate, was_editor_open)
+        (prev, action, notify, immediate)
     };
 
-    if hide_editor {
-        if let Some(editor) = app.get_webview("app-editor") {
-            let _ = editor.hide();
-        }
-    }
+    let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
+    sync_window_title(app);
 
     if notify_watcher {
         shared.hibernate_cvar.notify_one();
@@ -608,7 +1050,6 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if sync_sidebar {
         let _ = app.emit_to("sidebar", "active-app-changed", entry.id.as_str());
-        let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
     }
 
     let (to_power_down, active_to_show) = {
@@ -665,8 +1106,11 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
 
     if immediate_hibernate {
         if let Some(old_id) = prev_id {
-            if hibernate_tab(app, &old_id) {
+            if hibernate_tab(app, &old_id, |st, id| {
+                is_hibernation_due(st, id, Instant::now())
+            }) {
                 trim_process_working_set();
+                emit_rail_state(app);
             }
         }
     }
@@ -681,22 +1125,11 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
             return;
         }
 
-        let mut notify = false;
-        let active_id = st.active_id.clone();
-        if !is_keep_alive_state(&st, &active_id) && st.live_labels.contains_key(&active_id) {
-            st.inactive_since
-                .entry(active_id)
-                .or_insert_with(Instant::now);
-            notify = true;
-        }
-
-        if st
+        mark_minimized_active_tab(&mut st, Instant::now());
+        let notify = st
             .inactive_since
             .keys()
-            .any(|id| !is_keep_alive_state(&st, id))
-        {
-            notify = true;
-        }
+            .any(|id| !is_keep_alive_state(&st, id));
 
         let all_live: Vec<(String, String)> = st
             .live_labels
@@ -715,6 +1148,10 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         st.power_low.insert(TITLEBAR_LABEL.to_string());
         (down, sidebar_down, notify)
     };
+
+    if lock_state(&shared).editor_view.is_some() {
+        close_editor_overlay(app, false);
+    }
 
     log_info(format!(
         "Window minimized/hidden (hide_to_tray={hide_to_tray}, powering_down={})",
@@ -735,6 +1172,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
         power_down_tab(app, &app_id, &label);
     }
 
+    emit_rail_state(app);
     if suspend_sidebar {
         if let Some(sidebar) = app.get_webview("sidebar") {
             suspend_webview(&sidebar);
@@ -747,81 +1185,85 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
     persist_session_state(app);
 }
 
-fn on_window_restored(app: &AppHandle, logical: LogicalSize<f64>) {
-    let shared = app.state::<SharedState>();
-
-    let (active_id, resume_sidebar) = {
-        let mut st = lock_state(&shared);
-        if st.minimized {
-            return;
-        }
-        let active = st.active_id.clone();
-        st.inactive_since.remove(&active);
-        let sidebar_was_low = st.power_low.remove("sidebar");
-        st.power_low.remove(TITLEBAR_LABEL);
-        (active, sidebar_was_low)
-    };
-
-    log_info(format!("Window restored (active_id='{active_id}')"));
-    shared.hibernate_cvar.notify_one();
-
-    if let Some(sidebar) = app.get_webview("sidebar") {
-        if resume_sidebar {
-            resume_webview(&sidebar);
-        }
-        let _ = sidebar.set_position(sidebar_origin());
-        let _ = sidebar.set_size(sidebar_size(logical.height));
-        let _ = sidebar.show();
-    }
-
-    if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
-        if resume_sidebar {
-            resume_webview(&titlebar);
-        }
-        let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = titlebar.set_size(titlebar_size(logical));
-        let _ = titlebar.show();
-    }
-    emit_titlebar_maximized(app);
-
-    activate_app(app, &active_id, None, false);
+fn visible_restore_size(visible: bool, size: Option<PhysicalSize<u32>>) -> Option<PhysicalSize<u32>> {
+    size.filter(|s| visible && s.width > 0 && s.height > 0)
 }
 
-fn show_main_window(app: &AppHandle) {
+fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
+    let app = window.app_handle();
+    let shared = app.state::<SharedState>();
+    if let Some(action) = action {
+        lock_state(&shared).pending_restore_actions.push(action);
+    }
+    let visible = is_window_really_visible(window) && !window.is_minimized().unwrap_or(true);
+    let Some(size) = visible_restore_size(visible, window.inner_size().ok()) else {
+        return;
+    };
+    let logical = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
+    let (active_to_restore, resume_sidebar, resume_titlebar) = {
+        let mut st = lock_state(&shared);
+        let was_minimized = std::mem::replace(&mut st.minimized, false);
+        let sidebar_was_low = st.power_low.contains("sidebar");
+        let titlebar_was_low = st.power_low.contains(TITLEBAR_LABEL);
+        let active = if was_minimized || sidebar_was_low || titlebar_was_low {
+            let id = st.active_id.clone();
+            st.inactive_since.remove(&id);
+            Some(id)
+        } else {
+            None
+        };
+        (active, sidebar_was_low, titlebar_was_low)
+    };
+
+    let sidebar = app.get_webview("sidebar");
+    if let Some(active_id) = active_to_restore {
+        log_info(format!("Window restored (active_id='{active_id}')"));
+        shared.hibernate_cvar.notify_one();
+
+        if let Some(ref sidebar) = sidebar {
+            if resume_sidebar {
+                resume_webview(sidebar);
+                lock_state(&shared).power_low.remove("sidebar");
+            }
+            let _ = sidebar.set_position(sidebar_origin());
+            let _ = sidebar.set_size(sidebar_size(logical.height));
+            let _ = sidebar.show();
+        }
+
+        if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
+            if resume_titlebar {
+                resume_webview(&titlebar);
+                lock_state(&shared).power_low.remove(TITLEBAR_LABEL);
+            }
+            let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
+            let _ = titlebar.set_size(titlebar_size(logical));
+            let _ = titlebar.show();
+        }
+        emit_titlebar_maximized(app);
+
+        activate_app(app, &active_id, None, false);
+    }
+
+    // WebView2 resume and tray action dispatch run in order on the UI thread.
+    let actions = take_post_restore_actions(&mut lock_state(&shared), sidebar.is_some());
+    for action in actions {
+        match action {
+            PostRestoreAction::SwitchApp(id) => activate_app(app, &id, None, true),
+            PostRestoreAction::CheckForUpdates => {
+                let _ = app.emit_to("sidebar", "trigger-update-check", ());
+            }
+        }
+    }
+}
+
+fn show_main_window(app: &AppHandle, action: Option<PostRestoreAction>) {
     let Some(window) = app.get_window("main") else {
         return;
     };
 
-    let was_minimized = {
-        let shared = app.state::<SharedState>();
-        let mut st = lock_state(&shared);
-        let prev = st.minimized;
-        st.minimized = false;
-        prev
-    };
-
-    let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         show_window_reliable(&window);
-        let visible_after = is_window_really_visible(&window);
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let logical = window
-            .inner_size()
-            .ok()
-            .filter(|s| s.width > 0 && s.height > 0)
-            .map(|s| s.to_logical::<f64>(scale))
-            .unwrap_or_else(|| LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
-        log_info(format!(
-            "show_main_window (was_minimized={was_minimized}, visible_after={visible_after}, height={:.0})",
-            logical.height
-        ));
-
-        if was_minimized {
-            let restore_handle = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                on_window_restored(&restore_handle, logical);
-            });
-        }
+        on_window_restored(&window, action);
     });
 }
 
@@ -829,58 +1271,61 @@ fn hide_main_window_to_tray(app: &AppHandle) {
     if let Some(window) = app.get_window("main") {
         hide_window_reliable(&window);
     }
-    let should_minimize = {
+    let closed_generation = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.minimized {
-            false
-        } else {
-            st.minimized = true;
-            true
+            return;
         }
+        st.mark_window_minimized()
     };
-    if should_minimize {
-        on_window_minimized(app, false);
-    }
+    notify_overlay_backdrop(app, "overlay-backdrop-cleared", closed_generation);
+    on_window_minimized(app, false);
 }
 
 fn handle_tray_action(app: &AppHandle, action: TrayAction) {
     match action {
         TrayAction::ToggleWindow => {
-            let is_hidden_or_min = {
-                let shared = app.state::<SharedState>();
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let shared = handle.state::<SharedState>();
                 let min = lock_state(&shared).minimized;
-                min || app
+                let hidden = handle
                     .get_window("main")
-                    .is_some_and(|w| !is_window_really_visible(&w))
-            };
-            if is_hidden_or_min {
-                show_main_window(app);
-            } else {
-                hide_main_window_to_tray(app);
-            }
+                    .is_some_and(|w| !is_window_really_visible(&w));
+                if min || hidden {
+                    show_main_window(&handle, None);
+                } else {
+                    hide_main_window_to_tray(&handle);
+                }
+            });
         }
         TrayAction::SwitchApp(id) => {
-            show_main_window(app);
-            activate_app(app, &id, None, true);
+            show_main_window(app, Some(PostRestoreAction::SwitchApp(id)));
         }
         TrayAction::ToggleMinimizeToTray => {
-            let (dir, cfg) = {
-                let shared = app.state::<SharedState>();
-                let mut st = lock_state(&shared);
-                st.config.minimize_to_tray = !st.config.minimize_to_tray;
-                (st.config_dir.clone(), st.config.clone())
-            };
-            save_config(&dir, &cfg);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                {
+                    let shared = handle.state::<SharedState>();
+                    let mut st = lock_state(&shared);
+                    st.config.minimize_to_tray = !st.config.minimize_to_tray;
+                }
+                persist_app_config(&handle);
+                sync_tray_menu(&handle);
+            });
         }
         TrayAction::ToggleCloseToTray => {
-            let (dir, cfg) = {
-                let shared = app.state::<SharedState>();
-                let mut st = lock_state(&shared);
-                st.config.close_to_tray = !st.config.close_to_tray;
-                (st.config_dir.clone(), st.config.clone())
-            };
-            save_config(&dir, &cfg);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                {
+                    let shared = handle.state::<SharedState>();
+                    let mut st = lock_state(&shared);
+                    st.config.close_to_tray = !st.config.close_to_tray;
+                }
+                persist_app_config(&handle);
+                sync_tray_menu(&handle);
+            });
         }
         TrayAction::OpenConfigFolder => {
             let dir = {
@@ -900,16 +1345,17 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
             open_folder_in_file_manager(&logs_dir);
         }
         TrayAction::CheckForUpdates => {
-            show_main_window(app);
-            let _ = app.emit_to("sidebar", "trigger-update-check", ());
+            if lock_state(&app.state::<SharedState>())
+                .branding
+                .updates_enabled
+            {
+                show_main_window(app, Some(PostRestoreAction::CheckForUpdates));
+            }
         }
         TrayAction::Quit => {
             log_info("Quit requested from system tray");
             if let Some(window) = app.get_window("main") {
-                if let Some(bounds) = capture_window_bounds(&window) {
-                    let shared = app.state::<SharedState>();
-                    lock_state(&shared).window_bounds = Some(bounds);
-                }
+                capture_window_bounds(&window);
             }
             persist_session_state(app);
             mark_clean_shutdown();
@@ -928,9 +1374,21 @@ fn handle_tray_action(app: &AppHandle, action: TrayAction) {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EditorContext {
+    settings: bool,
+    overlay_generation: u64,
+    editor_generation: u64,
     app: Option<AppConfigEntry>,
     preview_url: Option<String>,
     can_delete: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsState {
+    settings: AppSettings,
+    preset: Option<i64>,
+    start_with_windows: Option<bool>,
+    startup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -940,46 +1398,193 @@ struct IconResult {
     preview_url: String,
 }
 
-fn close_editor_overlay(app: &AppHandle, restore_active: bool) {
-    let (was_open, active_label, minimized) = {
+fn schedule_icon_sweep(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
         let shared = app.state::<SharedState>();
-        let mut st = lock_state(&shared);
-        let was_open = st.editor_open;
-        st.editor_open = false;
-        st.editor_target_id = None;
-        let active_label = st.live_labels.get(&st.active_id).cloned();
-        (was_open, active_label, st.minimized)
-    };
-
-    if was_open {
-        if let Some(editor) = app.get_webview("app-editor") {
-            let _ = editor.hide();
-        }
-    }
-
-    if restore_active && !minimized {
-        if let Some(label) = active_label {
-            if let Some(wv) = app.get_webview(&label) {
-                resize_webview_to_window(app, &wv);
-                let _ = wv.show();
-                let _ = wv.set_focus();
+        let _io = shared.icon_io.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, apps) = {
+            let st = lock_state(&shared);
+            if st.editor_view.is_some() {
+                return;
             }
+            (st.config_dir.clone(), st.config.apps.clone())
+        };
+        // A reopened editor can only preview saved references until this sweep releases icon_io.
+        sweep_orphan_icons(&dir, &apps);
+    });
+}
+
+fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let shared = handle.state::<SharedState>();
+        let (closed_generation, active_label) = {
+            let mut st = lock_state(&shared);
+            let closed_generation = st.invalidate_editor_overlay();
+            st.editor_view = None;
+            let active_label = if !st.minimized {
+                st.live_labels
+                    .get(&st.active_id)
+                    .filter(|label| !st.power_low.contains(*label))
+                    .cloned()
+            } else {
+                None
+            };
+            (closed_generation, active_label)
+        };
+        let content = active_label.and_then(|label| handle.get_webview(&label));
+        if let Some(content) = &content {
+            resize_webview_to_window(&handle, content);
+            let _ = content.show();
         }
+        if closed_generation.is_some() {
+            notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
+            if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
+                if let Err(err) = editor.close() {
+                    log_warn(format!("Could not close app-editor: {err}"));
+                    let _ = editor.hide();
+                    suspend_webview(&editor);
+                }
+            }
+            schedule_icon_sweep(&handle);
+        }
+        if let Some(content) = content.filter(|_| focus_active) {
+            let _ = content.set_focus();
+        }
+    });
+}
+
+fn notify_overlay_backdrop(app: &AppHandle, event: &str, generation: Option<u64>) {
+    if let Some((generation, editor)) = generation.zip(app.get_webview(EDITOR_LABEL)) {
+        // Tauri's event bus also delivers targeted events to global listeners.
+        post_webview_message(
+            &editor,
+            serde_json::json!({ "event": event, "generation": generation }).to_string(),
+        );
     }
 }
 
-fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
-    let (should_close, active_label) = {
+fn capture_overlay_backdrop(app: &AppHandle, source: &Webview, generation: u64) {
+    if !lock_state(&app.state::<SharedState>()).overlay_is_current(generation) {
+        return;
+    }
+    let app = app.clone();
+    let handle = app.clone();
+    capture_webview_preview(
+        source,
+        move || lock_state(&handle.state::<SharedState>()).overlay_is_current(generation),
+        move |jpeg| {
+            let ready = {
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                if !st.overlay_is_current(generation) {
+                    return;
+                }
+                jpeg.is_some_and(|bytes| st.store_overlay_backdrop(generation, bytes))
+            };
+            if ready {
+                notify_overlay_backdrop(&app, "overlay-backdrop-ready", Some(generation));
+            }
+        },
+    );
+}
+
+fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_generation: u64) {
+    let shared = app.state::<SharedState>();
+    if !lock_state(&shared).claim_editor_reveal(overlay_generation, editor_generation) {
+        return;
+    }
+    let reveal = || -> Option<()> {
+        let window = app.get_window("main")?;
+        let editor = app.get_webview(EDITOR_LABEL)?;
+        let physical = window.inner_size().ok()?;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let bounds = editor_bounds(physical.to_logical::<f64>(scale), true);
+        if physical.width == 0 || physical.height == 0 {
+            return None;
+        }
+        editor.set_bounds(bounds).ok()?;
+        editor.show().ok()?;
+        let actual = editor.bounds().ok()?;
+        if actual.position.to_physical::<i32>(scale) != bounds.position.to_physical::<i32>(scale)
+            || actual.size.to_physical::<u32>(scale) != bounds.size.to_physical::<u32>(scale)
+        {
+            return None;
+        }
+        let handle = app.clone();
+        focus_visible_webview(&editor, move |focused| {
+            let shared = handle.state::<SharedState>();
+            let active = {
+                let st = lock_state(&shared);
+                if !st.overlay_is_current(overlay_generation) {
+                    return;
+                }
+                st.live_labels.get(&st.active_id).cloned()
+            };
+            if !focused {
+                close_editor_overlay(&handle, true);
+                return;
+            }
+            if let Some(content) = active.and_then(|label| handle.get_webview(&label)) {
+                let _ = content.hide();
+            }
+        })
+        .ok()
+    };
+    if reveal().is_none() && lock_state(&shared).overlay_is_current(overlay_generation) {
+        close_editor_overlay(app, true);
+    }
+}
+
+fn schedule_editor_reveal(app: &AppHandle, overlay_generation: u64, editor_generation: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        thread::sleep(OVERLAY_REVEAL_TIMEOUT);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            reveal_editor_overlay(&handle, overlay_generation, editor_generation);
+        });
+    });
+}
+
+fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
+    let (should_close, capture, opening, pending_reveal) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        let valid_edit = edit_id.filter(|id| st.config.apps.iter().any(|a| a.id == *id));
-        if st.editor_open && st.editor_target_id == valid_edit {
-            (true, None)
+        if st.minimized {
+            return;
+        }
+        if let EditorView::App(id) = &mut view {
+            *id = id
+                .take()
+                .filter(|id| st.config.apps.iter().any(|a| a.id == *id));
+        }
+        if st.editor_view.as_ref() == Some(&view)
+            || matches!(
+                (&st.editor_view, &view),
+                (Some(EditorView::Settings(_)), EditorView::Settings(_))
+            )
+        {
+            (true, None, false, None)
         } else {
-            st.editor_target_id = valid_edit;
-            st.editor_open = true;
-            let active_label = st.live_labels.get(&st.active_id).cloned();
-            (false, active_label)
+            let opening = st.editor_view.is_none();
+            if opening {
+                st.invalidate_editor_overlay();
+            }
+            st.editor_view = Some(view);
+            st.editor_generation += 1;
+            let overlay_generation = st.overlay_backdrop.generation;
+            let capture = st
+                .live_labels
+                .get(&st.active_id)
+                .filter(|label| {
+                    opening && label.as_str() != EDITOR_LABEL && !st.power_low.contains(*label)
+                })
+                .map(|label| (label.clone(), overlay_generation));
+            let pending_reveal =
+                (!st.editor_revealed).then_some((overlay_generation, st.editor_generation));
+            (false, capture, opening, pending_reveal)
         }
     };
 
@@ -1003,62 +1608,64 @@ fn open_editor_overlay(app: &AppHandle, edit_id: Option<String>) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let logical = phys.to_logical::<f64>(scale);
 
-    if let Some(existing) = app.get_webview("app-editor") {
-        if let Some(label) = active_label {
-            if let Some(wv) = app.get_webview(&label) {
-                let _ = wv.hide();
-            }
+    if let Some(existing) = app.get_webview(EDITOR_LABEL) {
+        if opening {
+            let _ = existing.set_bounds(editor_bounds(logical, false));
+            resume_webview(&existing);
+            let _ = existing.show();
         }
-        let _ = existing.set_position(content_origin());
-        let _ = existing.set_size(content_size(logical));
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        let _ = app.emit_to("app-editor", "editor-context-changed", ());
-        return;
+        let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
+    } else {
+        let bounds = editor_bounds(logical, false);
+        // Tauri 2.12's child builder exposes focus, but no initial visibility option.
+        let editor = match window.add_child(
+            WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
+                .background_color(DARK_BG)
+                .focused(false)
+                .additional_browser_args(BROWSER_ARGS)
+                .disable_drag_drop_handler()
+                .zoom_hotkeys_enabled(false),
+            bounds.position,
+            bounds.size,
+        ) {
+            Ok(editor) => editor,
+            Err(err) => {
+                log_error(format!("Failed to create app-editor webview: {err}"));
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                st.invalidate_editor_overlay();
+                st.editor_view = None;
+                return;
+            }
+        };
+        let _ = editor.set_zoom(DEFAULT_ZOOM);
+        attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
+        attach_process_failed_hook(
+            app,
+            EDITOR_LABEL.to_string(),
+            &editor,
+            handle_webview_process_failed,
+        );
     }
-
-    match window.add_child(
-        WebviewBuilder::new("app-editor", WebviewUrl::App("editor.html".into()))
-            .background_color(DARK_BG)
-            .additional_browser_args(BROWSER_ARGS)
-            .disable_drag_drop_handler()
-            .zoom_hotkeys_enabled(false),
-        content_origin(),
-        content_size(logical),
-    ) {
-        Ok(editor) => {
-            attach_process_failed_hook(
-                app,
-                "app-editor".to_string(),
-                &editor,
-                handle_webview_process_failed,
-            );
-            if let Some(label) = active_label {
-                if let Some(wv) = app.get_webview(&label) {
-                    let _ = wv.hide();
-                }
-            }
-            let _ = editor.set_focus();
+    if let Some((label, generation)) = capture {
+        if let Some(content) = app.get_webview(&label) {
+            capture_overlay_backdrop(app, &content, generation);
         }
-        Err(err) => {
-            log_error(format!("Failed to create app-editor webview: {err}"));
-            let shared = app.state::<SharedState>();
-            let mut st = lock_state(&shared);
-            st.editor_open = false;
-            st.editor_target_id = None;
-        }
+    }
+    if let Some((overlay_generation, editor_generation)) = pending_reveal {
+        schedule_editor_reveal(app, overlay_generation, editor_generation);
     }
 }
 
 fn move_app_internal(app: &AppHandle, id: &str, delta: isize) -> Option<usize> {
-    let (new_pos, app_name, dir, cfg) = {
+    let (new_pos, app_name) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         let pos = move_app_by_offset(&mut st.config.apps, id, delta)?;
         let name = st.config.apps[pos].name.clone();
-        (pos, name, st.config_dir.clone(), st.config.clone())
+        (pos, name)
     };
-    save_config(&dir, &cfg);
+    persist_app_config(app);
     sync_tray_menu(app);
     emit_rail_state(app);
     emit_rail_announcement(app, format!("Moved {app_name} to position {}", new_pos + 1));
@@ -1066,7 +1673,7 @@ fn move_app_internal(app: &AppHandle, id: &str, delta: isize) -> Option<usize> {
 }
 
 fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
-    let (removed, live_label, next_active, dir, cfg) = {
+    let (removed, live_label, next_active) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.config.apps.len() <= 1 {
@@ -1093,7 +1700,7 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
             None
         };
 
-        (removed, live_label, next_active, st.config_dir.clone(), st.config.clone())
+        (removed, live_label, next_active)
     };
 
     if let Some(label) = live_label {
@@ -1102,8 +1709,8 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         }
     }
 
-    delete_custom_icon_if_unreferenced(&dir, &removed.icon, &cfg.apps);
-    save_config(&dir, &cfg);
+    persist_app_config(app);
+    schedule_icon_sweep(app);
     sync_tray_menu(app);
 
     if let Some(next_id) = next_active {
@@ -1124,16 +1731,12 @@ fn reorder_apps(app: AppHandle, caller: Webview, ordered_ids: Vec<String>) -> bo
     let updated = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if reorder_apps_in_place(&mut st.config.apps, &ordered_ids) {
-            Some((st.config_dir.clone(), st.config.clone()))
-        } else {
-            None
-        }
+        reorder_apps_in_place(&mut st.config.apps, &ordered_ids)
     };
-    let Some((dir, cfg)) = updated else {
+    if !updated {
         return false;
-    };
-    save_config(&dir, &cfg);
+    }
+    persist_app_config(&app);
     sync_tray_menu(&app);
     emit_rail_state(&app);
     emit_rail_announcement(&app, "Reordered sidebar apps");
@@ -1157,15 +1760,151 @@ fn move_app(app: AppHandle, caller: Webview, id: String, direction: i8) -> Optio
 
 #[tauri::command]
 async fn open_app_editor(app: AppHandle, caller: Webview, edit_id: Option<String>) {
-    if caller.label() != "sidebar" {
+    if caller.label() != SIDEBAR_LABEL {
         return;
     }
-    open_editor_overlay(&app, edit_id);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || open_editor_overlay(&handle, EditorView::App(edit_id)));
+}
+
+#[tauri::command]
+async fn open_settings_overlay(app: AppHandle, caller: Webview) -> Result<(), String> {
+    if caller.label() != SIDEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || open_editor_overlay(&handle, EditorView::Settings(None)))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_settings_state(app: AppHandle, caller: Webview) -> Result<SettingsState, String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let shared = app.state::<SharedState>();
+    let settings = {
+        let st = lock_state(&shared);
+        if !matches!(st.editor_view, Some(EditorView::Settings(_))) {
+            return Err("Settings are closed.".to_owned());
+        }
+        AppSettings::from_config(&st.config)
+    };
+    #[cfg(windows)]
+    let startup = {
+        let brand = lock_state(&shared).branding.name;
+        startup_registry::is_enabled(brand)
+            .map_err(|error| format!("Could not read Windows startup: {error}"))
+    };
+    #[cfg(not(windows))]
+    let startup = Err("Start with Windows is available on Windows.".to_owned());
+    let start_with_windows = startup.as_ref().ok().copied();
+    let mut st = lock_state(&shared);
+    if let Some(EditorView::Settings(initial)) = &mut st.editor_view {
+        *initial = start_with_windows;
+    }
+    Ok(SettingsState {
+        preset: settings.preset(),
+        settings,
+        start_with_windows,
+        startup_error: startup.err(),
+    })
+}
+
+#[cfg(windows)]
+fn register_global_hotkey(
+    app: &AppHandle,
+    value: Option<&str>,
+) -> Result<Option<GlobalHotkey>, String> {
+    GlobalHotkey::start(app.clone(), value, |handle| {
+        handle_tray_action(handle, TrayAction::ToggleWindow);
+    })
+}
+
+#[cfg(windows)]
+fn replace_global_hotkey(app: &AppHandle, value: Option<&str>) -> Result<(), String> {
+    let state = app.state::<Mutex<Option<GlobalHotkey>>>();
+    let previous = state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(previous) = previous {
+        if let Err((previous, error)) = previous.stop() {
+            *state.lock().unwrap_or_else(|error| error.into_inner()) = Some(previous);
+            return Err(format!(
+                "Could not stop the previous global hotkey: {error}"
+            ));
+        }
+    }
+    let next = register_global_hotkey(app, value)?;
+    *state.lock().unwrap_or_else(|error| error.into_inner()) = next;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    caller: Webview,
+    settings: AppSettings,
+    start_with_windows: Option<bool>,
+) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let settings = settings.validated()?;
+    let shared = app.state::<SharedState>();
+    let (dir, mut config, startup_change) = {
+        let st = lock_state(&shared);
+        let Some(EditorView::Settings(initial_startup)) = st.editor_view else {
+            return Err("Settings are closed.".to_owned());
+        };
+        if start_with_windows.is_some() && initial_startup.is_none() {
+            return Err("Windows startup state is unavailable.".to_owned());
+        }
+        let startup_change = start_with_windows.filter(|&enabled| Some(enabled) != initial_startup);
+        (st.config_dir.clone(), st.config.clone(), startup_change)
+    };
+
+    #[cfg(windows)]
+    let hotkey_changed = config.global_hotkey != settings.global_hotkey;
+    settings.apply_to(&mut config);
+    // Synchronous IPC runs on the UI thread alongside the other config writers.
+    save_config(&dir, &config).map_err(|error| format!("Could not save settings: {error}"))?;
+    // Other threads may have edited apps while the file was written.
+    settings.apply_to(&mut lock_state(&shared).config);
+    shared.hibernate_cvar.notify_one();
+    sync_tray_menu(&app);
+
+    #[cfg(windows)]
+    {
+        let mut warnings = Vec::new();
+        if hotkey_changed {
+            if let Err(warning) = replace_global_hotkey(&app, settings.global_hotkey.as_deref()) {
+                warnings.push(warning);
+            }
+        }
+        if let Some(enabled) = startup_change {
+            let brand = lock_state(&shared).branding.name;
+            if let Err(error) = startup_registry::set_enabled(brand, enabled) {
+                warnings.push(format!("Could not change Windows startup: {error}"));
+            }
+        }
+        if !warnings.is_empty() {
+            let warning = warnings.join(" ");
+            log_warn(&warning);
+            let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warning);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = startup_change;
+
+    close_editor_overlay(&app, true);
+    Ok(())
 }
 
 #[tauri::command]
 async fn close_app_editor(app: AppHandle, caller: Webview) {
-    if caller.label() != "app-editor" && caller.label() != "sidebar" {
+    if caller.label() != EDITOR_LABEL && caller.label() != SIDEBAR_LABEL {
         return;
     }
     close_editor_overlay(&app, true);
@@ -1173,25 +1912,64 @@ async fn close_app_editor(app: AppHandle, caller: Webview) {
 
 #[tauri::command]
 fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> {
-    if caller.label() != "app-editor" {
+    if caller.label() != EDITOR_LABEL {
         return None;
     }
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
-    let target = st
-        .editor_target_id
-        .as_deref()
-        .and_then(|id| st.config.apps.iter().find(|a| a.id == id))
-        .cloned();
+    if st.minimized {
+        return None;
+    }
+    let view = st.editor_view.as_ref()?;
+    let target = match view {
+        EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
+        _ => None,
+    };
     let preview_url = target
         .as_ref()
         .and_then(|a| icon_ref_to_preview_url(&a.icon));
     let can_delete = target.is_some() && st.config.apps.len() > 1;
     Some(EditorContext {
+        settings: matches!(view, EditorView::Settings(_)),
+        overlay_generation: st.overlay_backdrop.generation,
+        editor_generation: st.editor_generation,
         app: target,
         preview_url,
         can_delete,
     })
+}
+
+#[tauri::command]
+fn overlay_ready(
+    app: AppHandle,
+    caller: Webview,
+    overlay_generation: u64,
+    editor_generation: u64,
+) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        reveal_editor_overlay(&handle, overlay_generation, editor_generation);
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_overlay_backdrop(
+    app: AppHandle,
+    caller: Webview,
+    overlay_generation: u64,
+) -> Result<Response, String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let shared = app.state::<SharedState>();
+    let bytes = lock_state(&shared)
+        .take_overlay_backdrop(overlay_generation)
+        .unwrap_or_default();
+    Ok(Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1205,11 +1983,7 @@ async fn fetch_website_icon(
         return Err("Unauthorized".to_string());
     }
     let parsed = normalize_user_url(&url)?;
-    let config_dir = {
-        let shared = app.state::<SharedState>();
-        let d = lock_state(&shared).config_dir.clone();
-        d
-    };
+    let generation = editor_generation(&app)?;
     let hint = if name_hint.trim().is_empty() {
         parsed.host_str().unwrap_or("site").to_string()
     } else {
@@ -1217,7 +1991,10 @@ async fn fetch_website_icon(
     };
 
     let icon_ref = tauri::async_runtime::spawn_blocking(move || {
-        fetch_favicon_for_url(&config_dir, &parsed, &hint)
+        let (bytes, format) = fetch_favicon_for_url(&parsed)?;
+        save_editor_icon(&app, generation, |dir| {
+            save_icon_bytes(dir, &bytes, format, &hint)
+        })
     })
     .await
     .map_err(|_| "Icon fetch task failed.".to_string())??;
@@ -1230,22 +2007,66 @@ async fn fetch_website_icon(
     })
 }
 
+fn editor_generation(app: &AppHandle) -> Result<u64, String> {
+    let shared = app.state::<SharedState>();
+    let st = lock_state(&shared);
+    matches!(st.editor_view, Some(EditorView::App(_)))
+        .then_some(st.editor_generation)
+        .ok_or_else(|| "Editor is closed.".to_string())
+}
+
+fn save_editor_icon(
+    app: &AppHandle,
+    generation: u64,
+    save: impl FnOnce(&std::path::Path) -> Result<String, String>,
+) -> Result<String, String> {
+    let shared = app.state::<SharedState>();
+    let _io = shared.icon_io.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = {
+        let st = lock_state(&shared);
+        if !matches!(st.editor_view, Some(EditorView::App(_))) || st.editor_generation != generation
+        {
+            return Err("Editor context changed.".to_string());
+        }
+        st.config_dir.clone()
+    };
+    let icon = save(&dir)?;
+    if editor_generation(app)? != generation {
+        return Err("Editor context changed.".to_string());
+    }
+    Ok(icon)
+}
+
 #[tauri::command]
-fn upload_custom_icon(
+async fn upload_custom_icon(
     app: AppHandle,
     caller: Webview,
-    bytes: Vec<u8>,
-    name_hint: String,
+    request: Request<'_>,
 ) -> Result<IconResult, String> {
     if caller.label() != "app-editor" {
         return Err("Unauthorized".to_string());
     }
-    let config_dir = {
-        let shared = app.state::<SharedState>();
-        let d = lock_state(&shared).config_dir.clone();
-        d
+    let generation = editor_generation(&app)?;
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary image data.".to_string());
     };
-    let icon_ref = save_uploaded_icon(&config_dir, &bytes, &name_hint)?;
+    if bytes.len() > MAX_UPLOAD_ICON_BYTES {
+        return Err("Image must be 2 MB or smaller.".to_string());
+    }
+    let bytes = bytes.clone();
+    let hint = request
+        .headers()
+        .get("x-icon-name")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("custom")
+        .to_owned();
+    let icon_ref = tauri::async_runtime::spawn_blocking(move || {
+        save_editor_icon(&app, generation, |dir| {
+            save_uploaded_icon(dir, &bytes, &hint)
+        })
+    })
+    .await
+    .map_err(|_| "Icon upload task failed.".to_string())??;
     let preview_url = icon_ref_to_preview_url(&icon_ref)
         .ok_or_else(|| "Failed to build icon preview URL.".to_string())?;
     Ok(IconResult {
@@ -1255,7 +2076,7 @@ fn upload_custom_icon(
 }
 
 #[tauri::command]
-async fn save_app_entry(
+fn save_app_entry(
     app: AppHandle,
     caller: Webview,
     existing_id: Option<String>,
@@ -1288,47 +2109,23 @@ async fn save_app_entry(
         String::new()
     };
 
-    let (saved_id, is_new, old_icon, nav_live_label, dir, cfg) = {
+    let (saved_id, is_new, navigate_to) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
 
+        if !matches!(st.editor_view, Some(EditorView::App(_))) {
+            return Err("Editor is closed.".to_owned());
+        }
         if let Some(ref target_id) = existing_id {
             let Some(entry) = st.config.apps.iter_mut().find(|a| a.id == *target_id) else {
                 return Err("Website to edit no longer exists.".to_string());
-            };
-            let old_icon = if entry.icon != clean_icon {
-                Some(entry.icon.clone())
-            } else {
-                None
             };
             let url_changed = entry.url != parsed_url.as_str();
             entry.name = final_name.clone();
             entry.url = parsed_url.as_str().to_string();
             entry.icon = clean_icon;
-            entry.keep_alive = keep_alive;
 
-            if keep_alive {
-                st.keep_alive_ids.insert(target_id.clone());
-                st.inactive_since.remove(target_id);
-            } else {
-                st.keep_alive_ids.remove(target_id);
-            }
-
-            let nav_live_label = if url_changed {
-                st.last_urls.insert(target_id.clone(), parsed_url.clone());
-                st.live_labels.get(target_id).cloned()
-            } else {
-                None
-            };
-
-            (
-                target_id.clone(),
-                false,
-                old_icon,
-                nav_live_label,
-                st.config_dir.clone(),
-                st.config.clone(),
-            )
+            (target_id.clone(), false, url_changed.then_some(parsed_url))
         } else {
             let new_id = slugify_unique_id(&final_name, &parsed_url, &st.config.apps);
             st.config.apps.push(AppConfigEntry {
@@ -1336,39 +2133,21 @@ async fn save_app_entry(
                 name: final_name.clone(),
                 url: parsed_url.as_str().to_string(),
                 icon: clean_icon,
-                keep_alive,
+                keep_alive: false,
+                zoom_factor: None,
             });
-            if keep_alive {
-                st.keep_alive_ids.insert(new_id.clone());
-            }
-            (
-                new_id,
-                true,
-                None,
-                None,
-                st.config_dir.clone(),
-                st.config.clone(),
-            )
+            (new_id, true, None)
         }
     };
 
-    if let Some(old) = old_icon {
-        delete_custom_icon_if_unreferenced(&dir, &old, &cfg.apps);
-    }
-    save_config(&dir, &cfg);
-    sync_tray_menu(&app);
-
-    if let Some(label) = nav_live_label {
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.navigate(parsed_url);
-        }
-    }
+    sync_app_keep_alive(&app, &saved_id, Some(keep_alive), navigate_to);
 
     if is_new {
         activate_app(&app, &saved_id, None, true);
         emit_rail_announcement(&app, format!("Added {final_name}"));
     } else {
         close_editor_overlay(&app, true);
+        sync_window_title(&app);
         emit_rail_state(&app);
         emit_rail_announcement(&app, format!("Updated {final_name}"));
     }
@@ -1380,6 +2159,9 @@ async fn save_app_entry(
 async fn delete_app_entry(app: AppHandle, caller: Webview, id: String) -> Result<(), String> {
     if caller.label() != "app-editor" && caller.label() != "sidebar" {
         return Err("Unauthorized".to_string());
+    }
+    if caller.label() == EDITOR_LABEL {
+        editor_generation(&app)?;
     }
     let res = remove_app_internal(&app, &id);
     if res.is_ok() {
@@ -1394,13 +2176,15 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         return Err("Unauthorized".to_string());
     }
 
-    let (labels_to_close, old_icons, first_id, dir, cfg) = {
+    let (labels_to_close, first_id) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        let defaults = default_config();
+        if !matches!(st.editor_view, Some(EditorView::App(_))) {
+            return Err("Editor is closed.".to_owned());
+        }
+        let mut defaults = default_config();
         let default_ids: HashSet<&str> = defaults.apps.iter().map(|a| a.id.as_str()).collect();
 
-        let old_icons: Vec<String> = st.config.apps.iter().map(|a| a.icon.clone()).collect();
         let mut labels_to_close = Vec::new();
         let removed_ids: Vec<String> = st
             .live_labels
@@ -1419,6 +2203,14 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             st.nav_history.remove(&id);
         }
 
+        for entry in &mut defaults.apps {
+            entry.zoom_factor = st
+                .config
+                .apps
+                .iter()
+                .find(|app| app.id == entry.id)
+                .and_then(|app| app.zoom_factor);
+        }
         st.config.apps = defaults.apps;
         st.keep_alive_ids = keep_alive_ids_from_apps(&st.config.apps);
         let first_id = st
@@ -1428,7 +2220,7 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             .map(|a| a.id.clone())
             .unwrap_or_default();
 
-        (labels_to_close, old_icons, first_id, st.config_dir.clone(), st.config.clone())
+        (labels_to_close, first_id)
     };
 
     for lbl in labels_to_close {
@@ -1436,16 +2228,13 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             let _ = wv.close();
         }
     }
-    for icon in old_icons {
-        delete_custom_icon_if_unreferenced(&dir, &icon, &cfg.apps);
-    }
-
-    save_config(&dir, &cfg);
+    persist_app_config(&app);
     sync_tray_menu(&app);
     if !first_id.is_empty() {
         activate_app(&app, &first_id, None, true);
     } else {
         close_editor_overlay(&app, false);
+        sync_window_title(&app);
         emit_rail_state(&app);
     }
     persist_session_state(&app);
@@ -1454,19 +2243,24 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn get_app_version(caller: Webview) -> String {
-    if caller.label() != "sidebar" {
+fn get_app_version(app: AppHandle, caller: Webview) -> String {
+    if caller.label() != "sidebar"
+        || !lock_state(&app.state::<SharedState>())
+            .branding
+            .updates_enabled
+    {
         return String::new();
     }
     APP_VERSION.to_string()
 }
 
 #[tauri::command]
-async fn check_for_update(caller: Webview) -> Result<UpdateCheckResult, String> {
+async fn check_for_update(app: AppHandle, caller: Webview) -> Result<UpdateCheckResult, String> {
     if caller.label() != "sidebar" {
         return Err("Unauthorized".to_string());
     }
-    let result = tauri::async_runtime::spawn_blocking(check_latest_release)
+    let branding = lock_state(&app.state::<SharedState>()).branding;
+    let result = tauri::async_runtime::spawn_blocking(move || check_latest_release(branding))
         .await
         .map_err(|_| "Update check task failed.".to_string())??;
 
@@ -1483,7 +2277,8 @@ async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdate
         return Err("Unauthorized".to_string());
     }
 
-    let info = tauri::async_runtime::spawn_blocking(check_latest_release)
+    let branding = lock_state(&app.state::<SharedState>()).branding;
+    let info = tauri::async_runtime::spawn_blocking(move || check_latest_release(branding))
         .await
         .map_err(|_| "Update check task failed.".to_string())??;
 
@@ -1518,22 +2313,20 @@ async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdate
         info.current_version, info.latest_version
     ));
     let info_for_dl = info.clone();
-    let staged_path =
-        tauri::async_runtime::spawn_blocking(move || download_and_verify_update(&info_for_dl))
-            .await
-            .map_err(|_| "Update download task failed.".to_string())??;
+    let staged_path = tauri::async_runtime::spawn_blocking(move || {
+        download_and_verify_update(branding, &info_for_dl)
+    })
+    .await
+    .map_err(|_| "Update download task failed.".to_string())??;
 
-    spawn_staged_updater(&staged_path)?;
+    spawn_staged_updater(branding, &staged_path)?;
     log_info(format!(
-        "Verified SHA-256 and launched staged updater for v{}; exiting to swap binary",
+        "Verified Ed25519 signature and SHA-256, then launched staged updater for v{}; exiting to swap binary",
         info.latest_version
     ));
 
     if let Some(window) = app.get_window("main") {
-        if let Some(bounds) = capture_window_bounds(&window) {
-            let shared = app.state::<SharedState>();
-            lock_state(&shared).window_bounds = Some(bounds);
-        }
+        capture_window_bounds(&window);
     }
     persist_session_state(&app);
     mark_clean_shutdown();
@@ -1556,38 +2349,6 @@ async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdate
         opened_browser: false,
         message: format!("Updating to v{}...", info.latest_version),
     })
-}
-
-#[tauri::command]
-fn get_apps(app: AppHandle, caller: Webview) -> Vec<AppInfo> {
-    if caller.label() != "sidebar" {
-        return Vec::new();
-    }
-    let shared = app.state::<SharedState>();
-    let st = lock_state(&shared);
-    st.config
-        .apps
-        .iter()
-        .map(|a| AppInfo {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            url: a.url.clone(),
-            icon: a.icon.clone(),
-        })
-        .collect()
-}
-
-#[tauri::command]
-fn get_active_app(app: AppHandle, caller: Webview) -> Option<String> {
-    if caller.label() != "sidebar" {
-        return None;
-    }
-    let id = current_active_id(&app);
-    if id.is_empty() {
-        None
-    } else {
-        Some(id)
-    }
 }
 
 #[tauri::command]
@@ -1640,91 +2401,89 @@ fn reload_specific_app(app: &AppHandle, id: &str) {
         return;
     };
 
-    let (is_active, label, was_low) = {
+    let (label, needs_activation) = {
         let shared = app.state::<SharedState>();
-        let mut st = lock_state(&shared);
-        let active = st.active_id == id;
-        match st.live_labels.get(id).cloned() {
-            Some(label) => {
-                let was_low = if active {
-                    st.power_low.remove(&label)
-                } else {
-                    false
-                };
-                (active, Some(label), was_low)
-            }
-            None => (active, None, false),
-        }
-    };
-
-    if let Some(label) = label {
-        if let Some(wv) = app.get_webview(&label) {
-            if was_low {
-                if is_keep_alive_runtime(app, id) {
-                    set_keep_alive_low_memory(&wv, false);
-                } else {
-                    resume_webview(&wv);
-                }
-            }
-            perform_webview_navigation(&wv, NavAction::Reload);
-            if is_active {
-                let _ = wv.set_focus();
-            }
-            emit_rail_announcement(app, format!("Reloading {}", entry.name));
+        let st = lock_state(&shared);
+        if st.minimized {
             return;
         }
+        let label = st.live_labels.get(id);
+        let needs_activation = label.is_some_and(|label| {
+            is_suspended_background_tab(&st, id, label)
+                || (st.active_id == id && st.power_low.contains(label))
+        });
+        (label.cloned(), needs_activation)
+    };
+    let Some(mut wv) = label.and_then(|label| app.get_webview(&label)) else {
+        activate_app(app, id, None, true);
+        emit_rail_announcement(app, format!("Reloading {}", entry.name));
+        return;
+    };
+    if needs_activation {
+        activate_app(app, id, None, true);
+        let shared = app.state::<SharedState>();
+        let label = lock_state(&shared).live_labels.get(id).cloned();
+        let Some(active_wv) = label.and_then(|label| app.get_webview(&label)) else {
+            return;
+        };
+        wv = active_wv;
     }
-
-    activate_app(app, &entry.id, None, true);
+    perform_webview_navigation(&wv, NavAction::Reload);
+    if current_active_id(app) == id {
+        let _ = wv.set_focus();
+    }
     emit_rail_announcement(app, format!("Reloading {}", entry.name));
 }
 
-fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
-    let Some(entry) = find_config_app(app, id) else {
-        return;
-    };
-
+fn sync_app_keep_alive(
+    app: &AppHandle,
+    id: &str,
+    requested: Option<bool>,
+    navigate_to: Option<Url>,
+) -> Option<(bool, String)> {
     let shared = app.state::<SharedState>();
-
-    let (now_keep_alive, is_active, minimized, existing_label, spawn_hidden) = {
+    let (enabled, entry_name, power_change, existing_label, spawn_hidden) = {
         let mut st = lock_state(&shared);
-        let enabled = if st.keep_alive_ids.contains(id) {
-            st.keep_alive_ids.remove(id);
-            false
-        } else {
-            st.keep_alive_ids.insert(id.to_string());
-            true
-        };
-
-        let is_active = st.active_id == id;
+        let was_enabled = is_keep_alive_state(&st, id);
+        let entry = set_keep_alive_state(&mut st, id, requested, Instant::now())?;
+        let enabled = entry.keep_alive;
+        if let Some(url) = &navigate_to {
+            st.last_urls.insert(id.to_owned(), url.clone());
+        }
         let minimized = st.minimized;
+        let power_change = was_enabled != enabled && (st.active_id != id || minimized);
         let existing_label = st.live_labels.get(id).cloned();
-
-        let mut spawn_hidden = None;
-        if enabled {
-            st.inactive_since.remove(id);
-            if existing_label.is_none() && !minimized {
-                if let Some(url) = st
-                    .last_urls
-                    .get(id)
-                    .cloned()
-                    .or_else(|| entry.url.parse::<Url>().ok())
-                {
-                    st.next_gen += 1;
-                    let label = format!("{}-{}", entry.id, st.next_gen);
-                    st.live_labels.insert(id.to_string(), label.clone());
-                    st.power_low.insert(label.clone());
-                    spawn_hidden = Some((label, url));
-                }
+        if power_change {
+            if let Some(label) = &existing_label {
+                st.power_low.insert(label.clone());
             }
-        } else if (!is_active || minimized) && existing_label.is_some() {
-            st.inactive_since.insert(id.to_string(), Instant::now());
         }
 
-        (enabled, is_active, minimized, existing_label, spawn_hidden)
-    };
+        let mut spawn_hidden = None;
+        if enabled && power_change && existing_label.is_none() && !minimized {
+            if let Some(url) = st
+                .last_urls
+                .get(id)
+                .cloned()
+                .or_else(|| entry.url.parse().ok())
+            {
+                st.next_gen += 1;
+                let label = format!("{id}-{}", st.next_gen);
+                st.live_labels.insert(id.to_string(), label.clone());
+                st.power_low.insert(label.clone());
+                spawn_hidden = Some((label, url));
+            }
+        }
 
-    shared.hibernate_cvar.notify_one();
+        (
+            enabled,
+            entry.name,
+            power_change,
+            existing_label,
+            spawn_hidden,
+        )
+    };
+    persist_app_config(app);
 
     if let Some((label, url)) = spawn_hidden {
         let mut created = false;
@@ -1734,11 +2493,11 @@ fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
                     let scale = window.scale_factor().unwrap_or(1.0);
                     let logical = phys.to_logical::<f64>(scale);
                     if let Ok(wv) = window.add_child(
-                        build_app_webview(app, entry.id.clone(), &label, url),
+                        build_app_webview(app, id.to_owned(), &label, url),
                         content_origin(),
                         content_size(logical),
                     ) {
-                        attach_app_hooks(app, entry.id.clone(), &wv);
+                        attach_app_hooks(app, id.to_owned(), &wv);
                         let _ = wv.hide();
                         set_keep_alive_low_memory(&wv, true);
                         created = true;
@@ -1754,31 +2513,63 @@ fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
             }
         }
     } else if let Some(label) = existing_label {
-        if !is_active || minimized {
-            if let Some(wv) = app.get_webview(&label) {
-                if now_keep_alive {
-                    resume_webview(&wv);
-                    let _ = wv.hide();
-                    set_keep_alive_low_memory(&wv, true);
-                } else {
-                    set_keep_alive_low_memory(&wv, false);
+        if let Some(wv) = app.get_webview(&label) {
+            if power_change && enabled {
+                resume_webview(&wv);
+                let _ = wv.hide();
+                set_keep_alive_low_memory(&wv, true);
+            }
+            let url_changed = navigate_to.is_some();
+            if let Some(url) = navigate_to {
+                let _ = wv.navigate(url);
+            }
+            if power_change && !enabled {
+                set_keep_alive_low_memory(&wv, false);
+                if !url_changed {
                     save_webview_url(app, id, &label);
-                    suspend_webview(&wv);
                 }
+                suspend_webview(&wv);
             }
         }
     }
 
+    shared.hibernate_cvar.notify_one();
+    sync_tray_menu(app);
+    Some((enabled, entry_name))
+}
+
+fn toggle_keep_alive_for_app(app: &AppHandle, id: &str) {
+    let Some((enabled, name)) = sync_app_keep_alive(app, id, None, None) else {
+        return;
+    };
     emit_rail_state(app);
-    let msg = if now_keep_alive {
-        format!("Keep-alive enabled for {}", entry.name)
+    let msg = if enabled {
+        format!("Keep-alive enabled for {name}")
     } else {
-        format!("Keep-alive disabled for {}", entry.name)
+        format!("Keep-alive disabled for {name}")
     };
     emit_rail_announcement(app, msg);
 }
 
-fn execute_shortcut(app: &AppHandle, action: ShortcutAction) {
+fn store_app_zoom(app: &AppHandle, id: &str, label: &str, factor: f64) {
+    let shared = app.state::<SharedState>();
+    {
+        let mut st = lock_state(&shared);
+        if st.live_labels.get(id).map(String::as_str) != Some(label) {
+            return;
+        }
+        let Some(entry) = st.config.apps.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        if entry.zoom_factor.unwrap_or(DEFAULT_ZOOM) == factor {
+            return;
+        }
+        entry.zoom_factor = Some(factor);
+    }
+    persist_app_config(app);
+}
+
+fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
     match action {
         ShortcutAction::SwitchIndex(idx) => {
             let target = {
@@ -1820,6 +2611,52 @@ fn execute_shortcut(app: &AppHandle, action: ShortcutAction) {
             let active_id = current_active_id(app);
             reset_app_to_home(app, &active_id);
         }
+        ShortcutAction::ToggleAlwaysOnTop | ShortcutAction::Zoom(_) => {
+            let handle = app.clone();
+            let label = label.to_owned();
+            let _ = app.run_on_main_thread(move || {
+                if action == ShortcutAction::ToggleAlwaysOnTop
+                    && matches!(
+                        label.as_str(),
+                        TITLEBAR_LABEL | SIDEBAR_LABEL | EDITOR_LABEL
+                    )
+                {
+                    toggle_window_pin(&handle);
+                    return;
+                }
+
+                let (id, zoom) = {
+                    let shared = handle.state::<SharedState>();
+                    let st = lock_state(&shared);
+                    let id = &st.active_id;
+                    if st.minimized
+                        || st.editor_view.is_some()
+                        || st.live_labels.get(id).map(String::as_str) != Some(label.as_str())
+                    {
+                        return;
+                    }
+                    let zoom = st
+                        .config
+                        .apps
+                        .iter()
+                        .find(|entry| &entry.id == id)
+                        .and_then(|entry| entry.zoom_factor)
+                        .unwrap_or(DEFAULT_ZOOM);
+                    (id.clone(), zoom)
+                };
+                if let ShortcutAction::Zoom(step) = action {
+                    let next = step.apply(zoom);
+                    if let Some(wv) = handle.get_webview(&label) {
+                        // Wry applies this through ICoreWebView2Controller::SetZoomFactor.
+                        if wv.set_zoom(next).is_ok() {
+                            store_app_zoom(&handle, &id, &label, next);
+                        }
+                    }
+                } else {
+                    toggle_window_pin(&handle);
+                }
+            });
+        }
     }
 }
 
@@ -1832,8 +2669,10 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
         ContextMenuAction::Reload => reload_specific_app(app, app_id),
         ContextMenuAction::ResetHome => reset_app_to_home(app, app_id),
         ContextMenuAction::CopyUrl => {
-            if let Some(url) = resolve_app_current_url(app, app_id) {
-                if copy_text_to_clipboard(url.as_str()) {
+            if let (Some(window), Some(url)) =
+                (app.get_window("main"), resolve_app_current_url(app, app_id))
+            {
+                if copy_text_to_clipboard(&window, url.as_str()) {
                     emit_rail_announcement(app, format!("Copied URL for {}", entry.name));
                 }
             }
@@ -1845,8 +2684,9 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
             }
         }
         ContextMenuAction::HibernateNow => {
-            if hibernate_tab(app, app_id) {
+            if hibernate_tab(app, app_id, |st, id| can_hibernate_tab(st, id, true)) {
                 trim_process_working_set();
+                emit_rail_state(app);
                 emit_rail_announcement(app, format!("Put {} to sleep", entry.name));
             }
         }
@@ -1857,7 +2697,9 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
         ContextMenuAction::MoveDown => {
             let _ = move_app_internal(app, app_id, 1);
         }
-        ContextMenuAction::EditApp => open_editor_overlay(app, Some(app_id.to_string())),
+        ContextMenuAction::EditApp => {
+            open_editor_overlay(app, EditorView::App(Some(app_id.to_string())))
+        }
         ContextMenuAction::RemoveApp => {
             let _ = remove_app_internal(app, app_id);
         }
@@ -2061,7 +2903,7 @@ fn handle_window_resize(
 ) {
     let is_visible = is_window_really_visible(window);
 
-    let (action, minimize_to_tray) = {
+    let (action, minimize_to_tray, closed_generation) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         let action = classify_window_resize(
@@ -2070,17 +2912,18 @@ fn handle_window_resize(
             physical_size.height,
             st.minimized,
         );
-        match action {
-            ResizeAction::Minimize => st.minimized = true,
-            ResizeAction::Restore => st.minimized = false,
-            ResizeAction::Ignore | ResizeAction::Layout => {}
-        }
-        (action, st.config.minimize_to_tray)
+        let closed_generation = if action == ResizeAction::Minimize {
+            st.mark_window_minimized()
+        } else {
+            None
+        };
+        (action, st.config.minimize_to_tray, closed_generation)
     };
 
     match action {
         ResizeAction::Ignore => {}
         ResizeAction::Minimize => {
+            notify_overlay_backdrop(app, "overlay-backdrop-cleared", closed_generation);
             if minimize_to_tray {
                 hide_window_reliable(window);
             }
@@ -2090,26 +2933,30 @@ fn handle_window_resize(
             ));
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                on_window_minimized(&handle, false);
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || on_window_minimized(&app, false));
             });
         }
-        ResizeAction::Restore => {
-            let logical = physical_size.to_logical::<f64>(scale);
-            let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                on_window_restored(&handle, logical);
-            });
-        }
+        ResizeAction::Restore => schedule_window_restore(app, window),
         ResizeAction::Layout => {
             let logical = physical_size.to_logical::<f64>(scale);
-            if let Some(bounds) = capture_window_bounds(window) {
-                let shared = app.state::<SharedState>();
-                lock_state(&shared).window_bounds = Some(bounds);
-            }
+            capture_window_bounds(window);
             layout_visible_webviews(app, logical);
             emit_titlebar_maximized(app);
+            let shared = app.state::<SharedState>();
+            if !lock_state(&shared).pending_restore_actions.is_empty() {
+                schedule_window_restore(app, window);
+            }
         }
     }
+}
+
+fn schedule_window_restore(app: &AppHandle, window: &Window) {
+    let handle = app.clone();
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = handle.run_on_main_thread(move || on_window_restored(&window, None));
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2117,6 +2964,8 @@ fn handle_window_resize(
 struct TitlebarState {
     app_name: String,
     maximized: bool,
+    focused: bool,
+    always_on_top: bool,
     rail: RailState,
 }
 
@@ -2125,14 +2974,101 @@ fn get_titlebar_state(app: AppHandle, caller: Webview) -> Option<TitlebarState> 
     if caller.label() != TITLEBAR_LABEL {
         return None;
     }
-    let maximized = caller.window().is_maximized().unwrap_or(false);
+    let window = caller.window();
+    let maximized = window.is_maximized().unwrap_or(false);
+    let focused = window.is_focused().unwrap_or(false);
+    let always_on_top = window.is_always_on_top().unwrap_or(false);
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
     Some(TitlebarState {
-        app_name: st.app_name.to_string(),
+        app_name: st.branding.name.to_string(),
         maximized,
+        focused,
+        always_on_top,
         rail: build_rail_state(&st),
     })
+}
+
+fn toggle_window_pin(app: &AppHandle) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if let Ok(pinned) = window.is_always_on_top() {
+        if window.set_always_on_top(!pinned).is_ok() {
+            let _ = app.emit_to(TITLEBAR_LABEL, "always-on-top-changed", !pinned);
+        }
+    }
+}
+
+#[tauri::command]
+fn toggle_always_on_top(app: AppHandle, caller: Webview) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    toggle_window_pin(&app);
+}
+
+#[tauri::command]
+fn get_working_set_mb(caller: Webview) -> Option<u64> {
+    if caller.label() != TITLEBAR_LABEL {
+        return None;
+    }
+    process_working_set_mb()
+}
+
+#[tauri::command]
+fn sleep_all_inactive_tabs(app: AppHandle, caller: Webview) -> Option<usize> {
+    if caller.label() != TITLEBAR_LABEL {
+        return None;
+    }
+    let ids = {
+        let shared = app.state::<SharedState>();
+        let ids = sleep_all_inactive_ids(&lock_state(&shared));
+        ids
+    };
+    let count = ids
+        .iter()
+        .filter(|id| hibernate_tab(&app, id, |st, id| can_hibernate_tab(st, id, false)))
+        .count();
+    trim_process_working_set();
+    emit_rail_state(&app);
+    Some(count)
+}
+
+fn select_copy_url(live: Option<&str>, configured: &str) -> Option<Url> {
+    fn parse(raw: &str) -> Option<Url> {
+        let (scheme, address) = raw.split_once("://")?;
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || address.starts_with('/')
+            || raw.contains('\\')
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        raw.parse::<Url>().ok().filter(|url| url.has_host())
+    }
+    live.and_then(parse).or_else(|| parse(configured))
+}
+
+#[tauri::command]
+fn copy_active_app_url(app: AppHandle, caller: Webview) -> bool {
+    if caller.label() != TITLEBAR_LABEL {
+        return false;
+    }
+    let (label, configured) = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        let Some(entry) = st.config.apps.iter().find(|entry| entry.id == st.active_id) else {
+            return false;
+        };
+        (st.live_labels.get(&entry.id).cloned(), entry.url.clone())
+    };
+    // On Windows, Webview::url reads the live WebView2 Source().
+    let live = label
+        .and_then(|label| app.get_webview(&label))
+        .and_then(|wv| wv.url().ok());
+    select_copy_url(live.as_ref().map(Url::as_str), &configured)
+        .is_some_and(|url| copy_text_to_clipboard(&caller.window(), url.as_str()))
 }
 
 // Sync command: runs on the main thread, so `start_dragging` starts the native move loop
@@ -2171,20 +3107,23 @@ fn resolve_config_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct AppBranding {
     pub name: &'static str,
     pub mutex_name: &'static str,
+    updates_enabled: bool,
 }
 
 pub const ARKESIA_BRANDING: AppBranding = AppBranding {
     name: "Arkesia",
     mutex_name: "Local\\ArkesiaDualWebViewSingleInstance",
+    updates_enabled: false,
 };
 
 pub const LOA_DOCK_BRANDING: AppBranding = AppBranding {
     name: "LOA Dock",
     mutex_name: "Local\\LoaDockDualWebViewSingleInstance",
+    updates_enabled: true,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2193,7 +3132,7 @@ pub fn run() {
 }
 
 pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::Wry>) {
-    if handle_update_cli_args() {
+    if handle_update_cli_args(branding, std::env::args_os()) {
         return;
     }
 
@@ -2227,8 +3166,10 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
         .invoke_handler(tauri::generate_handler![
             get_titlebar_state,
             titlebar_action,
-            get_apps,
-            get_active_app,
+            toggle_always_on_top,
+            get_working_set_mb,
+            sleep_all_inactive_tabs,
+            copy_active_app_url,
             get_rail_state,
             switch_app,
             reload_app,
@@ -2238,8 +3179,13 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             reorder_apps,
             move_app,
             open_app_editor,
+            open_settings_overlay,
             close_app_editor,
             get_editor_context,
+            overlay_ready,
+            get_overlay_backdrop,
+            get_settings_state,
+            save_settings,
             fetch_website_icon,
             upload_custom_icon,
             save_app_entry,
@@ -2253,6 +3199,9 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             let config_dir = resolve_config_dir(app.handle());
             let _logs_dir = init_logging(&config_dir, branding.name, APP_VERSION);
             let cfg = load_or_init_config(&config_dir);
+            #[cfg(windows)]
+            let global_hotkey = cfg.global_hotkey.clone();
+            sweep_orphan_icons(&config_dir, &cfg.apps);
             let session = load_session_state(&config_dir);
             log_info(format!(
                 "Loaded config ({} apps, hibernate={}s, min_hibernate={}s, close_to_tray={})",
@@ -2267,18 +3216,30 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 .decorations(false)
                 .shadow(true)
                 .background_color(DARK_BG);
-            if let Some(bounds) = session.window.and_then(WindowBounds::sanitized) {
+            let saved_bounds = session.window.filter(|bounds| {
+                app.available_monitors().is_ok_and(|monitors| {
+                    monitors.iter().any(|monitor| {
+                        bounds.intersects_monitor(
+                            *monitor.position(),
+                            *monitor.size(),
+                            monitor.scale_factor(),
+                        )
+                    })
+                })
+            });
+            if let Some(bounds) = saved_bounds {
                 win_builder = win_builder
                     .inner_size(bounds.width as f64, bounds.height as f64)
                     .position(bounds.x as f64, bounds.y as f64);
-                if bounds.maximized {
-                    win_builder = win_builder.maximized(true);
-                }
             } else {
                 win_builder = win_builder.inner_size(INITIAL_WIDTH, INITIAL_HEIGHT);
             }
 
             let window = win_builder.build()?;
+            let initial_bounds = saved_bounds.or_else(|| normal_window_bounds(&window));
+            if saved_bounds.is_some_and(|bounds| bounds.maximized) {
+                window.maximize()?;
+            }
 
             let scale = window.scale_factor().unwrap_or(1.0);
             let initial_logical = window
@@ -2288,25 +3249,27 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
 
             let startup_plan = plan_startup_tabs(&cfg.apps, session.last_active_app_id.as_deref());
             let keep_alive_ids = keep_alive_ids_from_apps(&cfg.apps);
-            let start_hibernation_thread =
-                cfg.hibernate_after_secs > 0 || cfg.minimized_hibernate_after_secs > 0;
             let tray_apps = cfg.apps.clone();
             let tray_minimize = cfg.minimize_to_tray;
             let tray_close = cfg.close_to_tray;
 
             app.manage(SharedState {
                 inner: Mutex::new(AppState {
-                    app_name: branding.name,
+                    branding,
                     config: cfg,
                     config_dir,
-                    editor_open: false,
-                    editor_target_id: None,
+                    editor_view: None,
+                    editor_generation: 0,
+                    overlay_backdrop: Default::default(),
+                    editor_revealed: false,
                     active_id: String::new(),
                     next_gen: 0,
                     minimized: false,
                     shutting_down: false,
                     quitting: false,
-                    window_bounds: session.window,
+                    window_bounds: initial_bounds,
+                    chrome_recovery: HashMap::new(),
+                    pending_restore_actions: Vec::new(),
                     live_labels: HashMap::new(),
                     inactive_since: HashMap::new(),
                     last_urls: HashMap::new(),
@@ -2316,6 +3279,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     nav_history: HashMap::new(),
                 }),
                 hibernate_cvar: Condvar::new(),
+                icon_io: Mutex::new(()),
             });
 
             let mut live_labels = HashMap::new();
@@ -2353,40 +3317,20 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 st.live_labels = live_labels;
                 st.power_low = power_low;
             }
+            sync_window_title(app.handle());
 
-            let sidebar = window.add_child(
-                WebviewBuilder::new("sidebar", WebviewUrl::App("index.html".into()))
-                    .background_color(tauri::window::Color(20, 20, 24, 255))
-                    .additional_browser_args(BROWSER_ARGS)
-                    .disable_drag_drop_handler()
-                    .zoom_hotkeys_enabled(false),
+            add_chrome_webview(
+                &window,
+                "sidebar",
                 sidebar_origin(),
                 sidebar_size(initial_logical.height),
             )?;
-            attach_shortcut_hook(app.handle(), &sidebar, current_app_count, execute_shortcut);
-            attach_process_failed_hook(
-                app.handle(),
-                "sidebar".to_string(),
-                &sidebar,
-                handle_webview_process_failed,
-            );
-
-            let titlebar = window.add_child(
-                WebviewBuilder::new(TITLEBAR_LABEL, WebviewUrl::App("titlebar.html".into()))
-                    .background_color(tauri::window::Color(20, 20, 24, 255))
-                    .additional_browser_args(BROWSER_ARGS)
-                    .disable_drag_drop_handler()
-                    .zoom_hotkeys_enabled(false),
+            add_chrome_webview(
+                &window,
+                TITLEBAR_LABEL,
                 LogicalPosition::new(0.0, 0.0),
                 titlebar_size(initial_logical),
             )?;
-            attach_shortcut_hook(app.handle(), &titlebar, current_app_count, execute_shortcut);
-            attach_process_failed_hook(
-                app.handle(),
-                TITLEBAR_LABEL.to_string(),
-                &titlebar,
-                handle_webview_process_failed,
-            );
 
             // Re-apply decorations(false) at runtime: guarantees the native caption is gone and,
             // in multi-webview windows (where Tauri skips it at creation), attaches Tauri's
@@ -2395,23 +3339,25 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             let _ = window.set_decorations(false);
 
             // Delayed silent update check so startup stays instantaneous.
-            let update_check_handle = app.handle().clone();
-            thread::spawn(move || {
-                thread::sleep(std::time::Duration::from_secs(8));
-                if let Ok(info) = check_latest_release() {
-                    if info.update_available {
-                        log_info(format!(
-                            "Background update check found v{} (current v{})",
-                            info.latest_version, info.current_version
-                        ));
-                        let _ = update_check_handle.emit_to("sidebar", "update-available", info);
+            if branding.updates_enabled {
+                let update_check_handle = app.handle().clone();
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_secs(8));
+                    if let Ok(info) = check_latest_release(branding) {
+                        if info.update_available {
+                            log_info(format!(
+                                "Background update check found v{} (current v{})",
+                                info.latest_version, info.current_version
+                            ));
+                            let _ = update_check_handle.emit_to("sidebar", "update-available", info);
+                        }
                     }
-                }
-            });
+                });
+            }
 
             let _ = setup_tray(
                 app.handle(),
-                branding.name,
+                branding,
                 &tray_apps,
                 tray_minimize,
                 tray_close,
@@ -2426,7 +3372,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             if let Some(listener) = wake_listener {
                 listener.start(app.handle().clone(), |handle| {
                     log_info("Woken by second instance launch");
-                    show_main_window(handle);
+                    show_main_window(handle, None);
                 });
             }
 
@@ -2440,12 +3386,24 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 if let Some((action, app_id)) = parsed {
                     let handle = menu_app_handle.clone();
                     tauri::async_runtime::spawn(async move {
-                        handle_context_menu_action(&handle, action, &app_id);
+                        if matches!(
+                            action,
+                            ContextMenuAction::Reload
+                                | ContextMenuAction::ToggleKeepAlive
+                                | ContextMenuAction::EditApp
+                        ) {
+                            let app = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                handle_context_menu_action(&app, action, &app_id);
+                            });
+                        } else {
+                            handle_context_menu_action(&handle, action, &app_id);
+                        }
                     });
                 }
             });
 
-            if start_hibernation_thread {
+            {
                 let bg_app = app.handle().clone();
                 thread::spawn(move || {
                     let shared = bg_app.state::<SharedState>();
@@ -2463,12 +3421,15 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                             drop(st);
                             let mut closed_any = false;
                             for id in due_ids {
-                                if hibernate_tab(&bg_app, &id) {
+                                if hibernate_tab(&bg_app, &id, |st, id| {
+                                    is_hibernation_due(st, id, Instant::now())
+                                }) {
                                     closed_any = true;
                                 }
                             }
                             if closed_any {
                                 trim_process_working_set();
+                                emit_rail_state(&bg_app);
                             }
                             st = lock_state(&shared);
                             continue;
@@ -2501,11 +3462,11 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     let scale = win_handle.scale_factor().unwrap_or(1.0);
                     handle_window_resize(&app_handle, &win_handle, *physical_size, scale);
                 }
+                WindowEvent::Focused(focused) => {
+                    let _ = app_handle.emit_to(TITLEBAR_LABEL, "titlebar-focused", *focused);
+                }
                 WindowEvent::Moved(_) => {
-                    if let Some(bounds) = capture_window_bounds(&win_handle) {
-                        let shared = app_handle.state::<SharedState>();
-                        lock_state(&shared).window_bounds = Some(bounds);
-                    }
+                    capture_window_bounds(&win_handle);
                 }
                 WindowEvent::ScaleFactorChanged {
                     scale_factor,
@@ -2518,24 +3479,22 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     }
                 }
                 WindowEvent::CloseRequested { api, .. } => {
-                    let (quitting, close_to_tray, should_minimize) = {
+                    let (quitting, close_to_tray, should_minimize, closed_generation) = {
                         let shared = app_handle.state::<SharedState>();
                         let mut st = lock_state(&shared);
                         let quitting = st.quitting;
                         let close_to_tray = st.config.close_to_tray;
-                        let should_min = if !quitting && close_to_tray && !st.minimized {
-                            st.minimized = true;
-                            true
+                        let should_min = !quitting && close_to_tray && !st.minimized;
+                        let closed_generation = if should_min {
+                            st.mark_window_minimized()
                         } else {
-                            false
+                            None
                         };
-                        (quitting, close_to_tray, should_min)
+                        (quitting, close_to_tray, should_min, closed_generation)
                     };
                     if !quitting && close_to_tray {
-                        if let Some(bounds) = capture_window_bounds(&win_handle) {
-                            let shared = app_handle.state::<SharedState>();
-                            lock_state(&shared).window_bounds = Some(bounds);
-                        }
+                        notify_overlay_backdrop(&app_handle, "overlay-backdrop-cleared", closed_generation);
+                        capture_window_bounds(&win_handle);
                         api.prevent_close();
                         // Hide the OS window synchronously BEFORE suspending child webviews,
                         // enforcing Win32 SW_HIDE even if tao's cached visibility flag drifted.
@@ -2547,15 +3506,15 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                         if should_minimize {
                             let handle = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
-                                on_window_minimized(&handle, false);
+                                let app = handle.clone();
+                                let _ = handle.run_on_main_thread(move || {
+                                    on_window_minimized(&app, false);
+                                });
                             });
                         }
                     } else {
                         log_info("Main window closing (quit)");
-                        if let Some(bounds) = capture_window_bounds(&win_handle) {
-                            let shared = app_handle.state::<SharedState>();
-                            lock_state(&shared).window_bounds = Some(bounds);
-                        }
+                        capture_window_bounds(&win_handle);
                         persist_session_state(&app_handle);
                         mark_clean_shutdown();
                     }
@@ -2563,14 +3522,37 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 WindowEvent::Destroyed => {
                     let shared = app_handle.state::<SharedState>();
                     let mut st = lock_state(&shared);
+                    st.invalidate_editor_overlay();
                     st.shutting_down = true;
                     shared.hibernate_cvar.notify_all();
                 }
                 _ => {}
             });
 
+            #[cfg(windows)]
+            {
+                let hotkey = register_global_hotkey(app.handle(), global_hotkey.as_deref())
+                    .unwrap_or_else(|error| {
+                        log_warn(error);
+                        None
+                    });
+                app.manage(Mutex::new(hotkey));
+            }
             Ok(())
         })
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                #[cfg(windows)]
+                if let Some(state) = _app.try_state::<Mutex<Option<GlobalHotkey>>>() {
+                    let hotkey = state.lock().unwrap_or_else(|error| error.into_inner()).take();
+                    if let Some(hotkey) = hotkey {
+                        if let Err((_, error)) = hotkey.stop() {
+                            log_warn(format!("Could not stop global hotkey during shutdown: {error}"));
+                        }
+                    }
+                }
+            }
+        });
 }
