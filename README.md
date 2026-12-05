@@ -52,58 +52,6 @@ Configured in `config.json` on first launch:
 | `Ctrl+` / `Ctrl-` / `Ctrl+0` / `Ctrl+Scroll` | Zoom current app in / out / reset (`0.50`–`2.00`) |
 | `Alt+Up` / `Alt+Down` | Reorder apps in sidebar |
 
-## Configuration (`config.json`)
 
-LOA Dock stores `config.json` in the application config directory (accessible from the tray menu). Example with default values:
-
-```json
-{
-  "version": 1,
-  "hibernateAfterSecs": 60,
-  "minimizedHibernateAfterSecs": 60,
-  "minimizeToTray": true,
-  "closeToTray": true,
-  "globalHotkey": "Ctrl+Shift+L",
-  "apps": [
-    {
-      "id": "neria",
-      "name": "Neria",
-      "url": "https://neria.lol/",
-      "icon": "icons/app2.png",
-      "keepAlive": true
-    }
-  ]
-}
-```
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `version` | `number` | `1` | Config schema version |
-| `hibernateAfterSecs` | `number` | `60` | Idle seconds before inactive tabs hibernate (`0`–`86400`) |
-| `minimizedHibernateAfterSecs` | `number` | `60` | Idle seconds before tabs hibernate when minimized or in tray (`0`–`86400`) |
-| `minimizeToTray` | `boolean` | `true` | Hide window to system tray when minimized |
-| `closeToTray` | `boolean` | `true` | Hide window to system tray when closed |
-| `globalHotkey` | `string \| null` | `"Ctrl+Shift+L"` | Global summon/hide shortcut, or `null` when disabled |
-| `apps[].keepAlive` | `boolean` | `false` | Keep tab active in background instead of hibernating (`true` for Neria by default) |
-| `apps[].zoomFactor` | `number` (optional) | omitted (`1.0`) | Per-app zoom factor (`0.50`–`2.00`); omitted when at `100%` |
-
-## Building from Source (Windows)
-
-Requires [Rust](https://rustup.rs/) and WebView2 (pre-installed on Windows 10/11).
-
-```powershell
-cd src-tauri
-cargo build --release --bin loa-dock
-```
-
-The compiled executable will be at `src-tauri\target\release\loa-dock.exe`.
-
-## Release Signing
-
-Generate the Ed25519 keypair once with Node.js. Use an existing private directory outside the repository. Node.js is also required for the release-signing tests.
-
-```powershell
-node scripts/ed25519-release.mjs keygen --out "$env:USERPROFILE\loa-dock-private\release-key.pem"
-```
 
 In GitHub's **Settings → Secrets and variables → Actions**, store the complete private PEM in the `LOA_DOCK_SIGNING_KEY` secret. Keep the PEM private and outside Git. Set the `LOA_DOCK_UPDATE_PUBKEY` Actions variable to the printed 64-character public hex key, or pin it in `RELEASE_SIGNING_PUBLIC_KEY_HEX` in `src-tauri/src/updater.rs`. To pin a key for a local build, set `LOA_DOCK_UPDATE_PUBKEY` in the shell before running Cargo. The updater requires a pinned key and a valid `SHA256SUMS.txt.sig` for automatic installation.
