@@ -14,6 +14,10 @@ const form = document.getElementById("editor-form");
 const urlInput = document.getElementById("url-input");
 const nameInput = document.getElementById("name-input");
 const keepAliveInput = document.getElementById("keep-alive-input");
+const readFilesSection = document.getElementById("read-files");
+const readFilesNote = document.getElementById("read-files-note");
+const readFilesList = document.getElementById("read-files-list");
+const linkReadFileBtn = document.getElementById("link-read-file-btn");
 const customizeDetails = document.getElementById("customize-details");
 const iconImg = document.getElementById("icon-img");
 const iconInitials = document.getElementById("icon-initials");
@@ -44,6 +48,9 @@ const hotkeyEnabled = document.getElementById("hotkey-enabled");
 const globalHotkey = document.getElementById("global-hotkey");
 
 let editingId = null;
+let editorGeneration = 0;
+let readFilesOrigin = null;
+let readFiles = [];
 let currentIconRef = "";
 let currentPreviewUrl = "";
 let iconManuallySet = false;
@@ -183,6 +190,59 @@ function setBusy(state) {
   uploadIconBtn.disabled = state;
   deleteBtn.disabled = state;
   resetDefaultsBtn.disabled = state;
+  updateReadFilesControls();
+}
+
+function httpsOrigin(raw) {
+  try {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const url = new URL(trimmed.includes("://") ? trimmed : "https://" + trimmed);
+    return url.protocol === "https:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateReadFilesControls() {
+  const origin = httpsOrigin(urlInput.value);
+  const sameOrigin = origin && origin === readFilesOrigin;
+  readFilesNote.textContent = sameOrigin
+    ? "This website can read linked files each time it opens. Changes take effect when you save."
+    : origin
+      ? "Save the new website origin before linking files. Saving removes existing links."
+      : "File linking requires an HTTPS website.";
+  linkReadFileBtn.disabled = busy || !sameOrigin || readFiles.length >= 8;
+  for (const button of readFilesList.querySelectorAll("button")) button.disabled = busy;
+}
+
+function renderReadFiles() {
+  readFilesList.replaceChildren(...readFiles.map((path, index) => {
+    const row = document.createElement("li");
+    const text = document.createElement("div");
+    const name = document.createElement("strong");
+    name.className = "read-file-name";
+    name.textContent = path.split("\\").at(-1);
+    const fullPath = document.createElement("span");
+    fullPath.className = "read-file-path muted";
+    fullPath.textContent = path;
+    fullPath.title = path;
+    text.append(name, fullPath);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "link-btn link-danger";
+    button.textContent = "Revoke";
+    button.setAttribute("aria-label", "Revoke " + name.textContent);
+    button.addEventListener("click", () => {
+      readFiles.splice(index, 1);
+      renderReadFiles();
+      (readFilesList.querySelectorAll("button")[index] ??
+        readFilesList.querySelector("button") ?? linkReadFileBtn).focus();
+    });
+    row.append(text, button);
+    return row;
+  }));
+  updateReadFilesControls();
 }
 
 function looksFetchableUrl(raw) {
@@ -313,6 +373,10 @@ async function loadContext() {
 }
 
 function loadWebsiteContext(ctx) {
+  editorGeneration = ctx.editorGeneration;
+  readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
+  readFiles = ctx.app?.persistentReadFiles ?? [];
+  readFilesSection.hidden = !ctx.app;
   if (ctx.app) {
     editingId = ctx.app.id;
     titleEl.textContent = "Edit Website";
@@ -344,6 +408,7 @@ function loadWebsiteContext(ctx) {
   }
 
   updateIconPreview();
+  renderReadFiles();
   urlInput.focus();
   urlInput.select();
 }
@@ -458,11 +523,31 @@ cancelBtn.addEventListener("click", closeEditor);
 
 urlInput.addEventListener("input", () => {
   updateIconPreview();
+  updateReadFilesControls();
   clearTimeout(fetchTimer);
   if (!iconManuallySet && looksFetchableUrl(urlInput.value)) {
     fetchTimer = setTimeout(() => {
       autoFetchIcon(false);
     }, 650);
+  }
+});
+
+linkReadFileBtn.addEventListener("click", async () => {
+  if (linkReadFileBtn.disabled) return;
+  const generation = editorGeneration;
+  showError("");
+  setBusy(true);
+  try {
+    const path = await invoke("pick_persistent_read_file", { editorGeneration: generation });
+    if (path && editorGeneration === generation &&
+        !readFiles.some((existing) => existing.toLowerCase() === path.toLowerCase())) {
+      readFiles.push(path);
+      renderReadFiles();
+    }
+  } catch (err) {
+    if (editorGeneration === generation) showError(String(err));
+  } finally {
+    setBusy(false);
   }
 });
 
@@ -550,6 +635,8 @@ form.addEventListener("submit", async (e) => {
       url: rawUrl,
       icon: currentIconRef,
       keepAlive: keepAliveInput.checked,
+      editorGeneration,
+      persistentReadFiles: readFiles,
     });
   } catch (err) {
     showError(String(err));

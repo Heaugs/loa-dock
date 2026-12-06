@@ -31,6 +31,128 @@ pub struct AppConfigEntry {
     pub keep_alive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persistent_read_files: Vec<String>,
+}
+
+pub const MAX_PERSISTENT_READ_FILES: usize = 8;
+
+pub fn sanitize_read_file(path: &str) -> Option<String> {
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            format!(r"\\{}", &rest[4..])
+        } else if rest.starts_with('\\') {
+            return None;
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        path.to_owned()
+    };
+    let (tail, min_components) = if let Some(tail) = path.strip_prefix(r"\\") {
+        (tail, 3)
+    } else if path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(1..3) == Some(b":\\")
+    {
+        (&path[3..], 1)
+    } else {
+        return None;
+    };
+    let mut count = 0;
+    for part in tail.split('\\') {
+        count += 1;
+        if part.is_empty()
+            || part.starts_with(' ')
+            || part.ends_with([' ', '.'])
+            || part
+                .chars()
+                .any(|c| c.is_control() || r#"<>:"/|?*~"#.contains(c))
+        {
+            return None;
+        }
+        let stem = part.split('.').next()?.trim_end().to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        }) || (min_components == 3
+            && count == 2
+            && ["PIPE", "MAILSLOT", "IPC$"]
+                .iter()
+                .any(|s| part.eq_ignore_ascii_case(s)))
+        {
+            return None;
+        }
+    }
+    (count >= min_components).then_some(path)
+}
+
+pub fn sanitize_read_files(paths: Vec<String>) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for file in paths.iter().filter_map(|path| sanitize_read_file(path)) {
+        if !files.iter().any(|existing| same_read_path(existing, &file)) {
+            files.push(file);
+            if files.len() == MAX_PERSISTENT_READ_FILES {
+                break;
+            }
+        }
+    }
+    files
+}
+
+#[cfg(windows)]
+pub fn same_read_path(a: &str, b: &str) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CompareStringOrdinal(
+            a: *const u16,
+            alen: i32,
+            b: *const u16,
+            blen: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+    let a: Vec<u16> = a.encode_utf16().collect();
+    let b: Vec<u16> = b.encode_utf16().collect();
+    // CSTR_EQUAL
+    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+}
+
+#[cfg(not(windows))]
+pub fn same_read_path(a: &str, b: &str) -> bool {
+    a.to_uppercase() == b.to_uppercase()
+}
+
+pub fn https_origin(url: &Url) -> Option<String> {
+    (url.scheme() == "https" && url.host_str().is_some())
+        .then(|| url.origin().ascii_serialization())
+}
+
+pub fn same_https_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == "https" && b.scheme() == "https" && a.origin() == b.origin()
+}
+
+pub fn files_for_app_save(
+    previous_url: Option<&str>,
+    url: &Url,
+    files: Vec<String>,
+) -> Vec<String> {
+    if https_origin(url).is_none()
+        || previous_url
+            .is_some_and(|old| !Url::parse(old).is_ok_and(|old| same_https_origin(&old, url)))
+    {
+        return Vec::new();
+    }
+    sanitize_read_files(files)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -247,6 +369,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app2.png".to_string(),
                 keep_alive: true,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "lostark-bible".to_string(),
@@ -255,6 +378,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app1.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "loa-sim".to_string(),
@@ -263,6 +387,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app3.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "loseii".to_string(),
@@ -271,6 +396,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app4.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "maxroll".to_string(),
@@ -279,6 +405,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app5.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "honing-forecast".to_string(),
@@ -287,6 +414,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app6.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
             AppConfigEntry {
                 id: "bid-calc".to_string(),
@@ -295,6 +423,7 @@ pub fn default_config() -> AppConfig {
                 icon: "icons/app7.png".to_string(),
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             },
         ],
     }
@@ -448,6 +577,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
         } else {
             String::new()
         };
+        let persistent_read_files = files_for_app_save(None, &url, entry.persistent_read_files);
         valid_apps.push(AppConfigEntry {
             id,
             name,
@@ -455,6 +585,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             icon,
             keep_alive: entry.keep_alive,
             zoom_factor: entry.zoom_factor.and_then(sanitize_zoom),
+            persistent_read_files,
         });
     }
 
@@ -528,6 +659,123 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_paths_accept_full_drive_and_unc_paths_and_normalize_verbatim() {
+        for (input, expected) in [
+            (r"C:\fixtures\db file.db", r"C:\fixtures\db file.db"),
+            (r"\\?\c:\fixtures\meter.db", r"c:\fixtures\meter.db"),
+            (r"\\server\share\file", r"\\server\share\file"),
+            (r"\\?\uNc\server\share\file", r"\\server\share\file"),
+        ] {
+            assert_eq!(sanitize_read_file(input).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn read_paths_reject_windows_device_names_namespaces_and_aliases() {
+        for input in [
+            "",
+            r"db.sqlite",
+            r"C:db.sqlite",
+            r"\db.sqlite",
+            r"C:\",
+            r"C:\fixtures\",
+            r"\\server\share",
+            r"\\\server\share\file",
+            r"\\.\C:\fixtures\file",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",
+            r"\\?\Volume{GUID}\file",
+            r"\\?\\\server\share\file",
+            r"\??\C:\file",
+            r"\\server\pipe\file",
+            r"\\server\mailslot\file",
+            r"\\server\IPC$\file",
+            r"C:/fixtures/file",
+            r"C:\fixtures\..\file",
+            r"C:\fixtures\.\file",
+            r"C:\fixtures\\file",
+            r"C:\PROGRA~1\file",
+            r"C:\fixtures.\file",
+            r"C:\fixtures \file",
+            r"C:\file:stream",
+            r"C:\fixtures\NUL.db",
+            r"C:\CON .txt",
+            r"C:\COM¹\file",
+            r"C:\LPT9.bin",
+            r"C:\CONOUT$",
+            r"C:\file?",
+            r"C:\file*",
+            "C:\\bad\0.db",
+            "C:\\bad\u{007f}.db",
+            "C:\\bad\n.db",
+        ] {
+            assert_eq!(sanitize_read_file(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn read_paths_deduplicate_normalized_paths_and_cap_valid_entries() {
+        let mut input = vec![
+            r"\\?\C:\data\one.db".into(),
+            r"c:\DATA\ONE.db".into(),
+            "bad".into(),
+        ];
+        input.extend((2..12).map(|n| format!(r"C:\data\{n}.db")));
+        let files = sanitize_read_files(input);
+        assert_eq!(files.len(), MAX_PERSISTENT_READ_FILES);
+        assert_eq!(files[0], r"C:\data\one.db");
+        assert_eq!(files[7], r"C:\data\8.db");
+    }
+
+    #[test]
+    fn saved_read_files_stay_with_the_exact_https_origin() {
+        let fixtures = vec![r"C:\data\meter.db".into()];
+        for (url, keep) in [
+            ("https://EXAMPLE.com:443/other", true),
+            ("https://example.com:444/other", false),
+            ("https://sub.example.com/", false),
+            ("https://other.example/", false),
+            ("http://example.com/", false),
+            ("blob:https://example.com/id", false),
+        ] {
+            assert_eq!(
+                files_for_app_save(
+                    Some("https://example.com/home"),
+                    &Url::parse(url).unwrap(),
+                    fixtures.clone()
+                ),
+                if keep { fixtures.clone() } else { Vec::new() },
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_roundtrip_omits_empty_links_and_validates_saved_links() {
+        let legacy = r#"{"apps":[{"id":"fixture","name":"Fixture","url":"https://example.com/"}]}"#;
+        let blank = parse_config_str(legacy).unwrap();
+        assert!(blank.apps[0].persistent_read_files.is_empty());
+        assert!(!serde_json::to_string(&blank)
+            .unwrap()
+            .contains("persistentReadFiles"));
+        let mut config = serde_json::to_value(blank).unwrap();
+        config["apps"][0]["persistentReadFiles"] =
+            serde_json::json!([r"\\?\C:\dir\File.db", r"c:\DIR\file.db", r"\\.\C:\file"]);
+        let normalized = parse_config_str(&config.to_string()).unwrap();
+        assert_eq!(
+            normalized.apps[0].persistent_read_files,
+            [r"C:\dir\File.db"]
+        );
+        assert_eq!(
+            parse_config_str(&serde_json::to_string(&normalized).unwrap()),
+            Some(normalized)
+        );
+        config["apps"][0]["url"] = serde_json::json!("http://example.com/");
+        assert!(parse_config_str(&config.to_string()).unwrap().apps[0]
+            .persistent_read_files
+            .is_empty());
+    }
 
     #[test]
     fn settings_validate_timer_bounds_and_match_only_exact_presets() {
@@ -937,6 +1185,7 @@ mod tests {
             icon: String::new(),
             keep_alive: true,
             zoom_factor: Some(0.80),
+            persistent_read_files: Vec::new(),
         });
         save_config(&dir, &cfg).unwrap();
 
