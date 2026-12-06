@@ -181,11 +181,19 @@ assert.equal(html.match(/<pre><code>([^<]+)<\/code><\/pre>/)?.[1], command);
 assert.equal(backend.match(/const NERIA_HARDLINK_COMMAND: &str = r#"([^\n]+)"#;/)?.[1], command);
 assert.ok(backend.includes('https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283'));
 assert.ok(html.includes('<details class="neria-faq">'));
+assert.ok(html.includes('<summary>Why does LOA Dock also need this link?</summary>'));
+assert.ok(html.includes('Starting with Chromium v157, browsers block websites from reading sensitive system folders like <code>AppData\\Local</code> (where LOA Logs saves <code>encounters.db</code>)'));
+assert.ok(html.includes('Linking <code>%USERPROFILE%\\NeriaData\\encounters.db</code> here lets LOA Dock automatically grant <code>neria.lol</code> read-only access on every restart'));
 
-const controls = vm.createContext({ URL });
+const scrollCalls = [];
+const controls = vm.createContext({ URL, scrollCalls });
 vm.runInContext(`
   const urlInput = { value: "https://neria.lol" };
-  let readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
+  let activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
+  const titleEl = { hidden: false }, editorTabs = { hidden: true }, panelEdit = { hidden: false };
+  const tabEditBtn = ${JSON.stringify(null)} || { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
+  const tabSyncBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
+  const modalBody = { scrollTo: (x, y) => scrollCalls.push([x, y]) };
   const readFilesSection = {}, readFilesNote = {}, linkReadFileBtn = {};
   const neriaTutorialBtn = {}, copyNeriaCommandBtn = {};
   const readFilesDropzone = { classList: { remove() {} } };
@@ -198,14 +206,68 @@ for (const [url, allowed] of [
   ["http://neria.lol", false], ["https://neria.lol:444", false],
   ["https://neria.lol.evil.test", false], ["https://neria.lol./", false],
 ]) {
-  vm.runInContext(`urlInput.value = ${JSON.stringify(url)}; updateReadFilesControls();`, controls);
-  assert.equal(vm.runInContext("!readFilesSection.hidden", controls), allowed, url);
+  vm.runInContext(`urlInput.value = ${JSON.stringify(url)}; activeTab = "edit"; updateReadFilesControls();`, controls);
+  assert.equal(vm.runInContext("!editorTabs.hidden", controls), allowed, url);
+  assert.equal(vm.runInContext("titleEl.hidden", controls), allowed, url);
+  assert.equal(vm.runInContext("!panelEdit.hidden", controls), true, url);
+  assert.equal(vm.runInContext("readFilesSection.hidden", controls), true, url);
   assert.equal(vm.runInContext("!linkReadFileBtn.disabled", controls), allowed, url);
 }
+vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://neria.lol"; setActiveTab("sync");', controls);
+assert.equal(vm.runInContext("activeTab", controls), "sync");
+assert.equal(vm.runInContext("panelEdit.hidden", controls), true);
+assert.equal(vm.runInContext("readFilesSection.hidden", controls), false);
+assert.equal(vm.runInContext('tabSyncBtn.getAttribute("aria-selected")', controls), "true");
+assert.equal(vm.runInContext('tabEditBtn.getAttribute("aria-selected")', controls), "false");
+assert.equal(scrollCalls.length, 1);
+
+vm.runInContext('urlInput.value = "https://maxroll.gg"; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("activeTab", controls), "edit");
+assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
+assert.equal(vm.runInContext("panelEdit.hidden", controls), false);
+assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
+
+vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = null; setActiveTab("sync");', controls);
+assert.equal(vm.runInContext("activeTab", controls), "edit");
+assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
+assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
+
 vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://maxroll.gg"; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
 assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
 vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); updateReadFilesControls();', controls);
 assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
+
+// Exercise native drag-over and drop auto-switching to Sync tab.
+const listeners = new Map();
+const dragClasses = new Set();
+const dropContext = vm.createContext({
+  URL,
+  listen: async (name, fn) => { listeners.set(name, fn); },
+  loadContext: async () => {},
+  editorGeneration: 5,
+  busy: false,
+  activeTab: "edit",
+  readFilesOrigin: "https://neria.lol",
+  readFiles: [],
+  urlInput: { value: "https://neria.lol" },
+  readFilesSection: { hidden: true },
+  readFilesDropzone: { classList: { toggle: (c, on) => (on ? dragClasses.add(c) : dragClasses.delete(c)), remove: (c) => dragClasses.delete(c) } },
+  setActiveTab(tab) { dropContext.activeTab = tab; dropContext.readFilesSection.hidden = tab !== "sync"; },
+  isNeriaSyncAvailable() { return dropContext.urlInput.value === "https://neria.lol" && dropContext.readFilesOrigin === "https://neria.lol"; },
+  renderReadFiles() {},
+  showError() {},
+});
+await vm.runInContext(editor.slice(editor.indexOf("async function init(")), dropContext);
+await listeners.get("editor-drag-state")({ payload: { editorGeneration: 5, hovering: true } });
+assert.equal(dropContext.activeTab, "sync");
+assert.equal(dragClasses.has("is-dragover"), true);
+dropContext.activeTab = "edit";
+dropContext.readFilesSection.hidden = true;
+await listeners.get("editor-read-files-dropped")({ payload: { editorGeneration: 5, files: ["C:\\Users\\Heitor\\NeriaData\\encounters.db"] } });
+assert.equal(dropContext.activeTab, "sync");
+assert.equal(dropContext.readFiles.length, 1);
+assert.equal(dragClasses.has("is-dragover"), false);
 
 let submit, resolveSave, rejectSave;
 const calls = [], errors = [];
@@ -227,6 +289,8 @@ const submitContext = vm.createContext({
   editingId: "neria", currentIconRef: "", iconManuallySet: false,
   editorGeneration: 7, readFiles: ["C:\\data\\encounters.db"],
   saveBtn: {}, closeBtn: closeTarget, cancelBtn: cancelTarget,
+  tabEditBtn: eventTarget(), tabSyncBtn: eventTarget(), editorTabs: eventTarget(),
+  setActiveTab() {},
   fetchIconBtn: {}, uploadIconBtn: {}, deleteBtn: {}, resetDefaultsBtn: {},
   backdrop: backdropTarget, settingsBackdrop: settingsTarget, window: windowTarget,
   document: { getElementById: () => eventTarget() },

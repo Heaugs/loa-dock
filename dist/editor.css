@@ -94,12 +94,6 @@ body {
   height: min(510px, 100%);
 }
 
-.read-files {
-  margin-top: 4px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-
 .read-files h2 {
   font-size: 0.85rem;
   margin: 0 0 4px;
@@ -164,6 +158,51 @@ body {
   font-size: 15.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
+}
+
+.modal-header h1[hidden],
+.modal-tabs[hidden],
+.tab-panel[hidden] {
+  display: none;
+}
+
+.modal-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.modal-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.modal-tab:hover {
+  color: var(--text);
+}
+
+.modal-tab[aria-selected="true"] {
+  background: var(--bg-button-hover);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
 }
 
 .icon-close-btn {
@@ -612,6 +651,12 @@ summary:focus-visible {
 .neria-faq summary { cursor: pointer; color: var(--text-muted); }
 .neria-faq h3 { font-size: 12px; margin-bottom: 6px; }
 .neria-faq p { margin-top: 8px; }
+.neria-faq code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  font-size: 11.5px;
+}
 @media (max-width: 520px), (max-height: 480px) {
   .backdrop, .settings-backdrop { padding: 8px; }
   .modal-card { padding: 12px; }
