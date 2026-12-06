@@ -778,6 +778,27 @@ mod tests {
     }
 
     #[test]
+    fn qa_read_paths_reject_leading_spaces_device_variants_and_http_to_https_upgrade() {
+        for bad in [
+            r"C:\ data\file.db",
+            r"C:\data\ file.db",
+            r"C:\CONIN$",
+            r"C:\COM0.db",
+            r"C:\LPT³.bin",
+            r"\\server\ipc$\file.db",
+        ] {
+            assert_eq!(sanitize_read_file(bad), None, "{bad:?}");
+        }
+        let files = vec![r"C:\data\encounters.db".into()];
+        assert!(files_for_app_save(
+            Some("http://neria.lol/"),
+            &Url::parse("https://neria.lol/").unwrap(),
+            files,
+        )
+        .is_empty());
+    }
+
+    #[test]
     fn settings_validate_timer_bounds_and_match_only_exact_presets() {
         let defaults = AppSettings::from_config(&default_config());
         assert_eq!(defaults.preset(), Some(60));
