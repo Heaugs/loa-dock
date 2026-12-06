@@ -9,8 +9,13 @@ const BACKDROP_WAIT_MS = 135;
 const backdrop = document.getElementById("backdrop");
 const backdropImage = document.getElementById("overlay-backdrop");
 const titleEl = document.getElementById("editor-title");
+const editorTabs = document.getElementById("editor-tabs");
+const tabEditBtn = document.getElementById("tab-edit");
+const tabSyncBtn = document.getElementById("tab-sync");
+const panelEdit = document.getElementById("panel-edit");
 const closeBtn = document.getElementById("close-btn");
 const form = document.getElementById("editor-form");
+const modalBody = form.querySelector(".modal-body");
 const urlInput = document.getElementById("url-input");
 const nameInput = document.getElementById("name-input");
 const keepAliveInput = document.getElementById("keep-alive-input");
@@ -52,6 +57,7 @@ const globalHotkey = document.getElementById("global-hotkey");
 
 let editingId = null;
 let editorGeneration = 0;
+let activeTab = "edit";
 let readFilesOrigin = null;
 let readFiles = [];
 let currentIconRef = "";
@@ -212,10 +218,32 @@ function httpsOrigin(raw) {
   }
 }
 
+function isNeriaSyncAvailable() {
+  return httpsOrigin(urlInput.value) === "https://neria.lol" && readFilesOrigin === "https://neria.lol";
+}
+
+function setActiveTab(tab) {
+  const next = tab === "sync" && isNeriaSyncAvailable() ? "sync" : "edit";
+  if (activeTab !== next) {
+    activeTab = next;
+    modalBody?.scrollTo(0, 0);
+  }
+  updateReadFilesControls();
+}
+
 function updateReadFilesControls() {
   const origin = httpsOrigin(urlInput.value);
-  readFilesSection.hidden = origin !== "https://neria.lol" || readFilesOrigin !== "https://neria.lol";
-  const sameOrigin = !readFilesSection.hidden && origin === readFilesOrigin;
+  const showTabs = origin === "https://neria.lol" && readFilesOrigin === "https://neria.lol";
+  if (!showTabs) activeTab = "edit";
+  editorTabs.hidden = !showTabs;
+  titleEl.hidden = showTabs;
+  panelEdit.hidden = showTabs && activeTab !== "edit";
+  readFilesSection.hidden = !showTabs || activeTab !== "sync";
+  tabEditBtn.setAttribute("aria-selected", String(activeTab === "edit"));
+  tabEditBtn.tabIndex = activeTab === "edit" ? 0 : -1;
+  tabSyncBtn.setAttribute("aria-selected", String(activeTab === "sync"));
+  tabSyncBtn.tabIndex = activeTab === "sync" ? 0 : -1;
+  const sameOrigin = showTabs && origin === readFilesOrigin;
   if (!sameOrigin) readFilesDropzone.classList.remove("is-dragover");
   readFilesNote.textContent = sameOrigin
     ? "This website can read linked files each time it opens. Changes take effect when you save."
@@ -392,11 +420,11 @@ async function loadContext() {
 
 function loadWebsiteContext(ctx) {
   editorGeneration = ctx.editorGeneration;
+  activeTab = "edit";
   backdrop.classList.toggle("is-editing", Boolean(ctx.app));
-  form.querySelector(".modal-body")?.scrollTo(0, 0);
+  modalBody?.scrollTo(0, 0);
   readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
   readFiles = ctx.app?.persistentReadFiles ?? [];
-  readFilesSection.hidden = readFilesOrigin !== "https://neria.lol";
   if (ctx.app) {
     editingId = ctx.app.id;
     titleEl.textContent = "Edit Website";
@@ -542,6 +570,16 @@ backdrop.addEventListener("mousedown", (e) => {
 closeBtn.addEventListener("click", closeEditor);
 cancelBtn.addEventListener("click", closeEditor);
 
+tabEditBtn.addEventListener("click", () => setActiveTab("edit"));
+tabSyncBtn.addEventListener("click", () => setActiveTab("sync"));
+editorTabs.addEventListener("keydown", (event) => {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  const next = event.key === "Home" ? "edit" : event.key === "End" ? "sync" : activeTab === "edit" ? "sync" : "edit";
+  setActiveTab(next);
+  (activeTab === "sync" ? tabSyncBtn : tabEditBtn).focus();
+});
+
 urlInput.addEventListener("input", () => {
   updateIconPreview();
   updateReadFilesControls();
@@ -642,6 +680,7 @@ form.addEventListener("submit", async (e) => {
 
   const rawUrl = urlInput.value.trim();
   if (!rawUrl) {
+    setActiveTab("edit");
     showError("Please enter a website URL.");
     urlInput.focus();
     return;
@@ -757,12 +796,16 @@ window.chrome?.webview?.addEventListener("message", ({ data }) => {
 async function init() {
   await listen("editor-context-changed", () => loadContext().catch(() => {}));
   await listen("editor-drag-state", ({ payload }) => {
-    if (payload.editorGeneration !== editorGeneration) return;
-    readFilesDropzone.classList.toggle("is-dragover", !!payload.hovering && !readFilesSection.hidden && !busy);
+    if (payload.editorGeneration !== editorGeneration || busy) return;
+    if (payload.hovering && isNeriaSyncAvailable()) {
+      setActiveTab("sync");
+    }
+    readFilesDropzone.classList.toggle("is-dragover", !!payload.hovering && !readFilesSection.hidden);
   });
   await listen("editor-read-files-dropped", ({ payload }) => {
     readFilesDropzone.classList.remove("is-dragover");
-    if (payload.editorGeneration !== editorGeneration || readFilesSection.hidden || busy) return;
+    if (payload.editorGeneration !== editorGeneration || !isNeriaSyncAvailable() || busy) return;
+    setActiveTab("sync");
     for (const path of payload.files) {
       if (readFiles.length < 8 && !readFiles.some((old) => old.toLowerCase() === path.toLowerCase())) {
         readFiles.push(path);
