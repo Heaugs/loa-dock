@@ -4,6 +4,22 @@ All notable changes to **LOA Dock** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-06
+
+### Added
+- **Persistent Read-Only File Access (`neria.lol`):** Added per-site `persistentReadFiles` configuration in `config.json` with a Windows WebView2 `FileSystemHandle` / `showOpenFilePicker()` / `showDirectoryPicker()` shim (`src-tauri/src/persistent-read-files.js`) and host IPC bridge (`src-tauri/src/platform/persistent.rs`) so `neria.lol` retains auto-sync access across sessions without repeated browser prompts.
+- **Edit Website `Sync` tab & Niome tutorial:** Added dedicated **General** and **Sync** tabs in the Edit Website modal (`dist/editor.html`, `dist/editor.js`, `dist/editor.css`) with drag-and-drop file/folder path selection, a concise **Niome** PowerShell setup tutorial, and a focused FAQ.
+
+### Changed
+- **Modal layout polish:** Updated the Edit Website modal to a 4:3 layout with fixed footer actions and centered the Settings modal (`dist/editor.css`, `dist/editor.html`).
+
+### Fixed
+- **Deferred Save deadlock & orphaned save recovery:** Fixed deferred file-link saves when the editor closes, blocked busy dismissals during active saves, recovered orphaned editor saves, and ensured editor close retries stop cleanly on shutdown (`src-tauri/src/hibernation.rs`, `src-tauri/src/lib.rs`).
+- **WebView2 persistent file handshake:** Fixed the WebView2 persistent file handshake and added regression checks in `scripts/check-persistent-read-files.mjs`.
+
+### Security
+- **Exact-origin `PermissionRequested` hardening:** Verified the active WebView2 `args.Uri()` exact origin against `neria.lol` and denied fallback/unmatched origins in `PermissionRequested` (`src-tauri/src/security.rs`, `src-tauri/src/config.rs`, `src-tauri/src/platform/persistent.rs`).
+
 ## [1.0.4] - 2026-12-05
 
 ### Added
