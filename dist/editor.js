@@ -228,6 +228,12 @@ function renderReadFiles() {
     fullPath.textContent = path;
     fullPath.title = path;
     text.append(name, fullPath);
+    if (/\\appdata\\(?:local|roaming)\\/i.test(path)) {
+      const warning = document.createElement("span");
+      warning.className = "read-file-warning";
+      warning.textContent = "WebView2 blocks reads in this AppData folder. Choose an export or independently saved copy in a user folder outside AppData.";
+      text.append(warning);
+    }
     const button = document.createElement("button");
     button.type = "button";
     button.className = "link-btn link-danger";
