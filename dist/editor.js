@@ -126,6 +126,8 @@ async function loadOverlayBackdrop(generation) {
 }
 
 function closeEditor(savedEditorGeneration = null) {
+  const saved = Number.isSafeInteger(savedEditorGeneration) && savedEditorGeneration === editorGeneration;
+  if (busy && !saved) return;
   ++contextRequest;
   discardOverlayBackdrop(overlayGeneration, true);
   clearTimeout(fetchTimer);
@@ -190,6 +192,8 @@ function disarmConfirmButtons() {
 function setBusy(state) {
   busy = state;
   saveBtn.disabled = state;
+  closeBtn.disabled = state;
+  cancelBtn.disabled = state;
   fetchIconBtn.disabled = state;
   uploadIconBtn.disabled = state;
   deleteBtn.disabled = state;

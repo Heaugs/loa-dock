@@ -777,7 +777,12 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
         }
         return;
     }
-    if target_id == "app-editor" {
+    if target_id == EDITOR_LABEL {
+        if report.is_render_process || report.is_browser_process {
+            lock_state(&app.state::<SharedState>()).begin_editor_close();
+            // Retry dispatch leaves the native ProcessFailed callback before touching its controller.
+            schedule_editor_close_retry(app);
+        }
         return;
     }
 
@@ -1456,9 +1461,7 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
         let shared = handle.state::<SharedState>();
         let (closed_generation, active_label) = {
             let mut st = lock_state(&shared);
-            let closed_generation = st.invalidate_editor_overlay();
-            st.editor_view = None;
-            st.editor_picked_read_files.clear();
+            let closed_generation = st.begin_editor_close();
             let active_label = if !st.minimized {
                 st.live_labels
                     .get(&st.active_id)
@@ -1475,17 +1478,17 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
             let _ = content.show();
         }
         let mut editor_closed = handle.get_webview(EDITOR_LABEL).is_none();
-        if closed_generation.is_some() || lock_state(&shared).pending_app_save.is_some() {
-            notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
-            if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
-                if let Err(err) = editor.close() {
-                    log_warn(format!("Could not close app-editor: {err}"));
-                    let _ = editor.hide();
-                    suspend_webview(&editor);
-                } else {
-                    editor_closed = true;
-                }
+        notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
+        if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
+            if let Err(err) = editor.close() {
+                log_warn(format!("Could not close app-editor: {err}"));
+                let _ = editor.hide();
+                suspend_webview(&editor);
+            } else {
+                editor_closed = handle.get_webview(EDITOR_LABEL).is_none();
             }
+        }
+        if editor_closed {
             schedule_icon_sweep(&handle);
         }
         if let Some(content) = content.filter(|_| focus_active) {
@@ -1494,7 +1497,41 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
         let pending = lock_state(&shared).take_save_after_editor_closed(editor_closed);
         if let Some(pending) = pending {
             tauri::async_runtime::spawn_blocking(move || finish_app_save(&handle, pending));
+        } else if !editor_closed {
+            schedule_editor_close_retry(&handle);
         }
+    });
+}
+
+fn schedule_editor_close_retry(app: &AppHandle) {
+    let generation = lock_state(&app.state::<SharedState>()).schedule_editor_close_retry();
+    let Some(generation) = generation else {
+        return;
+    };
+    let app = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(100));
+        {
+            let shared = app.state::<SharedState>();
+            let st = lock_state(&shared);
+            if st.shutting_down || !st.is_current_editor_controller(generation) {
+                return;
+            }
+        }
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                let retry =
+                    lock_state(&handle.state::<SharedState>()).claim_editor_close_retry(generation);
+                if retry {
+                    close_editor_overlay(&handle, false);
+                }
+            })
+            .is_ok()
+        {
+            return;
+        }
+        log_warn("Could not schedule app-editor close recovery; retrying.");
     });
 }
 
@@ -1595,7 +1632,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
     let (should_close, capture, opening, pending_reveal) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if st.minimized || st.pending_app_save.is_some() {
+        if !st.can_open_editor_overlay() {
             return;
         }
         if let EditorView::App(id) = &mut view {
@@ -1660,6 +1697,12 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
         }
         let _ = app.emit_to(EDITOR_LABEL, "editor-context-changed", ());
     } else {
+        let controller_generation = {
+            let shared = app.state::<SharedState>();
+            let mut st = lock_state(&shared);
+            st.editor_close.controller_generation += 1;
+            st.editor_close.controller_generation
+        };
         let bounds = editor_bounds(logical, false);
         // Tauri 2.12's child builder exposes focus, but no initial visibility option.
         let editor = match window.add_child(
@@ -1693,7 +1736,13 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
             app,
             EDITOR_LABEL.to_string(),
             &editor,
-            handle_webview_process_failed,
+            move |app, target, report| {
+                if lock_state(&app.state::<SharedState>())
+                    .is_current_editor_controller(controller_generation)
+                {
+                    handle_webview_process_failed(app, target, report);
+                }
+            },
         );
     }
     if let Some((label, generation)) = capture {
@@ -1954,7 +2003,12 @@ async fn close_app_editor(app: AppHandle, caller: Webview, saved_editor_generati
     }
     if caller.label() == EDITOR_LABEL {
         if let Some(generation) = saved_editor_generation {
-            lock_state(&app.state::<SharedState>()).acknowledge_app_save(generation);
+            let shared = app.state::<SharedState>();
+            let mut st = lock_state(&shared);
+            if st.editor_generation != generation {
+                return;
+            }
+            st.acknowledge_app_save(generation);
         }
     }
     close_editor_overlay(&app, true);
@@ -2398,7 +2452,7 @@ async fn save_app_entry(
     Ok(saved_id)
 }
 
-// Runs on a worker only after Save replied and the editor controller has closed.
+// Runs on a worker after actual editor closure, even if that renderer died before the reply.
 fn finish_app_save(app: &AppHandle, pending: PendingAppSave) {
     let PendingAppSave {
         id,
@@ -3547,6 +3601,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     editor_generation: 0,
                     editor_picked_read_files: Vec::new(),
                     pending_app_save: None,
+                    editor_close: Default::default(),
                     overlay_backdrop: Default::default(),
                     editor_revealed: false,
                     active_id: String::new(),

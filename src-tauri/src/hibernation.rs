@@ -148,6 +148,13 @@ pub struct PendingAppSave {
     pub retire: Option<(String, bool)>,
 }
 
+#[derive(Default)]
+pub struct EditorCloseRecovery {
+    pub controller_generation: u64,
+    closing: bool,
+    retry_scheduled: bool,
+}
+
 pub struct AppState {
     pub branding: AppBranding,
     pub config: AppConfig,
@@ -156,6 +163,7 @@ pub struct AppState {
     pub editor_generation: u64,
     pub editor_picked_read_files: Vec<String>,
     pub pending_app_save: Option<PendingAppSave>,
+    pub editor_close: EditorCloseRecovery,
     pub overlay_backdrop: OverlayBackdrop,
     pub editor_revealed: bool,
     pub active_id: String,
@@ -242,16 +250,49 @@ impl AppState {
         }
     }
 
-    pub fn take_save_after_editor_closed(&mut self, editor_closed: bool) -> Option<PendingAppSave> {
-        if !editor_closed
-            || self.editor_view.is_some()
-            || !self
-                .pending_app_save
-                .as_ref()
-                .is_some_and(|p| p.reply_received)
-        {
+    pub fn can_open_editor_overlay(&self) -> bool {
+        !self.minimized && !self.editor_close.closing && self.pending_app_save.is_none()
+    }
+
+    pub fn begin_editor_close(&mut self) -> Option<u64> {
+        self.editor_close.closing = true;
+        let generation = self.invalidate_editor_overlay();
+        self.editor_view = None;
+        self.editor_picked_read_files.clear();
+        generation
+    }
+
+    pub fn is_current_editor_controller(&self, generation: u64) -> bool {
+        self.editor_close.controller_generation == generation
+    }
+
+    pub fn schedule_editor_close_retry(&mut self) -> Option<u64> {
+        if !self.editor_close.closing || self.editor_close.retry_scheduled || self.shutting_down {
             return None;
         }
+        self.editor_close.retry_scheduled = true;
+        Some(self.editor_close.controller_generation)
+    }
+
+    pub fn claim_editor_close_retry(&mut self, generation: u64) -> bool {
+        if !self.is_current_editor_controller(generation)
+            || !self.editor_close.closing
+            || !self.editor_close.retry_scheduled
+            || self.shutting_down
+        {
+            return false;
+        }
+        self.editor_close.retry_scheduled = false;
+        true
+    }
+
+    pub fn take_save_after_editor_closed(&mut self, editor_closed: bool) -> Option<PendingAppSave> {
+        if !editor_closed || self.editor_view.is_some() {
+            return None;
+        }
+        self.editor_close.closing = false;
+        self.editor_close.retry_scheduled = false;
+        // A closed renderer cannot acknowledge; the committed save must still retire live grants.
         self.pending_app_save.take()
     }
 
@@ -599,6 +640,7 @@ mod tests {
             editor_generation: 0,
             editor_picked_read_files: Vec::new(),
             pending_app_save: None,
+            editor_close: EditorCloseRecovery::default(),
             overlay_backdrop: OverlayBackdrop::default(),
             editor_revealed: false,
             active_id: active_id.to_string(),
@@ -633,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_save_requires_reply_ack_then_actual_editor_close_and_runs_once() {
+    fn normal_reply_then_actual_editor_close_completes_once() {
         let mut state = make_test_state("neria");
         state.editor_view = Some(EditorView::App(Some("neria".into())));
         state.editor_generation = 7;
@@ -653,12 +695,106 @@ mod tests {
     }
 
     #[test]
-    fn early_editor_close_does_not_run_save_until_renderer_acknowledges_reply() {
+    fn early_actual_editor_close_drains_unacknowledged_save_exactly_once() {
         let mut state = make_test_state("neria");
+        state.editor_view = Some(EditorView::App(Some("neria".into())));
         state.pending_app_save = Some(queued_save(9));
-        assert!(state.take_save_after_editor_closed(true).is_none());
+        state.begin_editor_close();
+        assert!(state.take_save_after_editor_closed(false).is_none());
+        let save = state.take_save_after_editor_closed(true).unwrap();
+        assert!(!save.reply_received);
+        assert_eq!(save.retire, Some(("https://neria.lol".into(), true)));
         state.acknowledge_app_save(9);
+        assert!(state.take_save_after_editor_closed(true).is_none());
+        assert!(state.can_open_editor_overlay());
+    }
+
+    #[test]
+    fn close_error_retries_without_draining_beneath_a_live_controller() {
+        let mut state = make_test_state("neria");
+        state.editor_view = Some(EditorView::App(Some("neria".into())));
+        state.pending_app_save = Some(queued_save(0));
+        state.begin_editor_close();
+        assert!(state.editor_view.is_none());
+        assert!(state.take_save_after_editor_closed(false).is_none());
+        assert!(!state.can_open_editor_overlay());
+        let retry = state.schedule_editor_close_retry().unwrap();
+        assert!(state.schedule_editor_close_retry().is_none());
+        assert!(state.claim_editor_close_retry(retry));
+        assert!(!state.claim_editor_close_retry(retry));
+        // A second failed native close reschedules; only actual success releases the save.
+        assert!(state.take_save_after_editor_closed(false).is_none());
+        let retry = state.schedule_editor_close_retry().unwrap();
+        assert!(state.claim_editor_close_retry(retry));
+        let save = state.take_save_after_editor_closed(true).unwrap();
+        assert!(save.retire.unwrap().1);
+        assert!(state.can_open_editor_overlay());
+        assert!(state.take_save_after_editor_closed(true).is_none());
+    }
+
+    #[test]
+    fn process_failure_cleanup_and_stale_retries_do_not_poison_reopened_overlays() {
+        let mut state = make_test_state("neria");
+        state.editor_close.controller_generation = 3;
+        state.editor_view = Some(EditorView::Settings(None));
+        state.pending_app_save = Some(queued_save(0));
+        assert!(state.is_current_editor_controller(3));
+        state.begin_editor_close();
+        assert!(!state.editor_revealed);
+        let stale_retry = state.schedule_editor_close_retry().unwrap();
         assert!(state.take_save_after_editor_closed(true).is_some());
+        assert!(state.can_open_editor_overlay());
+        state.editor_close.controller_generation += 1;
+        state.editor_view = Some(EditorView::App(None));
+        assert!(!state.is_current_editor_controller(3));
+        assert!(!state.claim_editor_close_retry(stale_retry));
+        assert!(state.editor_view.is_some());
+        assert!(state.pending_app_save.is_none());
+    }
+
+    #[test]
+    fn failed_editor_cleanup_without_a_save_releases_all_overlay_kinds() {
+        let mut state = make_test_state("neria");
+        for view in [
+            EditorView::App(None),
+            EditorView::App(Some("neria".into())),
+            EditorView::Settings(None),
+        ] {
+            state.editor_view = Some(view);
+            state.begin_editor_close();
+            let retry = state.schedule_editor_close_retry().unwrap();
+            assert!(state.claim_editor_close_retry(retry));
+            assert!(!state.can_open_editor_overlay());
+            assert!(state.take_save_after_editor_closed(true).is_none());
+            assert!(state.can_open_editor_overlay());
+            assert!(state.schedule_editor_close_retry().is_none());
+        }
+    }
+
+    #[test]
+    fn minimize_and_tab_switch_closures_still_retire_the_committed_save_once() {
+        for minimized in [true, false] {
+            let mut state = make_test_state("neria");
+            state.editor_view = Some(EditorView::App(Some("neria".into())));
+            state.pending_app_save = Some(queued_save(0));
+            state.minimized = minimized;
+            if !minimized {
+                state.active_id = "maxroll".into();
+            }
+            state.begin_editor_close();
+            assert!(
+                state
+                    .take_save_after_editor_closed(true)
+                    .unwrap()
+                    .retire
+                    .unwrap()
+                    .1
+            );
+            assert!(state.pending_app_save.is_none());
+            assert!(state.take_save_after_editor_closed(true).is_none());
+            state.minimized = false;
+            assert!(state.can_open_editor_overlay());
+        }
     }
 
     #[test]
