@@ -11,10 +11,10 @@ mod updater;
 use crate::platform::{startup_registry, GlobalHotkey};
 use crate::{
     config::{
-        default_config, is_valid_icon_ref, load_or_init_config, load_session_state,
-        move_app_by_offset, normalize_user_url, reorder_apps_in_place, save_config,
-        save_session_state, slugify_unique_id, AppConfigEntry, AppSettings, SessionState,
-        WindowBounds, DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
+        default_config, files_for_app_save, https_origin, is_valid_icon_ref, load_or_init_config,
+        load_session_state, move_app_by_offset, normalize_user_url, reorder_apps_in_place,
+        same_read_path, save_config, save_session_state, slugify_unique_id, AppConfigEntry,
+        AppSettings, SessionState, WindowBounds, DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
         build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
@@ -866,6 +866,11 @@ fn build_app_webview(
             }
         })
         .on_permission_request(move |webview, kind| {
+            #[cfg(windows)]
+            if kind == tauri::webview::PermissionKind::FileSystemAccess {
+                // Wry leaves the native event untouched for Default.
+                return tauri::webview::PermissionResponse::Default;
+            }
             let current_url = webview.url().ok();
             let shared = perm_handle.state::<SharedState>();
             let st = lock_state(&shared);
@@ -893,6 +898,40 @@ fn build_app_webview(
                 NewWindowDecision::Deny => NewWindowResponse::Deny,
             }
         })
+}
+
+fn add_app_webview(
+    app: &AppHandle,
+    window: &Window,
+    id: &str,
+    label: &str,
+    url: Url,
+    logical: LogicalSize<f64>,
+) -> tauri::Result<Webview> {
+    #[cfg(windows)]
+    let initial_url = Url::parse("about:blank").expect("valid blank URL");
+    #[cfg(not(windows))]
+    let initial_url = url;
+    let wv = window.add_child(
+        build_app_webview(app, id.to_owned(), label, initial_url),
+        content_origin(),
+        content_size(logical),
+    )?;
+    attach_app_hooks(app, id.to_owned(), &wv);
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        let id = id.to_owned();
+        let label = label.to_owned();
+        platform::start_app_webview(&wv, url, move || {
+            let shared = app.state::<SharedState>();
+            let st = lock_state(&shared);
+            (st.live_labels.get(&id) == Some(&label) && !st.shutting_down)
+                .then(|| st.config.apps.iter().find(|entry| entry.id == id).cloned())
+                .flatten()
+        });
+    }
+    Ok(wv)
 }
 
 enum TabAction {
@@ -1011,12 +1050,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
                         let scale = window.scale_factor().unwrap_or(1.0);
                         let logical = phys.to_logical::<f64>(scale);
 
-                        if let Ok(wv) = window.add_child(
-                            build_app_webview(app, entry.id.clone(), &label, url),
-                            content_origin(),
-                            content_size(logical),
-                        ) {
-                            attach_app_hooks(app, entry.id.clone(), &wv);
+                        if add_app_webview(app, &window, &entry.id, &label, url, logical).is_ok() {
                             created = true;
                         }
                     }
@@ -1423,6 +1457,7 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
             let mut st = lock_state(&shared);
             let closed_generation = st.invalidate_editor_overlay();
             st.editor_view = None;
+            st.editor_picked_read_files.clear();
             let active_label = if !st.minimized {
                 st.live_labels
                     .get(&st.active_id)
@@ -1574,6 +1609,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
             }
             st.editor_view = Some(view);
             st.editor_generation += 1;
+            st.editor_picked_read_files.clear();
             let overlay_generation = st.overlay_backdrop.generation;
             let capture = st
                 .live_labels
@@ -1703,11 +1739,7 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
         (removed, live_label, next_active)
     };
 
-    if let Some(label) = live_label {
-        if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.close();
-        }
-    }
+    retire_file_context(app, &removed.url, live_label.as_deref(), true);
 
     persist_app_config(app);
     schedule_icon_sweep(app);
@@ -2015,6 +2047,112 @@ fn editor_generation(app: &AppHandle) -> Result<u64, String> {
         .ok_or_else(|| "Editor is closed.".to_string())
 }
 
+#[tauri::command]
+async fn pick_persistent_read_file(
+    app: AppHandle,
+    caller: Webview,
+    editor_generation: u64,
+) -> Result<Option<String>, String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        fn can_link(st: &AppState, generation: u64) -> bool {
+            let Some(EditorView::App(Some(id))) = &st.editor_view else {
+                return false;
+            };
+            generation == st.editor_generation
+                && st.config.apps.iter().any(|entry| {
+                    &entry.id == id
+                        && Url::parse(&entry.url)
+                            .ok()
+                            .and_then(|url| https_origin(&url))
+                            .is_some()
+                })
+        }
+        let (tx, mut rx) = tauri::async_runtime::channel(1);
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let shared = handle.state::<SharedState>();
+            let result = (|| {
+                if !can_link(&lock_state(&shared), editor_generation) {
+                    return Err(
+                        "Open an HTTPS website for editing before linking a file.".to_owned()
+                    );
+                }
+                let window = handle
+                    .get_window("main")
+                    .ok_or("File picker window is unavailable.")?;
+                let path = platform::pick_persistent_read_file(&window)?;
+                let mut st = lock_state(&shared);
+                if !can_link(&st, editor_generation) {
+                    return Err("Editor context changed.".to_owned());
+                }
+                if let Some(path) = &path {
+                    if !st
+                        .editor_picked_read_files
+                        .iter()
+                        .any(|old| same_read_path(old, path))
+                    {
+                        st.editor_picked_read_files.push(path.clone());
+                    }
+                }
+                Ok(path)
+            })();
+            let _ = tx.try_send(result);
+        })
+        .map_err(|_| "Could not schedule the file picker.".to_owned())?;
+        rx.recv()
+            .await
+            .ok_or_else(|| "The file picker was closed.".to_owned())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, editor_generation);
+        Err("Persistent read-only files require Windows.".to_owned())
+    }
+}
+
+fn retire_file_context(app: &AppHandle, previous_url: &str, live_label: Option<&str>, clear: bool) {
+    let live = live_label.and_then(|label| app.get_webview(label));
+    #[cfg(windows)]
+    if clear {
+        if let Ok(url) = Url::parse(previous_url) {
+            let profile_view = live
+                .clone()
+                .or_else(|| app.get_webview(TITLEBAR_LABEL))
+                .or_else(|| app.get_webview(SIDEBAR_LABEL))
+                .or_else(|| app.get_webview(EDITOR_LABEL));
+            if let Some(view) = profile_view {
+                platform::clear_file_permission(
+                    &view,
+                    url.origin().ascii_serialization(),
+                    live.is_some(),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (previous_url, clear);
+    if let Some(wv) = live {
+        if wv.close().is_err() {
+            // Retire the document even if the desktop runtime cannot remove the controller.
+            let _ = wv.hide();
+            let _ = wv.navigate(Url::parse("about:blank").expect("valid blank URL"));
+        }
+    }
+}
+
+fn take_live_file_context(st: &mut AppState, id: &str) -> Option<String> {
+    let label = st.live_labels.remove(id)?;
+    st.power_low.remove(&label);
+    st.loading_tabs.remove(id);
+    st.nav_history.remove(id);
+    st.inactive_since.remove(id);
+    Some(label)
+}
+
 fn save_editor_icon(
     app: &AppHandle,
     generation: u64,
@@ -2076,6 +2214,7 @@ async fn upload_custom_icon(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn save_app_entry(
     app: AppHandle,
     caller: Webview,
@@ -2084,8 +2223,10 @@ fn save_app_entry(
     url: String,
     icon: String,
     keep_alive: bool,
+    editor_generation: u64,
+    persistent_read_files: Option<Vec<String>>,
 ) -> Result<String, String> {
-    if caller.label() != "app-editor" {
+    if caller.label() != EDITOR_LABEL {
         return Err("Unauthorized".to_string());
     }
     let parsed_url = normalize_user_url(&url)?;
@@ -2109,23 +2250,61 @@ fn save_app_entry(
         String::new()
     };
 
-    let (saved_id, is_new, navigate_to) = {
+    let (saved_id, is_new, mut navigate_to, retired) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
 
-        if !matches!(st.editor_view, Some(EditorView::App(_))) {
-            return Err("Editor is closed.".to_owned());
+        if st.editor_view.as_ref() != Some(&EditorView::App(existing_id.clone()))
+            || st.editor_generation != editor_generation
+        {
+            return Err("Editor context changed.".to_owned());
         }
         if let Some(ref target_id) = existing_id {
-            let Some(entry) = st.config.apps.iter_mut().find(|a| a.id == *target_id) else {
+            let Some(index) = st.config.apps.iter().position(|a| a.id == *target_id) else {
                 return Err("Website to edit no longer exists.".to_string());
             };
-            let url_changed = entry.url != parsed_url.as_str();
-            entry.name = final_name.clone();
+            let entry = &st.config.apps[index];
+            let previous_url = entry.url.clone();
+            let url_changed = previous_url != parsed_url.as_str();
+            let origin_changed =
+                Url::parse(&previous_url).is_ok_and(|url| url.origin() != parsed_url.origin());
+            let files = files_for_app_save(
+                Some(&previous_url),
+                &parsed_url,
+                persistent_read_files.unwrap_or_else(|| entry.persistent_read_files.clone()),
+            );
+            let known_path =
+                |file: &str, list: &[String]| list.iter().any(|old| same_read_path(old, file));
+            if files.iter().any(|file| {
+                !known_path(file, &entry.persistent_read_files)
+                    && !known_path(file, &st.editor_picked_read_files)
+            }) {
+                return Err("Use Link File to select each file before saving.".to_owned());
+            }
+            let revoke = entry
+                .persistent_read_files
+                .iter()
+                .any(|old| !known_path(old, &files));
+            let files_changed = entry.persistent_read_files != files;
+            let entry = &mut st.config.apps[index];
+            entry.name.clone_from(&final_name);
             entry.url = parsed_url.as_str().to_string();
             entry.icon = clean_icon;
+            entry.persistent_read_files = files;
 
-            (target_id.clone(), false, url_changed.then_some(parsed_url))
+            let retired = (files_changed || origin_changed).then(|| {
+                (
+                    previous_url,
+                    take_live_file_context(&mut st, target_id),
+                    revoke || origin_changed,
+                )
+            });
+            (
+                target_id.clone(),
+                false,
+                url_changed.then_some(parsed_url),
+                retired,
+            )
         } else {
             let new_id = slugify_unique_id(&final_name, &parsed_url, &st.config.apps);
             st.config.apps.push(AppConfigEntry {
@@ -2135,17 +2314,34 @@ fn save_app_entry(
                 icon: clean_icon,
                 keep_alive: false,
                 zoom_factor: None,
+                persistent_read_files: Vec::new(),
             });
-            (new_id, true, None)
+            (new_id, true, None, None)
         }
     };
 
-    sync_app_keep_alive(&app, &saved_id, Some(keep_alive), navigate_to);
+    let mut recreate_active = false;
+    if let Some((previous_url, label, clear)) = retired {
+        if let Some(label) = &label {
+            recreate_active = lock_state(&app.state::<SharedState>()).active_id == saved_id;
+            if navigate_to.is_none() {
+                navigate_to = app
+                    .get_webview(label)
+                    .and_then(|view| view.url().ok())
+                    .filter(|url| matches!(url.scheme(), "http" | "https"));
+            }
+        }
+        retire_file_context(&app, &previous_url, label.as_deref(), clear);
+    }
+    sync_app_keep_alive(&app, &saved_id, Some(keep_alive), navigate_to.clone());
 
     if is_new {
         activate_app(&app, &saved_id, None, true);
         emit_rail_announcement(&app, format!("Added {final_name}"));
     } else {
+        if recreate_active {
+            activate_app(&app, &saved_id, navigate_to, true);
+        }
         close_editor_overlay(&app, true);
         sync_window_title(&app);
         emit_rail_state(&app);
@@ -2156,7 +2352,7 @@ fn save_app_entry(
 }
 
 #[tauri::command]
-async fn delete_app_entry(app: AppHandle, caller: Webview, id: String) -> Result<(), String> {
+fn delete_app_entry(app: AppHandle, caller: Webview, id: String) -> Result<(), String> {
     if caller.label() != "app-editor" && caller.label() != "sidebar" {
         return Err("Unauthorized".to_string());
     }
@@ -2171,12 +2367,12 @@ async fn delete_app_entry(app: AppHandle, caller: Webview, id: String) -> Result
 }
 
 #[tauri::command]
-async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), String> {
+fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), String> {
     if caller.label() != "app-editor" {
         return Err("Unauthorized".to_string());
     }
 
-    let (labels_to_close, first_id) = {
+    let (to_retire, first_id) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if !matches!(st.editor_view, Some(EditorView::App(_))) {
@@ -2185,23 +2381,27 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         let mut defaults = default_config();
         let default_ids: HashSet<&str> = defaults.apps.iter().map(|a| a.id.as_str()).collect();
 
-        let mut labels_to_close = Vec::new();
-        let removed_ids: Vec<String> = st
-            .live_labels
-            .keys()
-            .filter(|id| !default_ids.contains(id.as_str()))
-            .cloned()
+        let changed: Vec<_> = st
+            .config
+            .apps
+            .iter()
+            .filter(|old| {
+                !default_ids.contains(old.id.as_str())
+                    || !old.persistent_read_files.is_empty()
+                    || defaults
+                        .apps
+                        .iter()
+                        .any(|new| new.id == old.id && new.url != old.url)
+            })
+            .map(|old| (old.id.clone(), old.url.clone()))
             .collect();
-        for id in removed_ids {
-            if let Some(lbl) = st.live_labels.remove(&id) {
-                st.power_low.remove(&lbl);
-                labels_to_close.push(lbl);
-            }
-            st.inactive_since.remove(&id);
-            st.last_urls.remove(&id);
-            st.loading_tabs.remove(&id);
-            st.nav_history.remove(&id);
-        }
+        let to_retire: Vec<_> = changed
+            .into_iter()
+            .map(|(id, url)| {
+                st.last_urls.remove(&id);
+                (url, take_live_file_context(&mut st, &id))
+            })
+            .collect();
 
         for entry in &mut defaults.apps {
             entry.zoom_factor = st
@@ -2220,13 +2420,11 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
             .map(|a| a.id.clone())
             .unwrap_or_default();
 
-        (labels_to_close, first_id)
+        (to_retire, first_id)
     };
 
-    for lbl in labels_to_close {
-        if let Some(wv) = app.get_webview(&lbl) {
-            let _ = wv.close();
-        }
+    for (url, label) in to_retire {
+        retire_file_context(&app, &url, label.as_deref(), true);
     }
     persist_app_config(&app);
     sync_tray_menu(&app);
@@ -2460,7 +2658,7 @@ fn sync_app_keep_alive(
         }
 
         let mut spawn_hidden = None;
-        if enabled && power_change && existing_label.is_none() && !minimized {
+        if enabled && st.active_id != id && existing_label.is_none() && !minimized {
             if let Some(url) = st
                 .last_urls
                 .get(id)
@@ -2492,12 +2690,7 @@ fn sync_app_keep_alive(
                 if phys.width > 0 && phys.height > 0 {
                     let scale = window.scale_factor().unwrap_or(1.0);
                     let logical = phys.to_logical::<f64>(scale);
-                    if let Ok(wv) = window.add_child(
-                        build_app_webview(app, id.to_owned(), &label, url),
-                        content_origin(),
-                        content_size(logical),
-                    ) {
-                        attach_app_hooks(app, id.to_owned(), &wv);
+                    if let Ok(wv) = add_app_webview(app, &window, id, &label, url, logical) {
                         let _ = wv.hide();
                         set_keep_alive_low_memory(&wv, true);
                         created = true;
@@ -3189,6 +3382,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             fetch_website_icon,
             upload_custom_icon,
             save_app_entry,
+            pick_persistent_read_file,
             delete_app_entry,
             reset_default_apps,
             get_app_version,
@@ -3260,6 +3454,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     config_dir,
                     editor_view: None,
                     editor_generation: 0,
+                    editor_picked_read_files: Vec::new(),
                     overlay_backdrop: Default::default(),
                     editor_revealed: false,
                     active_id: String::new(),
@@ -3291,12 +3486,11 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 next_gen += 1;
                 let label = format!("{}-{}", spec.id, next_gen);
                 let url: Url = spec.url.parse()?;
-                let child = window.add_child(
-                    build_app_webview(app.handle(), spec.id.clone(), &label, url),
-                    content_origin(),
-                    content_size(initial_logical),
-                )?;
-                attach_app_hooks(app.handle(), spec.id.clone(), &child);
+                {
+                    let shared = app.state::<SharedState>();
+                    lock_state(&shared).live_labels.insert(spec.id.clone(), label.clone());
+                }
+                let child = add_app_webview(app.handle(), &window, &spec.id, &label, url, initial_logical)?;
 
                 if spec.visible {
                     active_id = spec.id.clone();

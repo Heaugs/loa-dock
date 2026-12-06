@@ -16,6 +16,11 @@ use std::sync::{
 use tauri::{AppHandle, Url, Webview, Window};
 
 #[cfg(windows)]
+mod persistent;
+#[cfg(windows)]
+pub use persistent::{clear_file_permission, pick_persistent_read_file, start_app_webview};
+
+#[cfg(windows)]
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{

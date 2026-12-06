@@ -1,12 +1,10 @@
-use crate::config::AppConfigEntry;
+use crate::config::{same_https_origin, AppConfigEntry};
 use tauri::{
     webview::{PermissionKind, PermissionResponse},
     Url,
 };
 
-// Compile-time trusted origins permitted silent File System Access (for encounters.db auto-sync).
-// Keeping this separate from user-editable keepAlive ensures pinning another app never silently
-// grants it filesystem permissions.
+// Independent of keepAlive and scoped to the default HTTPS port.
 const TRUSTED_FS_ACCESS_HOSTS: &[&str] = &["neria.lol"];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,19 +37,6 @@ pub fn find_app_for_url<'a>(apps: &'a [AppConfigEntry], url: &Url) -> Option<&'a
     })
 }
 
-fn is_trusted_fs_origin(url: &Url) -> bool {
-    if url.scheme() != "https" {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let normalized = normalize_host(host).to_ascii_lowercase();
-    TRUSTED_FS_ACCESS_HOSTS
-        .iter()
-        .any(|trusted| normalized == *trusted || normalized.ends_with(&format!(".{trusted}")))
-}
-
 pub fn evaluate_permission_request(
     apps: &[AppConfigEntry],
     url: Option<&Url>,
@@ -64,25 +49,48 @@ pub fn evaluate_permission_request(
         return PermissionResponse::Deny;
     }
 
-    let matched_app = find_app_for_url(apps, url);
     match kind {
-        PermissionKind::FileSystemAccess => {
-            if matched_app.is_some() && is_trusted_fs_origin(url) {
-                PermissionResponse::Allow
-            } else {
-                PermissionResponse::Deny
-            }
-        }
+        // Windows makes this decision using the native requesting URI.
+        PermissionKind::FileSystemAccess => PermissionResponse::Deny,
         PermissionKind::ClipboardRead
         | PermissionKind::Notifications
         | PermissionKind::Autoplay => {
-            if matched_app.is_some() {
+            if find_app_for_url(apps, url).is_some() {
                 PermissionResponse::Default
             } else {
                 PermissionResponse::Deny
             }
         }
         _ => PermissionResponse::Deny,
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn evaluate_file_permission(
+    app: Option<&AppConfigEntry>,
+    requesting_url: Option<&Url>,
+    top_url: Option<&Url>,
+    user_initiated: bool,
+) -> PermissionResponse {
+    let Some((app, (requesting, top))) = app.zip(requesting_url.zip(top_url)) else {
+        return PermissionResponse::Deny;
+    };
+    let Ok(configured) = Url::parse(&app.url) else {
+        return PermissionResponse::Deny;
+    };
+    let trusted = requesting.port().is_none()
+        && requesting
+            .host_str()
+            .is_some_and(|host| TRUSTED_FS_ACCESS_HOSTS.contains(&host));
+    if same_https_origin(&configured, requesting)
+        && same_https_origin(&configured, top)
+        && (!app.persistent_read_files.is_empty() || trusted)
+        && user_initiated
+    {
+        // FILE_READ_WRITE gives no file path or mode. Require the browser's own consent.
+        PermissionResponse::Default
+    } else {
+        PermissionResponse::Deny
     }
 }
 
@@ -177,42 +185,70 @@ mod tests {
     }
 
     #[test]
-    fn permission_policy_scopes_file_system_access_to_https_trusted_origin_only() {
-        let mut apps = default_config().apps;
-        // Even if maxroll is marked keep_alive in user config, it must NOT get silent FS access.
-        if let Some(maxroll) = apps.iter_mut().find(|a| a.id == "maxroll") {
-            maxroll.keep_alive = true;
+    fn file_permission_uses_requesting_frame_top_origin_and_explicit_consent() {
+        use PermissionResponse::{Default, Deny};
+        let apps = default_config().apps;
+        let neria = apps.iter().find(|app| app.id == "neria").unwrap();
+        let top = Url::parse(&neria.url).unwrap();
+        for (request, expected) in [
+            ("https://NERIA.lol:443/sync", Default),
+            ("https://ads.example/frame", Deny),
+            ("http://neria.lol/sync", Deny),
+            ("https://evil.neria.lol/", Deny),
+            ("https://www.neria.lol/", Deny),
+            ("https://neria.lol:444/", Deny),
+        ] {
+            let request = Url::parse(request).unwrap();
+            assert_eq!(
+                evaluate_file_permission(Some(neria), Some(&request), Some(&top), true),
+                expected
+            );
+            assert_eq!(
+                evaluate_file_permission(Some(neria), Some(&request), Some(&top), false),
+                Deny
+            );
         }
+        let wrong_top = Url::parse("https://ads.example/").unwrap();
+        assert_eq!(
+            evaluate_file_permission(Some(neria), Some(&top), Some(&wrong_top), true),
+            Deny
+        );
+        assert_eq!(
+            evaluate_file_permission(Some(neria), None, Some(&top), true),
+            Deny
+        );
+        assert_eq!(
+            evaluate_file_permission(None, Some(&top), Some(&top), true),
+            Deny
+        );
 
-        let neria_https = Url::parse("https://neria.lol/sync").unwrap();
-        let neria_http = Url::parse("http://neria.lol/sync").unwrap();
-        let maxroll_https = Url::parse("https://maxroll.gg/lost-ark").unwrap();
-        let evil_https = Url::parse("https://evil.example/").unwrap();
-
+        let mut custom = neria.clone();
+        custom.url = "https://tools.example:9443/".into();
+        let top = Url::parse(&custom.url).unwrap();
         assert_eq!(
-            evaluate_permission_request(&apps, Some(&neria_https), PermissionKind::FileSystemAccess),
-            PermissionResponse::Allow
+            evaluate_file_permission(Some(&custom), Some(&top), Some(&top), true),
+            Deny
         );
+        custom.persistent_read_files = vec![r"C:\fixtures\example.db".into()];
         assert_eq!(
-            evaluate_permission_request(&apps, Some(&neria_http), PermissionKind::FileSystemAccess),
-            PermissionResponse::Deny
+            evaluate_file_permission(Some(&custom), Some(&top), Some(&top), true),
+            Default
         );
-        assert_eq!(
-            evaluate_permission_request(
-                &apps,
-                Some(&maxroll_https),
-                PermissionKind::FileSystemAccess
-            ),
-            PermissionResponse::Deny
-        );
-        assert_eq!(
-            evaluate_permission_request(&apps, Some(&evil_https), PermissionKind::FileSystemAccess),
-            PermissionResponse::Deny
-        );
-        assert_eq!(
-            evaluate_permission_request(&apps, None, PermissionKind::FileSystemAccess),
-            PermissionResponse::Deny
-        );
+        for request in [
+            "https://tools.example/",
+            "https://sub.tools.example:9443/",
+            "https://neria.lol/",
+        ] {
+            assert_eq!(
+                evaluate_file_permission(
+                    Some(&custom),
+                    Url::parse(request).ok().as_ref(),
+                    Some(&top),
+                    true
+                ),
+                Deny
+            );
+        }
     }
 
     #[test]
