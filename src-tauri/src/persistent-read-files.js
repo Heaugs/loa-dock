@@ -1,4 +1,4 @@
-((origin, nonce, names) => {
+((origin, nonce, hostToken, names) => {
   if (window.top !== window || window.location.origin !== origin) return;
   const bridge = window.chrome?.webview;
   if (!bridge || !window.FileSystemFileHandle || !window.IDBRequest) return;
@@ -9,6 +9,10 @@
   const kind = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "kind").get;
   const name = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "name").get;
   const send = bridge.postMessage.bind(bridge);
+  const stringify = JSON.stringify;
+  const challenge = "loa-read-files-challenge";
+  const files = "loa-read-files";
+  const clear = "loa-read-files-clear";
   let ready;
   const handlesReady = new Promise((resolve) => { ready = resolve; });
   let settled = false;
@@ -23,26 +27,32 @@
   }
 
   bridge.addEventListener("message", (event) => {
-    if (!event.isTrusted || revoked) return;
-    switch (event.data?.type) {
-      case "loa-read-files-challenge":
-        send({ type: "loa-read-files-ready", nonce, navigation: event.data.navigation });
+    const data = event.data;
+    if (data?.hostToken !== hostToken ||
+        (data.type !== challenge && data.type !== files && data.type !== clear)) return;
+    event.stopImmediatePropagation?.();
+    if (revoked) return;
+
+    switch (data.type) {
+      case challenge:
+        send(stringify({ type: "loa-read-files-ready", nonce, navigation: data.navigation }));
         break;
-      case "loa-read-files":
-        for (const handle of Array.from(event.additionalObjects ?? [])) {
+      case files:
+        if (!Array.isArray(event.additionalObjects)) return;
+        for (const handle of event.additionalObjects) {
           const key = fileKey(handle);
           if (approved.has(key) && !fresh.has(key)) fresh.set(key, handle);
         }
         settled = true;
         ready();
         break;
-      case "loa-read-files-clear":
+      case clear:
         revoked = settled = true;
         fresh.clear();
         ready();
         break;
     }
-  });
+  }, true);
 
   const result = Object.getOwnPropertyDescriptor(IDBRequest.prototype, "result");
   Object.defineProperty(IDBRequest.prototype, "result", {
@@ -109,5 +119,5 @@
     };
   }
 
-  send({ type: "loa-read-files-hello", nonce });
+  send(stringify({ type: "loa-read-files-hello", nonce }));
 })

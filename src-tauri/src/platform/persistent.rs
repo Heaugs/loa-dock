@@ -3,7 +3,13 @@ use crate::{
     logging::log_warn,
     security::evaluate_file_permission,
 };
-use std::{cell::Cell, ffi::c_void, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::c_void,
+    path::Path,
+    rc::{Rc, Weak},
+};
 use tauri::{webview::PermissionResponse, Url, Webview, Window};
 use webview2_com::{
     CoTaskMemPWSTR, ContentLoadingEventHandler, Microsoft::Web::WebView2::Win32::*,
@@ -13,8 +19,11 @@ use webview2_com::{
 use windows_core::{IUnknown, IUnknown_Vtbl, Interface, BOOL, GUID, HRESULT, HSTRING, PWSTR};
 
 const SHIM: &str = include_str!("../persistent-read-files.js");
-const FILES_MESSAGE: &str = r#"{"type":"loa-read-files"}"#;
-const CLEAR_MESSAGE: &str = r#"{"type":"loa-read-files-clear"}"#;
+
+thread_local! {
+    // WebView2 callbacks and revoke run on the UI thread. Native listeners own the grants.
+    static LIVE_GRANTS: RefCell<HashMap<String, Weak<Grant>>> = RefCell::default();
+}
 
 #[link(name = "ole32")]
 extern "system" {
@@ -152,10 +161,17 @@ fn new_nonce() -> Option<String> {
         .then(|| bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn script(origin: &str, nonce: &str, names: &[&str]) -> String {
+fn grant_credentials() -> Option<(String, String)> {
+    let nonce = new_nonce()?;
+    let host_token = new_nonce()?;
+    (nonce != host_token).then_some((nonce, host_token))
+}
+
+fn script(origin: &str, nonce: &str, host_token: &str, names: &[&str]) -> String {
     let args = [
         serde_json::json!(origin),
         serde_json::json!(nonce),
+        serde_json::json!(host_token),
         serde_json::json!(names),
     ];
     let args = args.map(|value| {
@@ -166,12 +182,21 @@ fn script(origin: &str, nonce: &str, names: &[&str]) -> String {
             .replace('\u{2029}', "\\u2029")
     });
     format!(
-        "{}({}, {}, {});",
+        "{}({}, {}, {}, {});",
         SHIM.trim_end(),
         args[0],
         args[1],
-        args[2]
+        args[2],
+        args[3],
     )
+}
+
+fn host_message(kind: &str, host_token: &str, navigation: Option<&str>) -> HSTRING {
+    let mut json = serde_json::json!({"type": kind, "hostToken": host_token});
+    if let Some(navigation) = navigation {
+        json["navigation"] = serde_json::json!(navigation);
+    }
+    HSTRING::from(json.to_string())
 }
 
 fn uniquely_named_files(files: &[String]) -> Vec<(&str, &str)> {
@@ -266,6 +291,12 @@ struct ReadyMessage {
 }
 
 impl ReadyMessage {
+    fn parse(web_message: &str) -> Option<Self> {
+        (web_message.len() <= 256)
+            .then(|| serde_json::from_str(web_message).ok())
+            .flatten()
+    }
+
     fn is_ready(&self, nonce: &str, navigation: &str) -> bool {
         self.kind == "loa-read-files-ready"
             && self.nonce == nonce
@@ -277,8 +308,10 @@ struct Grant {
     configured: Url,
     files: Vec<String>,
     nonce: String,
+    host_token: String,
     pending_navigation: Cell<Option<u64>>,
     committed_navigation: Cell<Option<u64>>,
+    challenged_navigation: Cell<Option<u64>>,
     ready_navigation: Cell<Option<u64>>,
     current: Box<dyn Fn() -> Option<AppConfigEntry>>,
 }
@@ -314,33 +347,33 @@ impl Grant {
                         COREWEBVIEW2_FILE_SYSTEM_HANDLE_PERMISSION_READ_ONLY,
                     )
                     .and_then(|handle| handle.cast())
+                    .inspect_err(|_| {
+                        log_warn("WebView2 could not create a persistent read-only file handle.")
+                    })
                     .ok()
                     .map(Some)
                 })
                 .collect();
-            let mut collection = None;
-            if !handles.is_empty() {
-                env.CreateObjectCollection(
-                    handles.len() as u32,
-                    handles.as_mut_ptr(),
-                    &mut collection,
-                )?;
+            if handles.is_empty() {
+                return Ok(());
             }
+            let mut collection = None;
+            env.CreateObjectCollection(
+                handles.len() as u32,
+                handles.as_mut_ptr(),
+                &mut collection,
+            )?;
             let view = collection
-                .map(|objects| objects.cast::<ICoreWebView2ObjectCollectionView>())
-                .transpose()?;
+                .ok_or_else(|| windows_core::Error::from_hresult(HRESULT(0x8000_4005_u32 as i32)))?
+                .cast::<ICoreWebView2ObjectCollectionView>()?;
+            let message = host_message("loa-read-files", &self.host_token, None);
             if self.committed_navigation.get() != Some(navigation)
                 || !self.is_live()
                 || !preferred_origin(core, &self.configured)
             {
                 return Ok(());
             }
-            if let Some(view) = view {
-                sender
-                    .PostWebMessageAsJsonWithAdditionalObjects(&HSTRING::from(FILES_MESSAGE), &view)
-            } else {
-                core.PostWebMessageAsJson(&HSTRING::from(FILES_MESSAGE))
-            }
+            sender.PostWebMessageAsJsonWithAdditionalObjects(&message, &view)
         }
     }
 
@@ -358,14 +391,15 @@ impl Grant {
                     args.NavigationId(&mut navigation)?;
                     starting.pending_navigation.set(Some(navigation));
                     starting.committed_navigation.set(None);
+                    starting.challenged_navigation.set(None);
                     starting.ready_navigation.set(None);
                     Ok(())
                 })),
                 &mut 0,
             )?;
             core.add_ContentLoading(
-                &ContentLoadingEventHandler::create(Box::new(move |core, args| {
-                    let (Some(core), Some(args)) = (core, args) else {
+                &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
                         return Ok(());
                     };
                     let mut navigation = 0;
@@ -374,7 +408,6 @@ impl Grant {
                     args.IsErrorPage(&mut error)?;
                     if !error.as_bool() && loading.pending_navigation.get() == Some(navigation) {
                         loading.committed_navigation.set(Some(navigation));
-                        let _ = loading.deliver(&core, navigation);
                     }
                     Ok(())
                 })),
@@ -382,34 +415,57 @@ impl Grant {
             )?;
             core.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |core, args| {
-                    let (Some(core), Some(args)) = (core, args) else { return Ok(()); };
-                    let Some(navigation) = ready.committed_navigation.get() else { return Ok(()); };
-                    let sender = read_string(|value| args.Source(value)).and_then(|s| Url::parse(&s).ok());
+                    let (Some(core), Some(args)) = (core, args) else {
+                        return Ok(());
+                    };
+                    let Some(navigation) = ready.committed_navigation.get() else {
+                        return Ok(());
+                    };
+                    let sender =
+                        read_string(|value| args.Source(value)).and_then(|s| Url::parse(&s).ok());
                     if !sender.is_some_and(|url| same_https_origin(&url, &ready.configured))
-                        || !ready.is_live() || !preferred_origin(&core, &ready.configured)
+                        || !ready.is_live()
+                        || !preferred_origin(&core, &ready.configured)
                     {
                         return Ok(());
                     }
-                    let Some(message) = read_string(|value| args.WebMessageAsJson(value))
-                        .filter(|json| json.len() <= 256)
-                        .and_then(|json| serde_json::from_str::<ReadyMessage>(&json).ok())
-                        .filter(|message| message.nonce == ready.nonce) else {
-                            return Ok(());
-                        };
+                    let Some(message) = read_string(|value| args.TryGetWebMessageAsString(value))
+                        .and_then(|json| ReadyMessage::parse(&json))
+                        .filter(|message| message.nonce == ready.nonce)
+                    else {
+                        return Ok(());
+                    };
                     let challenge = navigation.to_string();
                     if message.kind == "loa-read-files-hello" {
-                        let json = serde_json::json!({"type": "loa-read-files-challenge", "navigation": challenge});
-                        if preferred_origin(&core, &ready.configured) {
-                            core.PostWebMessageAsJson(&HSTRING::from(json.to_string()))?;
+                        let payload = host_message(
+                            "loa-read-files-challenge",
+                            &ready.host_token,
+                            Some(&challenge),
+                        );
+                        if ready.committed_navigation.get() == Some(navigation)
+                            && ready.is_live()
+                            && preferred_origin(&core, &ready.configured)
+                        {
+                            if core.PostWebMessageAsJson(&payload).is_ok() {
+                                ready.challenged_navigation.set(Some(navigation));
+                            } else {
+                                log_warn("WebView2 could not send the persistent file challenge.");
+                            }
                         }
                     } else if message.is_ready(&ready.nonce, &challenge)
+                        && ready.challenged_navigation.get() == Some(navigation)
                         && ready.ready_navigation.get() != Some(navigation)
                     {
                         ready.ready_navigation.set(Some(navigation));
-                        let _ = ready.deliver(&core, navigation);
+                        if ready.deliver(&core, navigation).is_err() {
+                            log_warn(
+                                "WebView2 could not deliver persistent read-only file handles.",
+                            );
+                        }
                     }
                     Ok(())
-                })), &mut 0,
+                })),
+                &mut 0,
             )
         }
     }
@@ -420,6 +476,7 @@ pub fn start_app_webview(
     url: Url,
     current: impl Fn() -> Option<AppConfigEntry> + Send + 'static,
 ) {
+    let label = wv.label().to_owned();
     let _ = wv.with_webview(move |platform| unsafe {
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
@@ -444,20 +501,27 @@ pub fn start_app_webview(
             navigate();
             return;
         };
-        let Some(nonce) = new_nonce() else {
-            log_warn("Could not create the webview file grant nonce.");
+        let Some((nonce, host_token)) = grant_credentials() else {
+            log_warn("Could not create the webview file grant credentials.");
             navigate();
             return;
         };
         let names = uniquely_named_files(&entry.persistent_read_files);
         let names: Vec<_> = names.iter().map(|(_, name)| *name).collect();
-        let js = script(&configured.origin().ascii_serialization(), &nonce, &names);
+        let js = script(
+            &configured.origin().ascii_serialization(),
+            &nonce,
+            &host_token,
+            &names,
+        );
         let grant = Rc::new(Grant {
             configured,
             files: entry.persistent_read_files,
             nonce,
+            host_token,
             pending_navigation: Cell::new(None),
             committed_navigation: Cell::new(None),
+            challenged_navigation: Cell::new(None),
             ready_navigation: Cell::new(None),
             current: Box::new(move || current()),
         });
@@ -479,6 +543,12 @@ pub fn start_app_webview(
                 if grant.is_live() {
                     if result.is_err() || grant.listen(&callback_core).is_err() {
                         log_warn("Could not register the persistent file script or events.");
+                    } else {
+                        LIVE_GRANTS.with(|grants| {
+                            let mut grants = grants.borrow_mut();
+                            grants.retain(|_, grant| grant.strong_count() != 0);
+                            grants.insert(label, Rc::downgrade(&grant));
+                        });
                     }
                     if source(&callback_core).is_none_or(|url| url.as_str() == "about:blank") {
                         callback_core.Navigate(&HSTRING::from(url.as_str()))?;
@@ -498,12 +568,27 @@ pub fn start_app_webview(
 }
 
 pub fn clear_file_permission(wv: &Webview, origin: String, clear_shim: bool) {
+    let label = wv.label().to_owned();
     let _ = wv.with_webview(move |platform| unsafe {
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };
-        if clear_shim && Url::parse(&origin).is_ok_and(|url| preferred_origin(&core, &url)) {
-            let _ = core.PostWebMessageAsJson(&HSTRING::from(CLEAR_MESSAGE));
+        if clear_shim {
+            let grant = LIVE_GRANTS.with(|grants| {
+                grants
+                    .borrow_mut()
+                    .remove(&label)
+                    .and_then(|grant| grant.upgrade())
+            });
+            if let Some(grant) = grant {
+                let payload = host_message("loa-read-files-clear", &grant.host_token, None);
+                if https_origin(&grant.configured).as_deref() == Some(origin.as_str())
+                    && preferred_origin(&core, &grant.configured)
+                    && core.PostWebMessageAsJson(&payload).is_err()
+                {
+                    log_warn("WebView2 could not clear the persistent file shim.");
+                }
+            }
         }
         let result = core
             .cast::<ICoreWebView2_13>()
@@ -553,7 +638,7 @@ mod tests {
         assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(nonce, new_nonce().unwrap());
 
-        let script_end = script(crafted, &nonce, &[crafted]);
+        let script_end = script(crafted, &nonce, crafted, &[crafted]);
         let args = script_end
             .strip_prefix(SHIM.trim_end())
             .unwrap()
@@ -563,18 +648,68 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&format!("[{args}]")).unwrap(),
-            serde_json::json!([crafted, nonce, [crafted]])
+            serde_json::json!([crafted, nonce, crafted, [crafted]])
         );
         assert!(!args.contains("</script>") && !args.contains('\u{2028}'));
 
         let url = Url::parse("https://example.com/path?test=%22%29%3B").unwrap();
         let origin = https_origin(&url).unwrap();
         let files = [r"C:\fixtures\sample.db".to_owned()];
-        let script = script(&origin, &nonce, &[uniquely_named_files(&files)[0].1]);
+        let script = script(
+            &origin,
+            &nonce,
+            "host-token",
+            &[uniquely_named_files(&files)[0].1],
+        );
         assert!(script.ends_with(&format!(
-            r#"("https://example.com", "{nonce}", ["sample.db"]);"#
+            r#"("https://example.com", "{nonce}", "host-token", ["sample.db"]);"#
         )));
         assert!(!script.contains("fixtures"));
+    }
+
+    #[test]
+    fn web_message_bytes_from_try_get_string_parse_without_double_decoding() {
+        let hello = r#"{"type":"loa-read-files-hello","nonce":"page-nonce"}"#;
+        let ready = r#"{"type":"loa-read-files-ready","nonce":"page-nonce","navigation":"17"}"#;
+        let parsed = ReadyMessage::parse(hello).unwrap();
+        assert_eq!(parsed.kind, "loa-read-files-hello");
+        assert_eq!(parsed.nonce, "page-nonce");
+        assert!(parsed.navigation.is_none());
+        assert!(ReadyMessage::parse(ready)
+            .unwrap()
+            .is_ready("page-nonce", "17"));
+        assert!(ReadyMessage::parse(&serde_json::to_string(ready).unwrap()).is_none());
+        assert!(
+            ReadyMessage::parse(r#"{"type":"loa-read-files-ready","hostToken":"host-token"}"#)
+                .is_none()
+        );
+        assert!(ReadyMessage::parse(&format!("{hello}{}", " ".repeat(256))).is_none());
+    }
+
+    #[test]
+    fn separate_credentials_are_serialized_only_in_their_intended_direction() {
+        let (nonce, host_token) = grant_credentials().unwrap();
+        assert_ne!(nonce, host_token);
+        assert_eq!(host_token.len(), 32);
+        assert!(host_token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let script = script("https://fixture.test", &nonce, &host_token, &["test.db"]);
+        assert!(script.ends_with(&format!(
+            r#"("https://fixture.test", "{nonce}", "{host_token}", ["test.db"]);"#
+        )));
+
+        for (kind, navigation) in [
+            ("loa-read-files-challenge", Some("17")),
+            ("loa-read-files", None),
+            ("loa-read-files-clear", None),
+        ] {
+            let payload = host_message(kind, &host_token, navigation).to_string();
+            let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(parsed["type"], kind);
+            assert_eq!(parsed["hostToken"], host_token);
+            assert_eq!(parsed["navigation"].as_str(), navigation);
+            assert!(parsed.get("nonce").is_none());
+            assert!(!payload.contains(&nonce));
+        }
     }
 
     #[test]

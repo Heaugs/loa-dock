@@ -123,6 +123,12 @@ body {
   white-space: nowrap;
 }
 
+.read-file-warning {
+  display: block;
+  margin-top: 3px;
+  color: #efbf7a;
+}
+
 @keyframes modal-in {
   from {
     opacity: 0;
