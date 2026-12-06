@@ -209,30 +209,85 @@ assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
 
 let submit, resolveSave, rejectSave;
 const calls = [], errors = [];
+function eventTarget() {
+  const handlers = new Map();
+  return { disabled: false, hidden: true,
+    addEventListener: (type, handler) => handlers.set(type, handler),
+    fire: (type, event = {}) => handlers.get(type)?.(event),
+  };
+}
+const closeTarget = eventTarget(), cancelTarget = eventTarget();
+const backdropTarget = eventTarget(), settingsTarget = eventTarget(), windowTarget = eventTarget();
 const submitContext = vm.createContext({
-  form: { addEventListener: (_type, callback) => { submit = callback; } },
+  form: { addEventListener: (type, callback) => { if (type === "submit") submit = callback; } },
   busy: false, showError: (error) => errors.push(error), clearTimeout() {}, fetchTimer: null,
+  contextRequest: 0, overlayGeneration: 1, discardOverlayBackdrop() {},
   urlInput: { value: "https://neria.lol", focus() {} },
   nameInput: { value: "Neria" }, keepAliveInput: { checked: false },
   editingId: "neria", currentIconRef: "", iconManuallySet: false,
   editorGeneration: 7, readFiles: ["C:\\data\\encounters.db"],
-  setBusy() {}, httpsOrigin: () => "https://neria.lol",
-  invoke: (name, args) => { calls.push({ name, args }); return new Promise((resolve, reject) => { resolveSave = resolve; rejectSave = reject; }); },
-  closeEditor: async (generation) => { calls.push({ name: "close_app_editor", generation }); },
+  saveBtn: {}, closeBtn: closeTarget, cancelBtn: cancelTarget,
+  fetchIconBtn: {}, uploadIconBtn: {}, deleteBtn: {}, resetDefaultsBtn: {},
+  backdrop: backdropTarget, settingsBackdrop: settingsTarget, window: windowTarget,
+  document: { getElementById: () => eventTarget() },
+  updateReadFilesControls() {}, httpsOrigin: () => "https://neria.lol",
+  invoke: (name, args) => {
+    calls.push({ name, args });
+    if (name === "save_app_entry") {
+      return new Promise((resolve, reject) => { resolveSave = resolve; rejectSave = reject; });
+    }
+    return Promise.resolve();
+  },
 });
+vm.runInContext(editor.slice(editor.indexOf("function closeEditor("), editor.indexOf("function showError(")), submitContext);
+vm.runInContext(editor.slice(editor.indexOf("function setBusy("), editor.indexOf("function httpsOrigin(")), submitContext);
+vm.runInContext(editor.slice(editor.indexOf('settingsBackdrop.addEventListener("mousedown"'), editor.indexOf('urlInput.addEventListener("input"')), submitContext);
+vm.runInContext(editor.slice(editor.indexOf('window.addEventListener("keydown"'), editor.indexOf('window.addEventListener("pagehide"')), submitContext);
 vm.runInContext(editor.slice(editor.indexOf('form.addEventListener("submit"'), editor.indexOf('deleteBtn.addEventListener("click"')), submitContext);
+const dismissals = [
+  ["Cancel", () => cancelTarget.fire("click")],
+  ["X", () => closeTarget.fire("click")],
+  ["backdrop", () => backdropTarget.fire("mousedown", { target: backdropTarget })],
+  ["Escape", () => windowTarget.fire("keydown", { key: "Escape", preventDefault() {} })],
+];
+function dismissWhileSaving() {
+  assert.equal(closeTarget.disabled, true);
+  assert.equal(cancelTarget.disabled, true);
+  for (const [name, dismiss] of dismissals) {
+    const before = calls.length;
+    dismiss();
+    assert.equal(calls.length, before, `${name} must not dismiss during held-open Save`);
+  }
+}
+function dismissWhenIdle() {
+  assert.equal(closeTarget.disabled, false);
+  assert.equal(cancelTarget.disabled, false);
+  for (const [name, dismiss] of dismissals) {
+    const before = calls.length;
+    dismiss();
+    assert.equal(calls.length, before + 1, `${name} should dismiss when no longer busy`);
+    assert.equal(calls.at(-1).name, "close_app_editor");
+    assert.equal(calls.at(-1).args.savedEditorGeneration, null);
+  }
+}
 const saving = submit({ preventDefault() {} });
 assert.equal(calls.length, 1);
 assert.equal(calls[0].name, "save_app_entry");
+dismissWhileSaving();
+assert.equal(vm.runInContext("contextRequest", submitContext), 0);
 resolveSave("neria");
 await saving;
+assert.equal(calls.length, 2);
 assert.equal(calls[1].name, "close_app_editor");
-assert.equal(calls[1].generation, 7);
+assert.equal(calls[1].args.savedEditorGeneration, 7);
 assert.equal(errors.at(-1), "");
+dismissWhenIdle();
 calls.length = 0;
 const failedSave = submit({ preventDefault() {} });
+dismissWhileSaving();
 rejectSave(new Error("synthetic save failure"));
 await failedSave;
 assert.equal(calls.length, 1);
 assert.match(errors.at(-1), /synthetic save failure/);
-console.log("Editor checks passed: exact origin visibility, cap, fixed tutorial constants, Save reply/close ordering, and save failure leaves editor open.");
+dismissWhenIdle();
+console.log("Editor checks passed: exact origin visibility, cap, fixed tutorial constants, Save reply/close ordering, save failure leaves editor open, and Cancel/X/backdrop/Escape busy guards with idle recovery.");
