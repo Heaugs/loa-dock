@@ -36,7 +36,8 @@
         </header>
 
         <form id="editor-form" novalidate>
-          <div class="url-row">
+          <div class="modal-body">
+            <div class="url-row">
             <button
               type="button"
               id="icon-dropzone"
@@ -178,6 +179,7 @@
               <p>Hard links require both paths on the same NTFS volume. If encounters.db already exists in NeriaData, do not overwrite it blindly; check the existing link first. If LOA Logs replaces its database file, recreate the link to the new file.</p>
             </details>
           </section>
+          </div>
 
           <p id="form-error" class="form-error" role="alert" hidden></p>
 
@@ -205,7 +207,8 @@
         </header>
 
         <form id="settings-form">
-          <fieldset id="sleep-settings" class="settings-section" disabled>
+          <div class="modal-body">
+            <fieldset id="sleep-settings" class="settings-section" disabled>
             <legend>Sleep timers</legend>
             <div class="settings-presets" role="group" aria-label="Sleep timer presets">
               <button type="button" class="btn btn-secondary" data-seconds="15" aria-pressed="false">
@@ -259,6 +262,7 @@
               <input id="global-hotkey" type="text" placeholder="Ctrl+Shift+L" autocomplete="off" spellcheck="false" aria-errormessage="settings-error" />
             </div>
           </fieldset>
+          </div>
 
           <p id="settings-error" class="form-error" role="alert" hidden></p>
 
