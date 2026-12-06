@@ -1,6 +1,6 @@
 {
   "productName": "LOA Dock",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "identifier": "com.local.loadock",
   "build": {
     "frontendDist": "../dist"
