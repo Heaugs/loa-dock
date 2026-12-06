@@ -141,12 +141,48 @@ pub fn same_https_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == "https" && b.scheme() == "https" && a.origin() == b.origin()
 }
 
+pub fn is_persistent_read_files_eligible_url(url: &Url) -> bool {
+    url.scheme() == "https" && url.origin().ascii_serialization() == "https://neria.lol"
+}
+
+pub fn validate_editor_read_files(
+    paths: &[PathBuf],
+    is_regular: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    for path in paths {
+        let Some(file) = path.to_str().and_then(sanitize_read_file) else {
+            continue;
+        };
+        if !files.iter().any(|old: &String| same_read_path(old, &file)) && is_regular(&file) {
+            files.push(file);
+            if files.len() == MAX_PERSISTENT_READ_FILES {
+                break;
+            }
+        }
+    }
+    files
+}
+
+pub fn read_files_authorized_for_save(
+    files: &[String],
+    saved: &[String],
+    picked: &[String],
+) -> bool {
+    files.iter().all(|file| {
+        saved
+            .iter()
+            .chain(picked)
+            .any(|old| same_read_path(old, file))
+    })
+}
+
 pub fn files_for_app_save(
     previous_url: Option<&str>,
     url: &Url,
     files: Vec<String>,
 ) -> Vec<String> {
-    if https_origin(url).is_none()
+    if !is_persistent_read_files_eligible_url(url)
         || previous_url
             .is_some_and(|old| !Url::parse(old).is_ok_and(|old| same_https_origin(&old, url)))
     {
@@ -729,19 +765,104 @@ mod tests {
     }
 
     #[test]
+    fn persistent_files_are_neria_exact_https_origin_only() {
+        for (raw, eligible) in [
+            ("https://neria.lol", true),
+            ("https://NERIA.LOL:443/path?q=1", true),
+            ("https://maxroll.gg", false),
+            ("https://evil.neria.lol", false),
+            ("http://neria.lol", false),
+            ("https://neria.lol:444", false),
+            ("https://neria.lol.evil.test", false),
+            ("https://neria.lol./", false),
+            ("file:///neria.lol", false),
+            ("blob:https://neria.lol/id", false),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                is_persistent_read_files_eligible_url(&url),
+                eligible,
+                "{raw}"
+            );
+            let files = vec![r"C:\data\encounters.db".into()];
+            assert_eq!(
+                !files_for_app_save(None, &url, files.clone()).is_empty(),
+                eligible,
+                "{raw}"
+            );
+            let json = serde_json::json!({"apps":[{"id":"test", "name":"Test", "url":raw, "persistentReadFiles":files}]});
+            assert_eq!(
+                parse_config_str(&json.to_string())
+                    .is_some_and(|cfg| !cfg.apps[0].persistent_read_files.is_empty()),
+                eligible,
+                "{raw}"
+            );
+        }
+        assert!(files_for_app_save(
+            Some("https://maxroll.gg"),
+            &Url::parse("https://neria.lol").unwrap(),
+            vec![r"C:\data\file.db".into()]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn drop_validation_filters_invalid_paths_directories_missing_and_duplicates_before_cap() {
+        let mut paths = vec![
+            PathBuf::from(r"relative.db"),
+            PathBuf::from(r"C:\data\folder"),
+            PathBuf::from(r"C:\data\missing.db"),
+            PathBuf::from("C:\\data\\bad\0.db"),
+        ];
+        paths.extend((0..12).map(|i| PathBuf::from(format!(r"C:\data\{i}.db"))));
+        paths.insert(5, PathBuf::from(r"c:\DATA\0.DB"));
+        let files = validate_editor_read_files(&paths, |path| {
+            !path.ends_with("folder") && !path.ends_with("missing.db")
+        });
+        assert_eq!(files.len(), MAX_PERSISTENT_READ_FILES);
+        assert_eq!(files[0], r"C:\data\0.db");
+        assert_eq!(files[7], r"C:\data\7.db");
+    }
+
+    #[test]
+    fn saving_requires_native_selection_or_an_existing_saved_path() {
+        let file = r"C:\data\encounters.db".to_owned();
+        assert!(!read_files_authorized_for_save(
+            std::slice::from_ref(&file),
+            &[],
+            &[]
+        ));
+        assert!(read_files_authorized_for_save(
+            std::slice::from_ref(&file),
+            &[],
+            &[file.to_uppercase()]
+        ));
+        assert!(read_files_authorized_for_save(
+            std::slice::from_ref(&file),
+            &[file.to_uppercase()],
+            &[]
+        ));
+        assert!(!read_files_authorized_for_save(
+            &[file.clone(), r"C:\secrets\forged.db".into()],
+            &[],
+            &[file]
+        ));
+    }
+
+    #[test]
     fn saved_read_files_stay_with_the_exact_https_origin() {
         let fixtures = vec![r"C:\data\meter.db".into()];
         for (url, keep) in [
-            ("https://EXAMPLE.com:443/other", true),
-            ("https://example.com:444/other", false),
-            ("https://sub.example.com/", false),
+            ("https://NERIA.lol:443/other", true),
+            ("https://neria.lol:444/other", false),
+            ("https://sub.neria.lol/", false),
             ("https://other.example/", false),
-            ("http://example.com/", false),
-            ("blob:https://example.com/id", false),
+            ("http://neria.lol/", false),
+            ("blob:https://neria.lol/id", false),
         ] {
             assert_eq!(
                 files_for_app_save(
-                    Some("https://example.com/home"),
+                    Some("https://neria.lol/home"),
                     &Url::parse(url).unwrap(),
                     fixtures.clone()
                 ),
@@ -753,7 +874,7 @@ mod tests {
 
     #[test]
     fn config_roundtrip_omits_empty_links_and_validates_saved_links() {
-        let legacy = r#"{"apps":[{"id":"fixture","name":"Fixture","url":"https://example.com/"}]}"#;
+        let legacy = r#"{"apps":[{"id":"fixture","name":"Fixture","url":"https://neria.lol/"}]}"#;
         let blank = parse_config_str(legacy).unwrap();
         assert!(blank.apps[0].persistent_read_files.is_empty());
         assert!(!serde_json::to_string(&blank)
@@ -771,7 +892,7 @@ mod tests {
             parse_config_str(&serde_json::to_string(&normalized).unwrap()),
             Some(normalized)
         );
-        config["apps"][0]["url"] = serde_json::json!("http://example.com/");
+        config["apps"][0]["url"] = serde_json::json!("http://neria.lol/");
         assert!(parse_config_str(&config.to_string()).unwrap().apps[0]
             .persistent_read_files
             .is_empty());

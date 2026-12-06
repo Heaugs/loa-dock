@@ -1,5 +1,8 @@
 use crate::{
-    config::{AppConfig, AppConfigEntry, WindowBounds, ZoomStep},
+    config::{
+        is_persistent_read_files_eligible_url, same_read_path, sanitize_read_file, AppConfig,
+        AppConfigEntry, WindowBounds, ZoomStep, MAX_PERSISTENT_READ_FILES,
+    },
     AppBranding, ChromeRecovery,
 };
 use serde::Serialize;
@@ -134,6 +137,17 @@ impl OverlayBackdrop {
     }
 }
 
+pub struct PendingAppSave {
+    pub editor_generation: u64,
+    pub reply_received: bool,
+    pub id: String,
+    pub name: String,
+    pub is_new: bool,
+    pub keep_alive: bool,
+    pub navigate_to: Option<Url>,
+    pub retire: Option<(String, bool)>,
+}
+
 pub struct AppState {
     pub branding: AppBranding,
     pub config: AppConfig,
@@ -141,6 +155,7 @@ pub struct AppState {
     pub editor_view: Option<EditorView>,
     pub editor_generation: u64,
     pub editor_picked_read_files: Vec<String>,
+    pub pending_app_save: Option<PendingAppSave>,
     pub overlay_backdrop: OverlayBackdrop,
     pub editor_revealed: bool,
     pub active_id: String,
@@ -168,6 +183,78 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn can_link_read_files(&self, generation: u64) -> bool {
+        let Some(EditorView::App(Some(id))) = &self.editor_view else {
+            return false;
+        };
+        !self.minimized
+            && !self.shutting_down
+            && !self.quitting
+            && self.pending_app_save.is_none()
+            && generation == self.editor_generation
+            && self.config.apps.iter().any(|entry| {
+                &entry.id == id
+                    && Url::parse(&entry.url)
+                        .is_ok_and(|url| is_persistent_read_files_eligible_url(&url))
+            })
+    }
+
+    // Callers validate disk metadata before taking SharedState; only native selections enter here.
+    pub fn register_editor_read_files(
+        &mut self,
+        generation: u64,
+        files: Vec<String>,
+    ) -> Vec<String> {
+        if !self.can_link_read_files(generation) {
+            return Vec::new();
+        }
+        let mut accepted = Vec::new();
+        for file in files {
+            if sanitize_read_file(&file).as_deref() != Some(file.as_str())
+                || accepted
+                    .iter()
+                    .any(|old: &String| same_read_path(old, &file))
+            {
+                continue;
+            }
+            if !self
+                .editor_picked_read_files
+                .iter()
+                .any(|old| same_read_path(old, &file))
+            {
+                if self.editor_picked_read_files.len() >= MAX_PERSISTENT_READ_FILES {
+                    continue;
+                }
+                self.editor_picked_read_files.push(file.clone());
+            }
+            accepted.push(file);
+        }
+        accepted
+    }
+
+    pub fn acknowledge_app_save(&mut self, generation: u64) {
+        if let Some(pending) = self
+            .pending_app_save
+            .as_mut()
+            .filter(|p| p.editor_generation == generation)
+        {
+            pending.reply_received = true;
+        }
+    }
+
+    pub fn take_save_after_editor_closed(&mut self, editor_closed: bool) -> Option<PendingAppSave> {
+        if !editor_closed
+            || self.editor_view.is_some()
+            || !self
+                .pending_app_save
+                .as_ref()
+                .is_some_and(|p| p.reply_received)
+        {
+            return None;
+        }
+        self.pending_app_save.take()
+    }
+
     pub fn invalidate_editor_overlay(&mut self) -> Option<u64> {
         let previous = self
             .editor_view
@@ -511,6 +598,7 @@ mod tests {
             editor_view: None,
             editor_generation: 0,
             editor_picked_read_files: Vec::new(),
+            pending_app_save: None,
             overlay_backdrop: OverlayBackdrop::default(),
             editor_revealed: false,
             active_id: active_id.to_string(),
@@ -529,6 +617,124 @@ mod tests {
             loading_tabs: HashSet::new(),
             nav_history: HashMap::new(),
         }
+    }
+
+    fn queued_save(generation: u64) -> PendingAppSave {
+        PendingAppSave {
+            editor_generation: generation,
+            reply_received: false,
+            id: "neria".into(),
+            name: "Neria".into(),
+            is_new: false,
+            keep_alive: false,
+            navigate_to: None,
+            retire: Some(("https://neria.lol".into(), true)),
+        }
+    }
+
+    #[test]
+    fn deferred_save_requires_reply_ack_then_actual_editor_close_and_runs_once() {
+        let mut state = make_test_state("neria");
+        state.editor_view = Some(EditorView::App(Some("neria".into())));
+        state.editor_generation = 7;
+        state.pending_app_save = Some(queued_save(7));
+        assert!(state.take_save_after_editor_closed(true).is_none());
+        state.acknowledge_app_save(6);
+        assert!(!state.pending_app_save.as_ref().unwrap().reply_received);
+        state.acknowledge_app_save(7);
+        assert!(state.take_save_after_editor_closed(true).is_none());
+        state.editor_view = None;
+        assert!(state.take_save_after_editor_closed(false).is_none());
+        assert!(state.pending_app_save.is_some());
+        let pending = state.take_save_after_editor_closed(true).unwrap();
+        assert_eq!(pending.id, "neria");
+        assert_eq!(pending.retire, Some(("https://neria.lol".into(), true)));
+        assert!(state.take_save_after_editor_closed(true).is_none());
+    }
+
+    #[test]
+    fn early_editor_close_does_not_run_save_until_renderer_acknowledges_reply() {
+        let mut state = make_test_state("neria");
+        state.pending_app_save = Some(queued_save(9));
+        assert!(state.take_save_after_editor_closed(true).is_none());
+        state.acknowledge_app_save(9);
+        assert!(state.take_save_after_editor_closed(true).is_some());
+    }
+
+    #[test]
+    fn native_selections_require_eligible_editor_generation_and_cap_registration() {
+        let mut state = make_test_state("neria");
+        let file = r"C:\data\encounters.db".to_owned();
+        for view in [
+            None,
+            Some(EditorView::App(None)),
+            Some(EditorView::Settings(None)),
+            Some(EditorView::App(Some("maxroll".into()))),
+        ] {
+            state.editor_view = view;
+            assert!(state
+                .register_editor_read_files(0, vec![file.clone()])
+                .is_empty());
+            assert!(state.editor_picked_read_files.is_empty());
+        }
+        state.editor_view = Some(EditorView::App(Some("neria".into())));
+        for url in [
+            "https://maxroll.gg",
+            "https://evil.neria.lol",
+            "http://neria.lol",
+            "https://neria.lol:444",
+        ] {
+            state
+                .config
+                .apps
+                .iter_mut()
+                .find(|entry| entry.id == "neria")
+                .unwrap()
+                .url = url.into();
+            assert!(
+                state
+                    .register_editor_read_files(0, vec![file.clone()])
+                    .is_empty(),
+                "{url}"
+            );
+        }
+        state
+            .config
+            .apps
+            .iter_mut()
+            .find(|entry| entry.id == "neria")
+            .unwrap()
+            .url = "https://neria.lol".into();
+        assert!(state
+            .register_editor_read_files(1, vec![file.clone()])
+            .is_empty());
+        state.minimized = true;
+        assert!(state
+            .register_editor_read_files(0, vec![file.clone()])
+            .is_empty());
+        state.minimized = false;
+        state.pending_app_save = Some(queued_save(0));
+        assert!(state
+            .register_editor_read_files(0, vec![file.clone()])
+            .is_empty());
+        state.pending_app_save = None;
+        assert_eq!(
+            state.register_editor_read_files(
+                0,
+                vec![file.clone(), file.to_uppercase(), "relative.db".into()]
+            ),
+            vec![file.clone()]
+        );
+        let extra = (0..12).map(|i| format!(r"C:\data\{i}.db")).collect();
+        assert_eq!(state.register_editor_read_files(0, extra).len(), 7);
+        assert_eq!(state.editor_picked_read_files.len(), 8);
+        assert_eq!(
+            state
+                .register_editor_read_files(0, vec![file.to_uppercase()])
+                .len(),
+            1
+        );
+        assert_eq!(state.editor_picked_read_files.len(), 8);
     }
 
     #[test]

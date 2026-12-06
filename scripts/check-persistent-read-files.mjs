@@ -170,3 +170,69 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
 }
 
 console.log("Persistent read-only file shim checks passed.");
+
+
+// Exercise the editor's actual origin gate and submit handler without a browser dependency.
+const editor = readFileSync(new URL("../dist/editor.js", import.meta.url), "utf8");
+const html = readFileSync(new URL("../dist/editor.html", import.meta.url), "utf8");
+const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+const command = 'New-Item -ItemType Directory -Force "$env:USERPROFILE\\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\\NeriaData\\encounters.db" -Target "$env:LOCALAPPDATA\\LOA Logs\\encounters.db"; explorer "$env:USERPROFILE\\NeriaData"';
+assert.equal(html.match(/<pre><code>([^<]+)<\/code><\/pre>/)?.[1], command);
+assert.equal(backend.match(/const NERIA_HARDLINK_COMMAND: &str = r#"([^\n]+)"#;/)?.[1], command);
+assert.ok(backend.includes('https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283'));
+assert.ok(html.includes('<details class="neria-faq">'));
+
+const controls = vm.createContext({ URL });
+vm.runInContext(`
+  const urlInput = { value: "https://neria.lol" };
+  let readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
+  const readFilesSection = {}, readFilesNote = {}, linkReadFileBtn = {};
+  const neriaTutorialBtn = {}, copyNeriaCommandBtn = {};
+  const readFilesDropzone = { classList: { remove() {} } };
+  const readFilesList = { querySelectorAll: () => [] };
+  ${editor.slice(editor.indexOf("function httpsOrigin("), editor.indexOf("function renderReadFiles("))}
+`, controls);
+for (const [url, allowed] of [
+  ["https://neria.lol", true], ["https://NERIA.LOL:443/path", true],
+  ["https://maxroll.gg", false], ["https://evil.neria.lol", false],
+  ["http://neria.lol", false], ["https://neria.lol:444", false],
+  ["https://neria.lol.evil.test", false], ["https://neria.lol./", false],
+]) {
+  vm.runInContext(`urlInput.value = ${JSON.stringify(url)}; updateReadFilesControls();`, controls);
+  assert.equal(vm.runInContext("!readFilesSection.hidden", controls), allowed, url);
+  assert.equal(vm.runInContext("!linkReadFileBtn.disabled", controls), allowed, url);
+}
+vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://maxroll.gg"; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
+vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
+
+let submit, resolveSave, rejectSave;
+const calls = [], errors = [];
+const submitContext = vm.createContext({
+  form: { addEventListener: (_type, callback) => { submit = callback; } },
+  busy: false, showError: (error) => errors.push(error), clearTimeout() {}, fetchTimer: null,
+  urlInput: { value: "https://neria.lol", focus() {} },
+  nameInput: { value: "Neria" }, keepAliveInput: { checked: false },
+  editingId: "neria", currentIconRef: "", iconManuallySet: false,
+  editorGeneration: 7, readFiles: ["C:\\data\\encounters.db"],
+  setBusy() {}, httpsOrigin: () => "https://neria.lol",
+  invoke: (name, args) => { calls.push({ name, args }); return new Promise((resolve, reject) => { resolveSave = resolve; rejectSave = reject; }); },
+  closeEditor: async (generation) => { calls.push({ name: "close_app_editor", generation }); },
+});
+vm.runInContext(editor.slice(editor.indexOf('form.addEventListener("submit"'), editor.indexOf('deleteBtn.addEventListener("click"')), submitContext);
+const saving = submit({ preventDefault() {} });
+assert.equal(calls.length, 1);
+assert.equal(calls[0].name, "save_app_entry");
+resolveSave("neria");
+await saving;
+assert.equal(calls[1].name, "close_app_editor");
+assert.equal(calls[1].generation, 7);
+assert.equal(errors.at(-1), "");
+calls.length = 0;
+const failedSave = submit({ preventDefault() {} });
+rejectSave(new Error("synthetic save failure"));
+await failedSave;
+assert.equal(calls.length, 1);
+assert.match(errors.at(-1), /synthetic save failure/);
+console.log("Editor checks passed: exact origin visibility, cap, fixed tutorial constants, Save reply/close ordering, and save failure leaves editor open.");

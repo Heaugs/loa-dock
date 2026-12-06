@@ -11,10 +11,11 @@ mod updater;
 use crate::platform::{startup_registry, GlobalHotkey};
 use crate::{
     config::{
-        default_config, files_for_app_save, https_origin, is_valid_icon_ref, load_or_init_config,
-        load_session_state, move_app_by_offset, normalize_user_url, reorder_apps_in_place,
-        same_read_path, save_config, save_session_state, slugify_unique_id, AppConfigEntry,
-        AppSettings, SessionState, WindowBounds, DEFAULT_ZOOM, INITIAL_HEIGHT, INITIAL_WIDTH,
+        default_config, files_for_app_save, is_persistent_read_files_eligible_url,
+        is_valid_icon_ref, load_or_init_config, load_session_state, move_app_by_offset,
+        normalize_user_url, reorder_apps_in_place, same_read_path, save_config, save_session_state,
+        slugify_unique_id, AppConfigEntry, AppSettings, SessionState, WindowBounds, DEFAULT_ZOOM,
+        INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
         build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
@@ -22,8 +23,8 @@ use crate::{
         is_suspended_background_tab, keep_alive_ids_from_apps, lock_state,
         mark_minimized_active_tab, next_hibernate_wait, next_tab_id, parse_context_menu_id,
         plan_startup_tabs, set_keep_alive_state, sleep_all_inactive_ids, take_post_restore_actions,
-        AppState, ContextMenuAction, EditorView, PostRestoreAction, RailState, ResizeAction,
-        SharedState, ShortcutAction,
+        AppState, ContextMenuAction, EditorView, PendingAppSave, PostRestoreAction, RailState,
+        ResizeAction, SharedState, ShortcutAction,
     },
     icons::{
         fetch_favicon_for_url, icon_ref_to_preview_url, read_custom_icon, save_icon_bytes,
@@ -62,8 +63,8 @@ use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize, Position, Rect, Size,
-    Url, Webview, WebviewUrl, Window, WindowEvent,
+    AppHandle, DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize,
+    Position, Rect, Size, Url, Webview, WebviewEvent, WebviewUrl, Window, WindowEvent,
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
@@ -1473,19 +1474,26 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
             resize_webview_to_window(&handle, content);
             let _ = content.show();
         }
-        if closed_generation.is_some() {
+        let mut editor_closed = handle.get_webview(EDITOR_LABEL).is_none();
+        if closed_generation.is_some() || lock_state(&shared).pending_app_save.is_some() {
             notify_overlay_backdrop(&handle, "overlay-backdrop-cleared", closed_generation);
             if let Some(editor) = handle.get_webview(EDITOR_LABEL) {
                 if let Err(err) = editor.close() {
                     log_warn(format!("Could not close app-editor: {err}"));
                     let _ = editor.hide();
                     suspend_webview(&editor);
+                } else {
+                    editor_closed = true;
                 }
             }
             schedule_icon_sweep(&handle);
         }
         if let Some(content) = content.filter(|_| focus_active) {
             let _ = content.set_focus();
+        }
+        let pending = lock_state(&shared).take_save_after_editor_closed(editor_closed);
+        if let Some(pending) = pending {
+            tauri::async_runtime::spawn_blocking(move || finish_app_save(&handle, pending));
         }
     });
 }
@@ -1587,7 +1595,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
     let (should_close, capture, opening, pending_reveal) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
-        if st.minimized {
+        if st.minimized || st.pending_app_save.is_some() {
             return;
         }
         if let EditorView::App(id) = &mut view {
@@ -1659,7 +1667,6 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 .background_color(DARK_BG)
                 .focused(false)
                 .additional_browser_args(BROWSER_ARGS)
-                .disable_drag_drop_handler()
                 .zoom_hotkeys_enabled(false),
             bounds.position,
             bounds.size,
@@ -1674,6 +1681,12 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 return;
             }
         };
+        let drop_app = app.clone();
+        editor.on_webview_event(move |event| {
+            if let WebviewEvent::DragDrop(event) = event {
+                handle_editor_drag_drop(&drop_app, event);
+            }
+        });
         let _ = editor.set_zoom(DEFAULT_ZOOM);
         attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
         attach_process_failed_hook(
@@ -1935,9 +1948,14 @@ fn save_settings(
 }
 
 #[tauri::command]
-async fn close_app_editor(app: AppHandle, caller: Webview) {
+async fn close_app_editor(app: AppHandle, caller: Webview, saved_editor_generation: Option<u64>) {
     if caller.label() != EDITOR_LABEL && caller.label() != SIDEBAR_LABEL {
         return;
+    }
+    if caller.label() == EDITOR_LABEL {
+        if let Some(generation) = saved_editor_generation {
+            lock_state(&app.state::<SharedState>()).acknowledge_app_save(generation);
+        }
     }
     close_editor_overlay(&app, true);
 }
@@ -1953,10 +1971,15 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
         return None;
     }
     let view = st.editor_view.as_ref()?;
-    let target = match view {
+    let mut target = match view {
         EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
         _ => None,
     };
+    if let Some(entry) = &mut target {
+        if !Url::parse(&entry.url).is_ok_and(|url| is_persistent_read_files_eligible_url(&url)) {
+            entry.persistent_read_files.clear();
+        }
+    }
     let preview_url = target
         .as_ref()
         .and_then(|a| icon_ref_to_preview_url(&a.icon));
@@ -2047,6 +2070,73 @@ fn editor_generation(app: &AppHandle) -> Result<u64, String> {
         .ok_or_else(|| "Editor is closed.".to_string())
 }
 
+const NERIA_TUTORIAL_URL: &str =
+    "https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283";
+const NERIA_HARDLINK_COMMAND: &str = r#"New-Item -ItemType Directory -Force "$env:USERPROFILE\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\NeriaData\encounters.db" -Target "$env:LOCALAPPDATA\LOA Logs\encounters.db"; explorer "$env:USERPROFILE\NeriaData""#;
+
+#[tauri::command]
+fn open_neria_tutorial_link(caller: Webview) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    open_in_system_browser(&Url::parse(NERIA_TUTORIAL_URL).expect("fixed tutorial URL"));
+    Ok(())
+}
+
+#[tauri::command]
+fn copy_neria_hardlink_command(caller: Webview) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    copy_text_to_clipboard(&caller.window(), NERIA_HARDLINK_COMMAND)
+        .then_some(())
+        .ok_or_else(|| "Could not copy the command. Please try again.".to_owned())
+}
+
+fn handle_editor_drag_drop(app: &AppHandle, event: &DragDropEvent) {
+    let generation = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        st.can_link_read_files(st.editor_generation)
+            .then_some(st.editor_generation)
+    };
+    let Some(generation) = generation else {
+        return;
+    };
+    let hovering = matches!(
+        event,
+        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. }
+    );
+    let _ = app.emit_to(
+        EDITOR_LABEL,
+        "editor-drag-state",
+        serde_json::json!({
+            "editorGeneration": generation, "hovering": hovering,
+        }),
+    );
+    #[cfg(windows)]
+    if let DragDropEvent::Drop { paths, .. } = event {
+        let paths = paths.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Canonicalization and metadata can block on disk/network; never hold SharedState here.
+            let files = config::validate_editor_read_files(&paths, platform::is_regular_read_file);
+            let accepted = {
+                let shared = app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                st.register_editor_read_files(generation, files)
+            };
+            let _ = app.emit_to(
+                EDITOR_LABEL,
+                "editor-read-files-dropped",
+                serde_json::json!({
+                    "editorGeneration": generation, "files": accepted,
+                }),
+            );
+        });
+    }
+}
+
 #[tauri::command]
 async fn pick_persistent_read_file(
     app: AppHandle,
@@ -2058,51 +2148,26 @@ async fn pick_persistent_read_file(
     }
     #[cfg(windows)]
     {
-        fn can_link(st: &AppState, generation: u64) -> bool {
-            let Some(EditorView::App(Some(id))) = &st.editor_view else {
-                return false;
-            };
-            generation == st.editor_generation
-                && st.config.apps.iter().any(|entry| {
-                    &entry.id == id
-                        && Url::parse(&entry.url)
-                            .ok()
-                            .and_then(|url| https_origin(&url))
-                            .is_some()
-                })
+        if !lock_state(&app.state::<SharedState>()).can_link_read_files(editor_generation) {
+            return Err("Open https://neria.lol for editing before linking a file.".to_owned());
         }
         let (tx, mut rx) = tauri::async_runtime::channel(1);
-        let handle = app.clone();
-        app.run_on_main_thread(move || {
-            let shared = handle.state::<SharedState>();
-            let result = (|| {
-                if !can_link(&lock_state(&shared), editor_generation) {
-                    return Err(
-                        "Open an HTTPS website for editing before linking a file.".to_owned()
-                    );
-                }
-                let window = handle
-                    .get_window("main")
-                    .ok_or("File picker window is unavailable.")?;
-                let path = platform::pick_persistent_read_file(&window)?;
-                let mut st = lock_state(&shared);
-                if !can_link(&st, editor_generation) {
-                    return Err("Editor context changed.".to_owned());
-                }
-                if let Some(path) = &path {
-                    if !st
-                        .editor_picked_read_files
-                        .iter()
-                        .any(|old| same_read_path(old, path))
-                    {
-                        st.editor_picked_read_files.push(path.clone());
+        thread::Builder::new()
+            .name("read-file-picker-sta".into())
+            .spawn(move || {
+                let result = platform::pick_persistent_read_file().and_then(|path| {
+                    let shared = app.state::<SharedState>();
+                    let mut st = lock_state(&shared);
+                    if !st.can_link_read_files(editor_generation) {
+                        return Err("Editor context changed.".to_owned());
                     }
-                }
-                Ok(path)
-            })();
-            let _ = tx.try_send(result);
-        })
-        .map_err(|_| "Could not schedule the file picker.".to_owned())?;
+                    let accepted = st
+                        .register_editor_read_files(editor_generation, path.into_iter().collect());
+                    Ok(accepted.into_iter().next())
+                });
+                let _ = tx.try_send(result);
+            })
+            .map_err(|_| "Could not start the file picker.".to_owned())?;
         rx.recv()
             .await
             .ok_or_else(|| "The file picker was closed.".to_owned())?
@@ -2215,7 +2280,7 @@ async fn upload_custom_icon(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn save_app_entry(
+async fn save_app_entry(
     app: AppHandle,
     caller: Webview,
     existing_id: Option<String>,
@@ -2250,16 +2315,17 @@ fn save_app_entry(
         String::new()
     };
 
-    let (saved_id, is_new, mut navigate_to, retired) = {
+    let saved_id = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
 
         if st.editor_view.as_ref() != Some(&EditorView::App(existing_id.clone()))
             || st.editor_generation != editor_generation
+            || st.pending_app_save.is_some()
         {
             return Err("Editor context changed.".to_owned());
         }
-        if let Some(ref target_id) = existing_id {
+        let (saved_id, is_new, navigate_to, retire) = if let Some(ref target_id) = existing_id {
             let Some(index) = st.config.apps.iter().position(|a| a.id == *target_id) else {
                 return Err("Website to edit no longer exists.".to_string());
             };
@@ -2275,10 +2341,11 @@ fn save_app_entry(
             );
             let known_path =
                 |file: &str, list: &[String]| list.iter().any(|old| same_read_path(old, file));
-            if files.iter().any(|file| {
-                !known_path(file, &entry.persistent_read_files)
-                    && !known_path(file, &st.editor_picked_read_files)
-            }) {
+            if !config::read_files_authorized_for_save(
+                &files,
+                &entry.persistent_read_files,
+                &st.editor_picked_read_files,
+            ) {
                 return Err("Use Link File to select each file before saving.".to_owned());
             }
             let revoke = entry
@@ -2290,15 +2357,11 @@ fn save_app_entry(
             entry.name.clone_from(&final_name);
             entry.url = parsed_url.as_str().to_string();
             entry.icon = clean_icon;
+            entry.keep_alive = keep_alive;
             entry.persistent_read_files = files;
 
-            let retired = (files_changed || origin_changed).then(|| {
-                (
-                    previous_url,
-                    take_live_file_context(&mut st, target_id),
-                    revoke || origin_changed,
-                )
-            });
+            let retired = (files_changed || origin_changed)
+                .then_some((previous_url, revoke || origin_changed));
             (
                 target_id.clone(),
                 false,
@@ -2312,18 +2375,50 @@ fn save_app_entry(
                 name: final_name.clone(),
                 url: parsed_url.as_str().to_string(),
                 icon: clean_icon,
-                keep_alive: false,
+                keep_alive,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
             });
             (new_id, true, None, None)
-        }
+        };
+        st.pending_app_save = Some(PendingAppSave {
+            editor_generation,
+            reply_received: false,
+            id: saved_id.clone(),
+            name: final_name,
+            is_new,
+            keep_alive,
+            navigate_to,
+            retire,
+        });
+        saved_id
     };
 
+    persist_app_config(&app);
+    Ok(saved_id)
+}
+
+// Runs on a worker only after Save replied and the editor controller has closed.
+fn finish_app_save(app: &AppHandle, pending: PendingAppSave) {
+    let PendingAppSave {
+        id,
+        name,
+        is_new,
+        keep_alive,
+        mut navigate_to,
+        retire,
+        ..
+    } = pending;
     let mut recreate_active = false;
-    if let Some((previous_url, label, clear)) = retired {
+    if let Some((previous_url, clear)) = retire {
+        let (label, active) = {
+            let shared = app.state::<SharedState>();
+            let mut st = lock_state(&shared);
+            let active = st.active_id == id;
+            (take_live_file_context(&mut st, &id), active)
+        };
         if let Some(label) = &label {
-            recreate_active = lock_state(&app.state::<SharedState>()).active_id == saved_id;
+            recreate_active = active;
             if navigate_to.is_none() {
                 navigate_to = app
                     .get_webview(label)
@@ -2331,24 +2426,18 @@ fn save_app_entry(
                     .filter(|url| matches!(url.scheme(), "http" | "https"));
             }
         }
-        retire_file_context(&app, &previous_url, label.as_deref(), clear);
+        retire_file_context(app, &previous_url, label.as_deref(), clear);
     }
-    sync_app_keep_alive(&app, &saved_id, Some(keep_alive), navigate_to.clone());
-
-    if is_new {
-        activate_app(&app, &saved_id, None, true);
-        emit_rail_announcement(&app, format!("Added {final_name}"));
-    } else {
-        if recreate_active {
-            activate_app(&app, &saved_id, navigate_to, true);
-        }
-        close_editor_overlay(&app, true);
-        sync_window_title(&app);
-        emit_rail_state(&app);
-        emit_rail_announcement(&app, format!("Updated {final_name}"));
+    sync_app_keep_alive(app, &id, Some(keep_alive), navigate_to.clone());
+    if is_new || recreate_active {
+        activate_app(app, &id, navigate_to, true);
     }
-
-    Ok(saved_id)
+    sync_window_title(app);
+    emit_rail_state(app);
+    emit_rail_announcement(
+        app,
+        format!("{} {name}", if is_new { "Added" } else { "Updated" }),
+    );
 }
 
 #[tauri::command]
@@ -3383,6 +3472,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             upload_custom_icon,
             save_app_entry,
             pick_persistent_read_file,
+            open_neria_tutorial_link,
+            copy_neria_hardlink_command,
             delete_app_entry,
             reset_default_apps,
             get_app_version,
@@ -3455,6 +3546,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     editor_view: None,
                     editor_generation: 0,
                     editor_picked_read_files: Vec::new(),
+                    pending_app_save: None,
                     overlay_backdrop: Default::default(),
                     editor_revealed: false,
                     active_id: String::new(),
