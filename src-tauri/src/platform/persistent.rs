@@ -629,7 +629,13 @@ mod tests {
 
     #[test]
     fn only_existing_regular_files_are_eligible_for_delivery() {
-        let fixture = std::env::temp_dir().join(format!("loa-fixture-{}", new_nonce().unwrap()));
+        let temp_root = std::env::temp_dir();
+        let temp_root = std::fs::canonicalize(&temp_root)
+            .ok()
+            .and_then(|path| path.to_str().and_then(sanitize_read_file))
+            .map(std::path::PathBuf::from)
+            .unwrap_or(temp_root);
+        let fixture = temp_root.join(format!("loa-fixture-{}", new_nonce().unwrap()));
         std::fs::create_dir(&fixture).unwrap();
         let file = fixture.join("file.db");
         std::fs::write(&file, b"synthetic fixture").unwrap();
