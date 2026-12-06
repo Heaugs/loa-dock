@@ -10,7 +10,7 @@ use std::{
     path::Path,
     rc::{Rc, Weak},
 };
-use tauri::{webview::PermissionResponse, Url, Webview, Window};
+use tauri::{webview::PermissionResponse, Url, Webview};
 use webview2_com::{
     CoTaskMemPWSTR, ContentLoadingEventHandler, Microsoft::Web::WebView2::Win32::*,
     NavigationStartingEventHandler, PermissionRequestedEventHandler,
@@ -27,6 +27,8 @@ thread_local! {
 
 #[link(name = "ole32")]
 extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, mode: u32) -> HRESULT;
+    fn CoUninitialize();
     fn CoCreateInstance(
         clsid: *const GUID,
         outer: *mut c_void,
@@ -71,7 +73,18 @@ pub struct ShellItemVtbl {
     get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut PWSTR) -> HRESULT,
 }
 
-pub fn pick_persistent_read_file(window: &Window) -> Result<Option<String>, String> {
+pub fn pick_persistent_read_file() -> Result<Option<String>, String> {
+    // A fresh helper thread owns both the STA and dialog; no UI-thread wait or disabled parent.
+    unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) }
+        .ok()
+        .map_err(|_| "Could not initialize the file picker apartment.")?;
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    let _apartment = Apartment;
     const FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
     const CLSCTX_INPROC_SERVER: u32 = 1;
     const FOS_NOCHANGEDIR: u32 = 0x8;
@@ -81,9 +94,6 @@ pub fn pick_persistent_read_file(window: &Window) -> Result<Option<String>, Stri
     const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
     const CANCELED: HRESULT = HRESULT(0x8007_04c7_u32 as i32);
 
-    let hwnd = window
-        .hwnd()
-        .map_err(|_| "File picker window is unavailable.")?;
     let pick = || -> windows_core::Result<Option<String>> {
         unsafe {
             let mut raw = std::ptr::null_mut();
@@ -108,7 +118,7 @@ pub fn pick_persistent_read_file(window: &Window) -> Result<Option<String>, Stri
                     | FOS_NOCHANGEDIR,
             )
             .ok()?;
-            let result = (vtbl.show)(raw, hwnd.0);
+            let result = (vtbl.show)(raw, std::ptr::null_mut());
             if result == CANCELED {
                 return Ok(None);
             }
@@ -140,7 +150,7 @@ pub fn pick_persistent_read_file(window: &Window) -> Result<Option<String>, Stri
         .ok_or_else(|| "Select a regular file using its full Windows path.".to_owned())
 }
 
-fn is_regular_read_file(path: &str) -> bool {
+pub fn is_regular_read_file(path: &str) -> bool {
     if sanitize_read_file(path).as_deref() != Some(path) {
         return false;
     }
@@ -625,6 +635,18 @@ mod tests {
         std::fs::write(&file, b"synthetic fixture").unwrap();
         assert!(is_regular_read_file(file.to_str().unwrap()));
         assert!(!is_regular_read_file(fixture.to_str().unwrap()));
+        assert_eq!(
+            crate::config::validate_editor_read_files(
+                &[
+                    fixture.clone(),
+                    file.clone(),
+                    file.clone(),
+                    fixture.join("missing.db")
+                ],
+                is_regular_read_file,
+            ),
+            [file.to_str().unwrap().to_owned()]
+        );
         std::fs::remove_file(&file).unwrap();
         assert!(!is_regular_read_file(file.to_str().unwrap()));
         std::fs::remove_dir(fixture).unwrap();

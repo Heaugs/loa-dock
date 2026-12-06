@@ -18,7 +18,9 @@ use tauri::{AppHandle, Url, Webview, Window};
 #[cfg(windows)]
 mod persistent;
 #[cfg(windows)]
-pub use persistent::{clear_file_permission, pick_persistent_read_file, start_app_webview};
+pub use persistent::{
+    clear_file_permission, is_regular_read_file, pick_persistent_read_file, start_app_webview,
+};
 
 #[cfg(windows)]
 use webview2_com::{

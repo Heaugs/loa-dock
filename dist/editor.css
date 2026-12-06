@@ -95,19 +95,19 @@ body {
 }
 
 .read-files p,
-.read-files ul {
+#read-files-list {
   margin: 0 0 6px;
   font-size: 0.75rem;
 }
 
-.read-files ul {
+#read-files-list {
   list-style: none;
   padding: 0;
   max-height: 9rem;
   overflow: auto;
 }
 
-.read-files li {
+#read-files-list li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -550,3 +550,46 @@ summary:focus-visible {
     transition-duration: 0.01ms !important;
   }
 }
+
+.read-files[hidden] { display: none; }
+
+.read-files-dropzone {
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  padding: 12px;
+  text-align: center;
+}
+.read-files-dropzone.is-dragover {
+  border-color: var(--accent);
+  background: rgba(108, 140, 255, 0.12);
+}
+.neria-tutorial, .neria-faq { margin-top: 12px; font-size: 12px; }
+.neria-tutorial ol, .neria-faq ol, .neria-faq ul { padding-left: 20px; }
+.neria-tutorial li, .neria-faq li { margin-bottom: 6px; }
+.neria-tutorial pre {
+  margin: 8px 0;
+  padding: 9px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-input);
+  border-radius: 6px;
+  user-select: text;
+}
+.neria-faq summary { cursor: pointer; color: var(--text-muted); }
+.neria-faq h3 { font-size: 12px; margin-bottom: 6px; }
+.neria-faq p { margin-top: 8px; }
+#editor-form .modal-footer {
+  position: sticky;
+  bottom: -18px;
+  margin: 0 -2px;
+  padding: 10px 2px 2px;
+  background: var(--bg-card);
+  border-top: 1px solid var(--border);
+}
+@media (max-width: 520px), (max-height: 480px) {
+  .backdrop { padding: 8px; }
+  .modal-card { padding: 12px; }
+  #editor-form .modal-footer { bottom: -12px; }
+}
+
+.neria-tutorial p, .neria-faq p, .neria-faq ul { font-size: 12px; }

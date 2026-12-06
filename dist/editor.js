@@ -17,6 +17,9 @@ const keepAliveInput = document.getElementById("keep-alive-input");
 const readFilesSection = document.getElementById("read-files");
 const readFilesNote = document.getElementById("read-files-note");
 const readFilesList = document.getElementById("read-files-list");
+const readFilesDropzone = document.getElementById("read-files-dropzone");
+const copyNeriaCommandBtn = document.getElementById("copy-neria-command-btn");
+const neriaTutorialBtn = document.getElementById("neria-tutorial-btn");
 const linkReadFileBtn = document.getElementById("link-read-file-btn");
 const customizeDetails = document.getElementById("customize-details");
 const iconImg = document.getElementById("icon-img");
@@ -122,11 +125,12 @@ async function loadOverlayBackdrop(generation) {
   }
 }
 
-function closeEditor() {
+function closeEditor(savedEditorGeneration = null) {
   ++contextRequest;
   discardOverlayBackdrop(overlayGeneration, true);
   clearTimeout(fetchTimer);
-  invoke("close_app_editor").catch(() => {});
+  return invoke("close_app_editor", { savedEditorGeneration:
+    Number.isSafeInteger(savedEditorGeneration) ? savedEditorGeneration : null }).catch(() => {});
 }
 
 function showError(msg) {
@@ -206,13 +210,17 @@ function httpsOrigin(raw) {
 
 function updateReadFilesControls() {
   const origin = httpsOrigin(urlInput.value);
-  const sameOrigin = origin && origin === readFilesOrigin;
+  readFilesSection.hidden = origin !== "https://neria.lol" || readFilesOrigin !== "https://neria.lol";
+  const sameOrigin = !readFilesSection.hidden && origin === readFilesOrigin;
+  if (!sameOrigin) readFilesDropzone.classList.remove("is-dragover");
   readFilesNote.textContent = sameOrigin
     ? "This website can read linked files each time it opens. Changes take effect when you save."
     : origin
       ? "Save the new website origin before linking files. Saving removes existing links."
-      : "File linking requires an HTTPS website.";
+      : "File linking requires https://neria.lol.";
   linkReadFileBtn.disabled = busy || !sameOrigin || readFiles.length >= 8;
+  neriaTutorialBtn.disabled = busy;
+  copyNeriaCommandBtn.disabled = busy;
   for (const button of readFilesList.querySelectorAll("button")) button.disabled = busy;
 }
 
@@ -231,7 +239,7 @@ function renderReadFiles() {
     if (/\\appdata\\(?:local|roaming)\\/i.test(path)) {
       const warning = document.createElement("span");
       warning.className = "read-file-warning";
-      warning.textContent = "WebView2 blocks reads in this AppData folder. Choose an export or independently saved copy in a user folder outside AppData.";
+      warning.textContent = "WebView2 blocks reads in this AppData folder. Use the tutorial below to link the database outside AppData.";
       text.append(warning);
     }
     const button = document.createElement("button");
@@ -382,7 +390,7 @@ function loadWebsiteContext(ctx) {
   editorGeneration = ctx.editorGeneration;
   readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
   readFiles = ctx.app?.persistentReadFiles ?? [];
-  readFilesSection.hidden = !ctx.app;
+  readFilesSection.hidden = readFilesOrigin !== "https://neria.lol";
   if (ctx.app) {
     editingId = ctx.app.id;
     titleEl.textContent = "Edit Website";
@@ -557,6 +565,21 @@ linkReadFileBtn.addEventListener("click", async () => {
   }
 });
 
+neriaTutorialBtn.addEventListener("click", async () => {
+  try { await invoke("open_neria_tutorial_link"); }
+  catch (error) { showError(String(error)); }
+});
+
+copyNeriaCommandBtn.addEventListener("click", async () => {
+  copyNeriaCommandBtn.disabled = true;
+  try {
+    await invoke("copy_neria_hardlink_command");
+    copyNeriaCommandBtn.textContent = "Copied";
+    setTimeout(() => { copyNeriaCommandBtn.textContent = "Copy"; }, 1500);
+  } catch (error) { showError(String(error)); }
+  finally { copyNeriaCommandBtn.disabled = busy; }
+});
+
 urlInput.addEventListener("blur", () => {
   clearTimeout(fetchTimer);
   autoFetchIcon(false);
@@ -642,8 +665,9 @@ form.addEventListener("submit", async (e) => {
       icon: currentIconRef,
       keepAlive: keepAliveInput.checked,
       editorGeneration,
-      persistentReadFiles: readFiles,
+      persistentReadFiles: httpsOrigin(rawUrl) === "https://neria.lol" ? readFiles : [],
     });
+    await closeEditor(editorGeneration);
   } catch (err) {
     showError(String(err));
   } finally {
@@ -725,6 +749,21 @@ window.chrome?.webview?.addEventListener("message", ({ data }) => {
 
 async function init() {
   await listen("editor-context-changed", () => loadContext().catch(() => {}));
+  await listen("editor-drag-state", ({ payload }) => {
+    if (payload.editorGeneration !== editorGeneration) return;
+    readFilesDropzone.classList.toggle("is-dragover", !!payload.hovering && !readFilesSection.hidden && !busy);
+  });
+  await listen("editor-read-files-dropped", ({ payload }) => {
+    readFilesDropzone.classList.remove("is-dragover");
+    if (payload.editorGeneration !== editorGeneration || readFilesSection.hidden || busy) return;
+    for (const path of payload.files) {
+      if (readFiles.length < 8 && !readFiles.some((old) => old.toLowerCase() === path.toLowerCase())) {
+        readFiles.push(path);
+      }
+    }
+    renderReadFiles();
+    if (!payload.files.length) showError("Drop a regular file using its full Windows path (up to 8 files). System aliases and folders are not supported.");
+  });
   await loadContext();
 }
 

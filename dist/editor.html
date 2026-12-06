@@ -145,7 +145,38 @@
             <h2 id="read-files-title">Persistent Read-Only Files (Allow on every visit)</h2>
             <p id="read-files-note" class="muted"></p>
             <ul id="read-files-list"></ul>
-            <button type="button" id="link-read-file-btn" class="link-btn">+ Link File...</button>
+            <div id="read-files-dropzone" class="read-files-dropzone">
+              <p>Drop encounters.db here or click + Link File...</p>
+              <button type="button" id="link-read-file-btn" class="link-btn">+ Link File...</button>
+            </div>
+            <div class="neria-tutorial">
+              <p>Hey! Here is <button type="button" id="neria-tutorial-btn" class="link-btn">Niome's</button> quick PowerShell tutorial to link your encounters.db file:</p>
+              <ol>
+                <li>Open the Start Menu, type PowerShell, and open Windows PowerShell.</li>
+                <li>Copy and paste the command below into the window, then press Enter:
+                  <pre><code>New-Item -ItemType Directory -Force "$env:USERPROFILE\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\NeriaData\encounters.db" -Target "$env:LOCALAPPDATA\LOA Logs\encounters.db"; explorer "$env:USERPROFILE\NeriaData"</code></pre>
+                  <button type="button" id="copy-neria-command-btn" class="link-btn" aria-live="polite">Copy</button>
+                </li>
+                <li>The command creates a NeriaData folder in your user directory, links your LOA Logs encounters.db file into it, and automatically opens the folder in File Explorer so you can drag or select the file.</li>
+              </ol>
+            </div>
+            <details class="neria-faq">
+              <summary>Why this command is needed (and how it works)</summary>
+              <p>Starting with Chromium v157, Chromium-based browsers (Chrome, Opera, and Edge WebView2 used by LOA Dock) block websites from accessing sensitive system folders like AppData\Local, where LOA Logs stores encounters.db. Simply re-approving permissions will not fix it.</p>
+              <ol>
+                <li>Create %USERPROFILE%\NeriaData outside AppData.</li>
+                <li>Create an NTFS Hard Link with -ItemType HardLink to your LOA Logs\encounters.db.</li>
+                <li>Open File Explorer so you can drag the file straight into LOA Dock / Neria.</li>
+              </ol>
+              <h3>Why a Hard Link instead of a normal copy?</h3>
+              <ul>
+                <li><strong>Bypasses the block:</strong> the linked path is outside AppData.</li>
+                <li><strong>Auto-sync keeps working:</strong> both paths refer to the same database, so changes appear immediately.</li>
+                <li><strong>Zero extra disk space:</strong> the database contents are not duplicated.</li>
+                <li><strong>Safe to undo:</strong> deleting NeriaData leaves your real LOA Logs database untouched.</li>
+              </ul>
+              <p>Hard links require both paths on the same NTFS volume. If encounters.db already exists in NeriaData, do not overwrite it blindly; check the existing link first. If LOA Logs replaces its database file, recreate the link to the new file.</p>
+            </details>
           </section>
 
           <p id="form-error" class="form-error" role="alert" hidden></p>
