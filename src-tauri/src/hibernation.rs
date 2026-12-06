@@ -798,6 +798,18 @@ mod tests {
     }
 
     #[test]
+    fn qa_editor_close_retry_stops_on_shutdown() {
+        let mut state = make_test_state("neria");
+        state.editor_view = Some(EditorView::App(Some("neria".into())));
+        state.pending_app_save = Some(queued_save(0));
+        state.begin_editor_close();
+        let generation = state.schedule_editor_close_retry().unwrap();
+        state.shutting_down = true;
+        assert!(!state.claim_editor_close_retry(generation));
+        assert!(state.schedule_editor_close_retry().is_none());
+    }
+
+    #[test]
     fn native_selections_require_eligible_editor_generation_and_cap_registration() {
         let mut state = make_test_state("neria");
         let file = r"C:\data\encounters.db".to_owned();
