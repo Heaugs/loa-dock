@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-backdrop: radial-gradient(
     circle at 50% 32%,
     rgba(27, 31, 44, 0.94),
@@ -72,21 +73,31 @@ body {
 }
 
 .modal-card {
-  width: min(404px, 100%);
+  width: min(460px, 100%);
+  max-width: 100%;
   max-height: 100%;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--bg-card);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-card);
   box-shadow:
     0 24px 64px rgba(0, 0, 0, 0.65),
     0 0 0 1px rgba(255, 255, 255, 0.04) inset;
-  padding: 18px 20px 18px;
+  padding: 18px 20px;
   animation: modal-in 130ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+#backdrop.is-editing .modal-card {
+  width: min(680px, 100%);
+  height: min(510px, 100%);
+}
+
 .read-files {
-  margin-top: 12px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 .read-files h2 {
@@ -96,7 +107,7 @@ body {
 
 .read-files p,
 #read-files-list {
-  margin: 0 0 6px;
+  margin: 0 0 8px;
   font-size: 0.75rem;
 }
 
@@ -144,7 +155,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 14px;
+  flex-shrink: 0;
+  margin-bottom: 12px;
 }
 
 .modal-header h1 {
@@ -181,7 +193,23 @@ body {
 form {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 10px;
+}
+
+.modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
   gap: 11px;
+  padding: 2px 8px 4px 2px;
+  margin: -2px -8px -2px -2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
 }
 
 .url-row {
@@ -418,6 +446,7 @@ input[type="url"]:focus {
 }
 
 .form-error {
+  flex-shrink: 0;
   margin: 0;
   padding: 8px 10px;
   border-radius: 8px;
@@ -428,10 +457,12 @@ input[type="url"]:focus {
 }
 
 .modal-footer {
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .btn {
@@ -475,14 +506,13 @@ input[type="url"]:focus {
 }
 
 .settings-backdrop {
-  justify-content: flex-end;
-  padding: 12px;
+  justify-content: center;
+  align-items: center;
+  padding: 20px;
 }
 
 .settings-card {
-  width: min(430px, 100%);
-  max-height: 100%;
-  overflow-y: auto;
+  width: min(520px, 100%);
 }
 
 .settings-section {
@@ -556,8 +586,9 @@ summary:focus-visible {
 .read-files-dropzone {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);
-  padding: 12px;
+  padding: 12px 14px;
   text-align: center;
+  background: rgba(255, 255, 255, 0.015);
 }
 .read-files-dropzone.is-dragover {
   border-color: var(--accent);
@@ -568,28 +599,24 @@ summary:focus-visible {
 .neria-tutorial li, .neria-faq li { margin-bottom: 6px; }
 .neria-tutorial pre {
   margin: 8px 0;
-  padding: 9px;
+  padding: 10px 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   background: var(--bg-input);
-  border-radius: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
   user-select: text;
 }
 .neria-faq summary { cursor: pointer; color: var(--text-muted); }
 .neria-faq h3 { font-size: 12px; margin-bottom: 6px; }
 .neria-faq p { margin-top: 8px; }
-#editor-form .modal-footer {
-  position: sticky;
-  bottom: -18px;
-  margin: 0 -2px;
-  padding: 10px 2px 2px;
-  background: var(--bg-card);
-  border-top: 1px solid var(--border);
-}
 @media (max-width: 520px), (max-height: 480px) {
-  .backdrop { padding: 8px; }
+  .backdrop, .settings-backdrop { padding: 8px; }
   .modal-card { padding: 12px; }
-  #editor-form .modal-footer { bottom: -12px; }
+  .modal-header { margin-bottom: 8px; }
+  .modal-footer { padding-top: 8px; }
 }
 
 .neria-tutorial p, .neria-faq p, .neria-faq ul { font-size: 12px; }

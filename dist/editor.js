@@ -392,6 +392,8 @@ async function loadContext() {
 
 function loadWebsiteContext(ctx) {
   editorGeneration = ctx.editorGeneration;
+  backdrop.classList.toggle("is-editing", Boolean(ctx.app));
+  form.querySelector(".modal-body")?.scrollTo(0, 0);
   readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
   readFiles = ctx.app?.persistentReadFiles ?? [];
   readFilesSection.hidden = readFilesOrigin !== "https://neria.lol";
@@ -458,6 +460,7 @@ function showSettingsError(message) {
 }
 
 async function loadSettings(request) {
+  settingsForm.querySelector(".modal-body")?.scrollTo(0, 0);
   setSettingsEnabled(false);
   showSettingsError("");
   document.getElementById("settings-title").focus();
