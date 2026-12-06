@@ -252,6 +252,16 @@ mod tests {
     }
 
     #[test]
+    fn qa_generic_permission_policy_always_denies_file_system_access() {
+        let apps = default_config().apps;
+        let neria = Url::parse("https://neria.lol/sync").unwrap();
+        assert_eq!(
+            evaluate_permission_request(&apps, Some(&neria), PermissionKind::FileSystemAccess),
+            PermissionResponse::Deny
+        );
+    }
+
+    #[test]
     fn permission_policy_denies_sensitive_hardware_and_untrusted_origins() {
         let apps = default_config().apps;
         let neria = Url::parse("https://neria.lol/").unwrap();
