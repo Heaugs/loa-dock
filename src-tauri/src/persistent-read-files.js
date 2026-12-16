@@ -3,6 +3,24 @@
   const bridge = window.chrome?.webview;
   if (!bridge || !window.FileSystemFileHandle || !window.IDBRequest) return;
 
+  const reflectApply = Reflect.apply;
+  const nav = window.navigator;
+  const getUserActivation = typeof window.Navigator?.prototype === "object"
+    ? Object.getOwnPropertyDescriptor(window.Navigator.prototype, "userActivation")?.get
+    : undefined;
+  const getIsActive = typeof window.UserActivation?.prototype === "object"
+    ? Object.getOwnPropertyDescriptor(window.UserActivation.prototype, "isActive")?.get
+    : undefined;
+  const getDropItemKind = typeof window.DataTransferItem?.prototype === "object"
+    ? Object.getOwnPropertyDescriptor(window.DataTransferItem.prototype, "kind")?.get
+    : undefined;
+  const dropItemGetAsFile = typeof window.DataTransferItem?.prototype?.getAsFile === "function"
+    ? window.DataTransferItem.prototype.getAsFile
+    : undefined;
+  const getFileName = typeof window.File?.prototype === "object"
+    ? Object.getOwnPropertyDescriptor(window.File.prototype, "name")?.get
+    : undefined;
+
   const fresh = new Map();
   const stored = new WeakSet();
   const approved = new Set(names.map((name) => name.toLowerCase()));
@@ -11,9 +29,9 @@
   const kind = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "kind").get;
   const name = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "name").get;
   const send = bridge.postMessage.bind(bridge);
-  const stringify = JSON.stringify;
   const challenge = "loa-read-files-challenge";
   const files = "loa-read-files";
+  const empty = "loa-read-files-empty";
   const autoLinkFailed = "loa-read-files-auto-link-failed";
   const clear = "loa-read-files-clear";
   let ready;
@@ -28,6 +46,26 @@
     resolveAutoLink = null;
     autoLinkPromise = null;
     if (resolve) resolve(handle);
+  }
+
+  function isAsciiDigits(value) {
+    if (typeof value !== "string" || value.length === 0 || value.length > 20) return false;
+    for (let i = 0; i < value.length; i += 1) {
+      if (value[i] < "0" || value[i] > "9") return false;
+    }
+    return true;
+  }
+
+  function hasUserActivation() {
+    try {
+      if (typeof getUserActivation !== "function" || typeof getIsActive !== "function") {
+        return false;
+      }
+      const activation = reflectApply(getUserActivation, nav, []);
+      return reflectApply(getIsActive, activation, []) === true;
+    } catch {
+      return false;
+    }
   }
 
   function requestAutoLink() {
@@ -48,7 +86,7 @@
       resolveAutoLink = finish;
       const timer = setTimeout(() => finish(fresh.get("encounters.db")), 1500);
       try {
-        send(stringify({ type: "loa-read-files-auto-link", nonce }));
+        send('{"type":"loa-read-files-auto-link","nonce":"' + nonce + '"}');
       } catch {
         finish(undefined);
       }
@@ -68,13 +106,15 @@
     const data = event.data;
     if (data?.hostToken !== hostToken ||
         (data.type !== challenge && data.type !== files &&
-         data.type !== autoLinkFailed && data.type !== clear)) return;
+         data.type !== empty && data.type !== autoLinkFailed && data.type !== clear)) return;
     event.stopImmediatePropagation?.();
     if (revoked) return;
 
     switch (data.type) {
       case challenge:
-        send(stringify({ type: "loa-read-files-ready", nonce, navigation: data.navigation }));
+        if (isAsciiDigits(data.navigation)) {
+          send('{"type":"loa-read-files-ready","nonce":"' + nonce + '","navigation":"' + data.navigation + '"}');
+        }
         break;
       case files:
         if (!Array.isArray(event.additionalObjects)) return;
@@ -85,6 +125,10 @@
         settled = true;
         ready();
         settleAutoLink(fresh.get("encounters.db"));
+        break;
+      case empty:
+        settled = true;
+        ready();
         break;
       case autoLinkFailed:
         settleAutoLink(undefined);
@@ -184,7 +228,7 @@
       if (!revoked && pickerAcceptsDb(args[0])) {
         const handle = settled ? fresh.get("encounters.db") : undefined;
         if (handle) return Promise.resolve([handle]);
-        if (canAutoLink && window.navigator?.userActivation?.isActive) {
+        if (canAutoLink && hasUserActivation()) {
           return requestAutoLink().then((linked) =>
             linked ? [linked] : originalPicker.apply(this ?? window, args)
           );
@@ -214,10 +258,23 @@
       if (!items) return;
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item?.kind !== "file") continue;
+        let itemKind;
+        try {
+          itemKind = typeof getDropItemKind === "function"
+            ? reflectApply(getDropItemKind, item, [])
+            : undefined;
+        } catch {
+          itemKind = undefined;
+        }
+        if (itemKind !== "file") continue;
         let fileName;
         try {
-          fileName = item.getAsFile?.()?.name;
+          const file = typeof dropItemGetAsFile === "function"
+            ? reflectApply(dropItemGetAsFile, item, [])
+            : undefined;
+          fileName = file && typeof getFileName === "function"
+            ? reflectApply(getFileName, file, [])
+            : undefined;
         } catch {
           fileName = undefined;
         }
@@ -228,5 +285,5 @@
     }, true);
   }
 
-  send(stringify({ type: "loa-read-files-hello", nonce }));
+  send('{"type":"loa-read-files-hello","nonce":"' + nonce + '"}');
 })

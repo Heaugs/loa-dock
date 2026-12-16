@@ -345,6 +345,7 @@ struct Grant {
     committed_navigation: Cell<Option<u64>>,
     challenged_navigation: Cell<Option<u64>>,
     ready_navigation: Cell<Option<u64>>,
+    auto_link_in_flight: Cell<bool>,
     current: Box<dyn Fn() -> Option<AppConfigEntry>>,
     persist_auto_link: Arc<dyn Fn(String) -> Result<Vec<String>, String> + Send + Sync>,
 }
@@ -411,10 +412,6 @@ impl Grant {
                 .PostWebMessageAsJsonWithAdditionalObjects(&message, &view)
                 .map(|()| true)
         }
-    }
-
-    fn deliver(&self, core: &ICoreWebView2, navigation: u64) -> windows_core::Result<()> {
-        self.deliver_handles(core, navigation).map(|_| ())
     }
 
     fn listen(self: &Rc<Self>, core: &ICoreWebView2) -> windows_core::Result<()> {
@@ -497,14 +494,37 @@ impl Grant {
                         && ready.ready_navigation.get() != Some(navigation)
                     {
                         ready.ready_navigation.set(Some(navigation));
-                        if ready.deliver(&core, navigation).is_err() {
-                            log_warn(
-                                "WebView2 could not deliver persistent read-only file handles.",
-                            );
+                        match ready.deliver_handles(&core, navigation) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if ready.committed_navigation.get() == Some(navigation)
+                                    && ready.is_live()
+                                    && preferred_origin(&core, &ready.configured)
+                                {
+                                    let payload = host_message(
+                                        "loa-read-files-empty",
+                                        &ready.host_token,
+                                        None,
+                                    );
+                                    if core.PostWebMessageAsJson(&payload).is_err() {
+                                        log_warn(
+                                            "WebView2 could not deliver empty persistent file status.",
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                log_warn(
+                                    "WebView2 could not deliver persistent read-only file handles.",
+                                );
+                            }
                         }
                     } else if message.kind == "loa-read-files-auto-link"
                         && is_persistent_read_files_eligible_url(&ready.configured)
                     {
+                        if ready.auto_link_in_flight.get() {
+                            return Ok(());
+                        }
                         if has_encounters_db(&ready.files.borrow()) {
                             if !matches!(ready.deliver_handles(&core, navigation), Ok(true)) {
                                 let payload = host_message(
@@ -522,6 +542,7 @@ impl Grant {
                             );
                             let _ = core.PostWebMessageAsJson(&payload);
                         } else {
+                            ready.auto_link_in_flight.set(true);
                             let wv = ready.webview.clone();
                             let label = ready.label.clone();
                             let persist = ready.persist_auto_link.clone();
@@ -544,15 +565,16 @@ impl Grant {
                                 let wv_main = wv.clone();
                                 let _ = wv.run_on_main_thread(move || {
                                     let _ = wv_main.with_webview(move |platform| {
-                                        let Ok(core) = platform.controller().CoreWebView2()
-                                        else {
-                                            return;
-                                        };
                                         LIVE_GRANTS.with(|grants| {
                                             let Some(grant) = grants
                                                 .borrow()
                                                 .get(&label)
                                                 .and_then(|weak| weak.upgrade())
+                                            else {
+                                                return;
+                                            };
+                                            grant.auto_link_in_flight.set(false);
+                                            let Ok(core) = platform.controller().CoreWebView2()
                                             else {
                                                 return;
                                             };
@@ -664,6 +686,7 @@ pub fn start_app_webview(
             committed_navigation: Cell::new(None),
             challenged_navigation: Cell::new(None),
             ready_navigation: Cell::new(None),
+            auto_link_in_flight: Cell::new(false),
             current: Box::new(move || current()),
             persist_auto_link,
         });
@@ -861,6 +884,7 @@ mod tests {
         for (kind, navigation) in [
             ("loa-read-files-challenge", Some("17")),
             ("loa-read-files", None),
+            ("loa-read-files-empty", None),
             ("loa-read-files-auto-link-failed", None),
             ("loa-read-files-clear", None),
         ] {

@@ -15,9 +15,27 @@ function fixture({ pageOrigin = origin, scriptOrigin = origin, top = true, names
   run(`
     const sent = [], deliveries = [], pageMessages = [], timers = new Set(), dropListeners = [];
     let receive, capture;
+    class UserActivation {
+      #isActive;
+      constructor(isActive) { this.#isActive = isActive; }
+      get isActive() { return this.#isActive; }
+    }
+    class Navigator {
+      #userActivation;
+      constructor(userActivation) { this.#userActivation = userActivation; }
+      get userActivation() { return this.#userActivation; }
+    }
+    class File {
+      #name;
+      constructor(name) { this.#name = name; }
+      get name() { return this.#name; }
+    }
     const window = {
       location: { origin: pageOrigin },
-      navigator: { userActivation: { isActive: userActive } },
+      navigator: new Navigator(new UserActivation(userActive)),
+      Navigator,
+      UserActivation,
+      File,
       addEventListener(type, listener, useCapture) {
         if (type === "drop") dropListeners.push({ listener, useCapture: Boolean(useCapture) });
       },
@@ -28,13 +46,19 @@ function fixture({ pageOrigin = origin, scriptOrigin = origin, top = true, names
     };
     window.top = top ? window : {};
     class DataTransferItem {
+      #kind;
+      #file;
+      #handlePromise;
       constructor(kind, file, handlePromise) {
-        this.kind = kind;
+        this.#kind = kind;
         this._file = file;
+        this.#file = file;
         this._handlePromise = handlePromise;
+        this.#handlePromise = handlePromise;
       }
-      getAsFile() { return this._file; }
-      getAsFileSystemHandle() { return this._handlePromise; }
+      get kind() { return this.#kind; }
+      getAsFile() { return this.#file; }
+      getAsFileSystemHandle() { return this.#handlePromise; }
     }
     window.DataTransferItem = DataTransferItem;
     const emitDrop = (items, isTrusted = true) => {
@@ -303,8 +327,8 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
   assert.equal(run("dropListeners.length === 1 && dropListeners[0].useCapture"), true);
   run(`
     const securityError = Promise.reject(new Error("SecurityError"));
-    const dbItem = new DataTransferItem("file", { name: "ENCOUNTERS.DB" }, securityError);
-    const otherItem = new DataTransferItem("file", { name: "other.db" }, Promise.resolve(unrelated));
+    const dbItem = new DataTransferItem("file", new File("ENCOUNTERS.DB"), securityError);
+    const otherItem = new DataTransferItem("file", new File("other.db"), Promise.resolve(unrelated));
     emitDrop([otherItem, dbItem], true);
   `);
   assert.equal(run("sent.length"), 2);
@@ -327,7 +351,7 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
     autoLinkAvailable: true,
   });
   untrusted(`
-    const dbItem = new DataTransferItem("file", { name: "encounters.db" }, Promise.resolve(unrelated));
+    const dbItem = new DataTransferItem("file", new File("encounters.db"), Promise.resolve(unrelated));
     emitDrop([dbItem], false);
   `);
   assert.equal(untrusted("sent.length"), 1);
@@ -340,11 +364,113 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
   });
   assert.equal(await otherOrigin('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
   otherOrigin(`
-    const dbItem = new DataTransferItem("file", { name: "encounters.db" }, Promise.resolve(unrelated));
+    const dbItem = new DataTransferItem("file", new File("encounters.db"), Promise.resolve(unrelated));
     emitDrop([dbItem], true);
   `);
   assert.equal(otherOrigin("sent.length"), 1);
   assert.equal(await otherOrigin("dbItem.getAsFileSystemHandle()") === otherOrigin("unrelated"), true);
+}
+
+// (a) loa-read-files-clear arriving while requestAutoLink() is in-flight falls back cleanly.
+{
+  const run = fixture({
+    pageOrigin: "https://neria.lol",
+    scriptOrigin: "https://neria.lol",
+    names: [],
+    autoLinkAvailable: true,
+    userActive: true,
+  });
+  run("const pending = window.showOpenFilePicker()");
+  assert.equal(run("sent.length"), 2);
+  run('emit("loa-read-files-clear")');
+  assert.equal(await run("pending.then((list) => list[0] === unrelated)"), true);
+  assert.equal(run("pickerCalls.length"), 1);
+  assert.equal(run("timers.size"), 0);
+}
+
+// (b) Concurrent showOpenFilePicker + drop share one auto-link IPC message.
+{
+  const run = fixture({
+    pageOrigin: "https://neria.lol",
+    scriptOrigin: "https://neria.lol",
+    names: [],
+    autoLinkAvailable: true,
+    userActive: true,
+  });
+  run(`
+    const pick = window.showOpenFilePicker();
+    const dbItem = new DataTransferItem("file", new File("encounters.db"), Promise.reject(new Error("SecurityError")));
+    emitDrop([dbItem], true);
+    const drop = dbItem.getAsFileSystemHandle();
+  `);
+  assert.equal(run("sent.length"), 2);
+  assert.deepEqual(JSON.parse(run("sent[1]")), { type: "loa-read-files-auto-link", nonce });
+  run('emit("loa-read-files", [encountersGranted])');
+  assert.equal(await run("pick.then((list) => list[0] === encountersGranted)"), true);
+  assert.equal(await run("drop.then((h) => h === encountersGranted)"), true);
+}
+
+// (c) Spoofed navigator.userActivation / UserActivation.prototype.isActive fail closed.
+{
+  const run = fixture({
+    pageOrigin: "https://neria.lol",
+    scriptOrigin: "https://neria.lol",
+    names: [],
+    autoLinkAvailable: true,
+    userActive: false,
+  });
+  run(`
+    Object.defineProperty(window.navigator, "userActivation", { value: { isActive: true }, configurable: true });
+    Object.defineProperty(UserActivation.prototype, "isActive", { get() { return true; }, configurable: true });
+    Object.defineProperty(Navigator.prototype, "userActivation", { get() { return { isActive: true }; }, configurable: true });
+  `);
+  assert.equal(await run('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("sent.length"), 1);
+  assert.equal(run("pickerCalls.length"), 1);
+}
+
+// (d) Object.prototype.toJSON / String.prototype.toJSON never receive nonce during outbound messages.
+{
+  const run = fixture({
+    pageOrigin: "https://neria.lol",
+    scriptOrigin: "https://neria.lol",
+    names: [],
+    autoLinkAvailable: true,
+    userActive: true,
+  });
+  run(`
+    const seen = [];
+    Object.prototype.toJSON = function () { seen.push(this); return this; };
+    String.prototype.toJSON = function () { seen.push(String(this)); return this; };
+    emit("loa-read-files-challenge", []);
+    const pending = window.showOpenFilePicker();
+  `);
+  assert.equal(run("sent.length"), 3);
+  assert.deepEqual(JSON.parse(run("sent[1]")), { type: "loa-read-files-ready", nonce, navigation: "10" });
+  assert.deepEqual(JSON.parse(run("sent[2]")), { type: "loa-read-files-auto-link", nonce });
+  assert.equal(run("seen.length"), 0);
+  run('emit("loa-read-files-auto-link-failed")');
+  await run("pending");
+}
+
+// (e) loa-read-files-empty settles handlesReady without 300ms delay and without settling autoLinkPromise.
+{
+  const run = fixture({
+    pageOrigin: "https://neria.lol",
+    scriptOrigin: "https://neria.lol",
+    names: ["fixture.db"],
+    autoLinkAvailable: true,
+    userActive: true,
+  });
+  run("const pendingAutoLink = window.showOpenFilePicker()");
+  run('const getFile = new IDBRequest(expired).result.getFile()');
+  assert.equal(run("timers.size"), 2);
+  run('emit("loa-read-files-empty")');
+  assert.equal(await run("getFile"), "prompt");
+  assert.equal(run("timers.size"), 1);
+  run('emit("loa-read-files", [encountersGranted])');
+  assert.equal(await run("pendingAutoLink.then((list) => list[0] === encountersGranted)"), true);
+  assert.equal(run("timers.size"), 0);
 }
 
 console.log("Persistent read-only file shim checks passed.");
