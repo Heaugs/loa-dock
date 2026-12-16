@@ -230,7 +230,6 @@ pub struct LoaLogsSyncInfo {
     pub detected_path: Option<String>,
     pub legacy_link_path: Option<String>,
     pub exists: bool,
-    pub already_linked: bool,
 }
 
 pub fn loa_logs_db_candidates(
@@ -253,7 +252,6 @@ pub fn loa_logs_db_candidates(
 pub fn detect_loa_logs_sync(
     local_app_data: Option<&OsStr>,
     user_profile: Option<&OsStr>,
-    linked_files: &[String],
     is_regular: impl Fn(&str) -> bool,
 ) -> LoaLogsSyncInfo {
     let (default_path, legacy_path) = loa_logs_db_candidates(local_app_data, user_profile);
@@ -267,19 +265,10 @@ pub fn detect_loa_logs_sync(
     } else {
         default_path
     };
-    let already_linked = linked_files.iter().any(|file| {
-        detected_path
-            .as_deref()
-            .is_some_and(|candidate| same_read_path(file, candidate))
-            || legacy_path
-                .as_deref()
-                .is_some_and(|candidate| same_read_path(file, candidate))
-    });
     LoaLogsSyncInfo {
         detected_path,
         legacy_link_path: legacy_path,
         exists,
-        already_linked,
     }
 }
 
@@ -990,7 +979,6 @@ mod tests {
         let detected_default = detect_loa_logs_sync(
             Some(local_app_data),
             Some(user_profile),
-            &[],
             |path| same_read_path(path, default_db),
         );
         assert_eq!(
@@ -999,38 +987,32 @@ mod tests {
                 detected_path: Some(default_db.to_owned()),
                 legacy_link_path: Some(legacy_db.to_owned()),
                 exists: true,
-                already_linked: false,
             }
         );
 
-        let linked_legacy = detect_loa_logs_sync(
+        let both_exist = detect_loa_logs_sync(
             Some(local_app_data),
             Some(user_profile),
-            &[legacy_db.to_uppercase()],
             |path| same_read_path(path, default_db) || same_read_path(path, legacy_db),
         );
-        assert!(linked_legacy.exists);
-        assert!(linked_legacy.already_linked);
+        assert_eq!(both_exist.detected_path.as_deref(), Some(default_db));
+        assert!(both_exist.exists);
 
         let only_legacy = detect_loa_logs_sync(
             Some(local_app_data),
             Some(user_profile),
-            &[],
             |path| same_read_path(path, legacy_db),
         );
         assert_eq!(only_legacy.detected_path.as_deref(), Some(legacy_db));
         assert!(only_legacy.exists);
-        assert!(!only_legacy.already_linked);
 
         let missing = detect_loa_logs_sync(
             Some(local_app_data),
             Some(user_profile),
-            &[],
             |_| false,
         );
         assert_eq!(missing.detected_path.as_deref(), Some(default_db));
         assert!(!missing.exists);
-        assert!(!missing.already_linked);
     }
 
     #[test]

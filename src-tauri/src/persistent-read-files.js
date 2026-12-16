@@ -120,6 +120,7 @@
   }
 
   function pickerAcceptsDb(options) {
+    if (options?.multiple) return false;
     const types = options?.types;
     if (!Array.isArray(types) || types.length === 0) return true;
     return types.some((entry) => {
