@@ -4,6 +4,9 @@ All notable changes to **LOA Dock** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Custom CSS per website:** Added a **CSS** tab to Edit Website. The CSS is saved as `customCss` in `config.json`, applies on save without a reload, and is restored every time the website loads.
+
 ## [1.0.5] - 2026-12-06
 
 ### Added

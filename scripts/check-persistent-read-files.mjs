@@ -189,10 +189,12 @@ const scrollCalls = [];
 const controls = vm.createContext({ URL, scrollCalls });
 vm.runInContext(`
   const urlInput = { value: "https://neria.lol" };
-  let activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
-  const titleEl = { hidden: false }, editorTabs = { hidden: true }, panelEdit = { hidden: false };
+  let editingId = "neria", activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
+  const titleEl = { hidden: false }, editorTabs = { hidden: true }, panelEdit = { hidden: false }, panelCss = { hidden: true };
   const tabEditBtn = ${JSON.stringify(null)} || { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
   const tabSyncBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
+  const tabCssBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
+  const tabButtons = { edit: tabEditBtn, css: tabCssBtn, sync: tabSyncBtn };
   const modalBody = { scrollTo: (x, y) => scrollCalls.push([x, y]) };
   const readFilesSection = {}, readFilesNote = {}, linkReadFileBtn = {};
   const neriaTutorialBtn = {}, copyNeriaCommandBtn = {};
@@ -207,8 +209,8 @@ for (const [url, allowed] of [
   ["https://neria.lol.evil.test", false], ["https://neria.lol./", false],
 ]) {
   vm.runInContext(`urlInput.value = ${JSON.stringify(url)}; activeTab = "edit"; updateReadFilesControls();`, controls);
-  assert.equal(vm.runInContext("!editorTabs.hidden", controls), allowed, url);
-  assert.equal(vm.runInContext("titleEl.hidden", controls), allowed, url);
+  assert.equal(vm.runInContext("!tabSyncBtn.hidden", controls), allowed, url);
+  assert.equal(vm.runInContext("!editorTabs.hidden && titleEl.hidden && !tabCssBtn.hidden && panelCss.hidden", controls), true, url);
   assert.equal(vm.runInContext("!panelEdit.hidden", controls), true, url);
   assert.equal(vm.runInContext("readFilesSection.hidden", controls), true, url);
   assert.equal(vm.runInContext("!linkReadFileBtn.disabled", controls), allowed, url);
@@ -223,20 +225,28 @@ assert.equal(scrollCalls.length, 1);
 
 vm.runInContext('urlInput.value = "https://maxroll.gg"; updateReadFilesControls();', controls);
 assert.equal(vm.runInContext("activeTab", controls), "edit");
-assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
+assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
 assert.equal(vm.runInContext("panelEdit.hidden", controls), false);
 assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
 
 vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = null; setActiveTab("sync");', controls);
 assert.equal(vm.runInContext("activeTab", controls), "edit");
-assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
+assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
 assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
 
 vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://maxroll.gg"; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("editorTabs.hidden", controls), true);
+assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
 assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
 vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); updateReadFilesControls();', controls);
 assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
+
+// The CSS tab is available for every saved website, and no tabs appear while adding one.
+vm.runInContext('urlInput.value = readFilesOrigin = "https://maxroll.gg"; setActiveTab("css");', controls);
+assert.equal(vm.runInContext("activeTab", controls), "css");
+assert.equal(vm.runInContext("!panelCss.hidden && panelEdit.hidden && readFilesSection.hidden", controls), true);
+vm.runInContext('editingId = null; setActiveTab("css");', controls);
+assert.equal(vm.runInContext("activeTab", controls), "edit");
+assert.equal(vm.runInContext("editorTabs.hidden && !titleEl.hidden && panelCss.hidden", controls), true);
 
 // Exercise native drag-over and drop auto-switching to Sync tab.
 const listeners = new Map();
@@ -289,7 +299,8 @@ const submitContext = vm.createContext({
   editingId: "neria", currentIconRef: "", iconManuallySet: false,
   editorGeneration: 7, readFiles: ["C:\\data\\encounters.db"],
   saveBtn: {}, closeBtn: closeTarget, cancelBtn: cancelTarget,
-  tabEditBtn: eventTarget(), tabSyncBtn: eventTarget(), editorTabs: eventTarget(),
+  tabEditBtn: eventTarget(), tabCssBtn: eventTarget(), tabSyncBtn: eventTarget(),
+  customCssInput: { value: "a{}" }, savedCustomCss: "a{}", editorTabs: eventTarget(),
   setActiveTab() {},
   fetchIconBtn: {}, uploadIconBtn: {}, deleteBtn: {}, resetDefaultsBtn: {},
   backdrop: backdropTarget, settingsBackdrop: settingsTarget, window: windowTarget,
