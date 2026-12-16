@@ -27,6 +27,7 @@ Configured in `config.json` on first launch:
   - **Hover Click-to-Copy URL** chip (`Copy URL`) for the active tab.
 - **Global Quick Summon / Hide Hotkey:** Press `Ctrl+Shift+L` (default) from anywhere—even while hidden in the system tray—to show or hide LOA Dock. Configurable or disableable via Settings or `globalHotkey` in `config.json`.
 - **Per-app zoom persistence:** Zoom individual sites between `50%` and `200%` (`0.50`–`2.00`) using `Ctrl+`, `Ctrl-`, `Ctrl+0`, or `Ctrl+Scroll` while keeping the app chrome locked at 100%. Saved per app via `zoomFactor` in `config.json`.
+- **Custom CSS per website:** Right-click an app, choose edit, and open the **CSS** tab to restyle that site. It applies on save and every time the site opens, on the configured domain only (with or without `www.`). Saved per app via `customCss` in `config.json` (up to 64 KB).
 - **Customizable sidebar:**
   - Click **+** to add any custom website (automatically fetches the site's icon directly, or lets you upload a custom PNG/JPEG).
   - Drag and drop apps in the sidebar (or press `Alt+Up` / `Alt+Down`) to reorder them.

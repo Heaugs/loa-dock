@@ -11,8 +11,12 @@ const backdropImage = document.getElementById("overlay-backdrop");
 const titleEl = document.getElementById("editor-title");
 const editorTabs = document.getElementById("editor-tabs");
 const tabEditBtn = document.getElementById("tab-edit");
+const tabCssBtn = document.getElementById("tab-css");
 const tabSyncBtn = document.getElementById("tab-sync");
 const panelEdit = document.getElementById("panel-edit");
+const panelCss = document.getElementById("panel-css");
+const customCssInput = document.getElementById("custom-css-input");
+const tabButtons = { edit: tabEditBtn, css: tabCssBtn, sync: tabSyncBtn };
 const closeBtn = document.getElementById("close-btn");
 const form = document.getElementById("editor-form");
 const modalBody = form.querySelector(".modal-body");
@@ -58,6 +62,7 @@ const globalHotkey = document.getElementById("global-hotkey");
 let editingId = null;
 let editorGeneration = 0;
 let activeTab = "edit";
+let savedCustomCss = "";
 let readFilesOrigin = null;
 let readFiles = [];
 let currentIconRef = "";
@@ -141,6 +146,15 @@ function closeEditor(savedEditorGeneration = null) {
     Number.isSafeInteger(savedEditorGeneration) ? savedEditorGeneration : null }).catch(() => {});
 }
 
+// Esc and backdrop clicks are easy to hit by accident; Cancel and Close still discard.
+function dismissEditor() {
+  if (!backdrop.hidden && customCssInput.value !== savedCustomCss) {
+    showError("You have unsaved CSS. Save it, or choose Cancel to discard it.");
+    return;
+  }
+  closeEditor();
+}
+
 function showError(msg) {
   if (!msg) {
     formError.hidden = true;
@@ -204,6 +218,7 @@ function setBusy(state) {
   uploadIconBtn.disabled = state;
   deleteBtn.disabled = state;
   resetDefaultsBtn.disabled = state;
+  customCssInput.disabled = state;
   updateReadFilesControls();
 }
 
@@ -222,8 +237,13 @@ function isNeriaSyncAvailable() {
   return httpsOrigin(urlInput.value) === "https://neria.lol" && readFilesOrigin === "https://neria.lol";
 }
 
+function availableTabs() {
+  if (!editingId) return ["edit"];
+  return isNeriaSyncAvailable() ? ["edit", "css", "sync"] : ["edit", "css"];
+}
+
 function setActiveTab(tab) {
-  const next = tab === "sync" && isNeriaSyncAvailable() ? "sync" : "edit";
+  const next = availableTabs().includes(tab) ? tab : "edit";
   if (activeTab !== next) {
     activeTab = next;
     modalBody?.scrollTo(0, 0);
@@ -233,17 +253,19 @@ function setActiveTab(tab) {
 
 function updateReadFilesControls() {
   const origin = httpsOrigin(urlInput.value);
-  const showTabs = origin === "https://neria.lol" && readFilesOrigin === "https://neria.lol";
-  if (!showTabs) activeTab = "edit";
-  editorTabs.hidden = !showTabs;
-  titleEl.hidden = showTabs;
-  panelEdit.hidden = showTabs && activeTab !== "edit";
-  readFilesSection.hidden = !showTabs || activeTab !== "sync";
-  tabEditBtn.setAttribute("aria-selected", String(activeTab === "edit"));
-  tabEditBtn.tabIndex = activeTab === "edit" ? 0 : -1;
-  tabSyncBtn.setAttribute("aria-selected", String(activeTab === "sync"));
-  tabSyncBtn.tabIndex = activeTab === "sync" ? 0 : -1;
-  const sameOrigin = showTabs && origin === readFilesOrigin;
+  const tabs = availableTabs();
+  if (!tabs.includes(activeTab)) activeTab = "edit";
+  editorTabs.hidden = tabs.length === 1;
+  titleEl.hidden = tabs.length > 1;
+  panelEdit.hidden = activeTab !== "edit";
+  panelCss.hidden = activeTab !== "css";
+  readFilesSection.hidden = activeTab !== "sync";
+  for (const [tab, button] of Object.entries(tabButtons)) {
+    button.hidden = !tabs.includes(tab);
+    button.setAttribute("aria-selected", String(activeTab === tab));
+    button.tabIndex = activeTab === tab ? 0 : -1;
+  }
+  const sameOrigin = isNeriaSyncAvailable();
   if (!sameOrigin) readFilesDropzone.classList.remove("is-dragover");
   readFilesNote.textContent = sameOrigin
     ? "This website can read linked files each time it opens. Changes take effect when you save."
@@ -425,6 +447,9 @@ function loadWebsiteContext(ctx) {
   modalBody?.scrollTo(0, 0);
   readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
   readFiles = ctx.app?.persistentReadFiles ?? [];
+  customCssInput.value = ctx.app?.customCss ?? "";
+  // Read back: textareas normalize line endings.
+  savedCustomCss = customCssInput.value;
   if (ctx.app) {
     editingId = ctx.app.id;
     titleEl.textContent = "Edit Website";
@@ -563,7 +588,7 @@ document.getElementById("settings-cancel-btn").addEventListener("click", closeEd
 
 backdrop.addEventListener("mousedown", (e) => {
   if (e.target === backdrop) {
-    closeEditor();
+    dismissEditor();
   }
 });
 
@@ -571,13 +596,17 @@ closeBtn.addEventListener("click", closeEditor);
 cancelBtn.addEventListener("click", closeEditor);
 
 tabEditBtn.addEventListener("click", () => setActiveTab("edit"));
+tabCssBtn.addEventListener("click", () => setActiveTab("css"));
 tabSyncBtn.addEventListener("click", () => setActiveTab("sync"));
 editorTabs.addEventListener("keydown", (event) => {
   if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
   event.preventDefault();
-  const next = event.key === "Home" ? "edit" : event.key === "End" ? "sync" : activeTab === "edit" ? "sync" : "edit";
-  setActiveTab(next);
-  (activeTab === "sync" ? tabSyncBtn : tabEditBtn).focus();
+  const tabs = availableTabs();
+  const step = event.key === "ArrowLeft" ? -1 : 1;
+  const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+    : (tabs.indexOf(activeTab) + step + tabs.length) % tabs.length;
+  setActiveTab(tabs[next]);
+  tabButtons[activeTab].focus();
 });
 
 urlInput.addEventListener("input", () => {
@@ -712,6 +741,7 @@ form.addEventListener("submit", async (e) => {
       keepAlive: keepAliveInput.checked,
       editorGeneration,
       persistentReadFiles: httpsOrigin(rawUrl) === "https://neria.lol" ? readFiles : [],
+      customCss: customCssInput.value,
     });
     await closeEditor(editorGeneration);
   } catch (err) {
@@ -764,7 +794,7 @@ resetDefaultsBtn.addEventListener("click", async () => {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     e.preventDefault();
-    closeEditor();
+    dismissEditor();
   }
   if (e.key === "Tab" && !settingsBackdrop.hidden) {
     const focusable = settingsBackdrop.querySelectorAll("button:enabled, input:enabled");

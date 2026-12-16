@@ -30,6 +30,17 @@
             </button>
             <button
               type="button"
+              id="tab-css"
+              class="modal-tab"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-css"
+              tabindex="-1"
+            >
+              CSS
+            </button>
+            <button
+              type="button"
               id="tab-sync"
               class="modal-tab"
               role="tab"
@@ -166,6 +177,20 @@
             </div>
           </details>
             </div>
+
+          <div id="panel-css" class="tab-panel css-panel" role="tabpanel" aria-labelledby="tab-css" hidden>
+            <label for="custom-css-input">Custom CSS for this website</label>
+            <textarea
+              id="custom-css-input"
+              placeholder=".ad-banner { display: none !important; }"
+              aria-describedby="custom-css-hint"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              wrap="off"
+            ></textarea>
+            <p id="custom-css-hint" class="settings-hint">Applied every time this website opens. Use !important if a style does not take effect; @import is not supported. Only paste CSS you trust.</p>
+          </div>
 
           <section id="read-files" class="read-files" role="tabpanel" aria-labelledby="tab-sync" hidden>
             <h2 id="read-files-title">Persistent Read-Only Files (Allow on every visit)</h2>
