@@ -2,10 +2,15 @@
 
 All notable changes to **LOA Dock** are documented in this file.
 
-## [Unreleased]
+## [1.0.6] - 2026-12-16
 
 ### Added
-- **Custom CSS per website:** Added a **CSS** tab to Edit Website. The CSS is saved as `customCss` in `config.json`, applies on save without a reload, and is restored every time the website loads.
+- **Custom CSS per website:** Added a **CSS** tab to Edit Website. The CSS is saved as `customCss` in `config.json`, applies on save without a reload, and is restored every time the website loads (`src-tauri/src/custom-css.js`, `scripts/check-custom-css.mjs`).
+- **1-click opt-in auto-sync for LOA Logs (`encounters.db`):** Added 1-click opt-in auto-sync for LOA Logs `encounters.db` in the Edit Website **Sync** tab, with seamless first-time auto-link on `neria.lol` file click or drop (`src-tauri/src/persistent-read-files.js`, `src-tauri/src/platform/persistent.rs`).
+
+### Fixed
+- **NeriaData NTFS hardlink & atomic replace:** Auto-created the `NeriaData` NTFS hardlink for `encounters.db` with atomic hardlink replacement and reparse point checks (`src-tauri/src/config.rs`).
+- **Persistent auto-link & multi-file picker fallback:** Hardened the auto-link shim, guarded host flight, settled empty `handlesReady`, fell back on multi-file picker calls, and cleaned up dead CSS/wire fields (`src-tauri/src/persistent-read-files.js`, `src-tauri/src/platform/persistent.rs`, `scripts/check-persistent-read-files.mjs`).
 
 ## [1.0.5] - 2026-12-06
 
