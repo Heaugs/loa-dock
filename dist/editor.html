@@ -193,28 +193,24 @@
           </div>
 
           <section id="read-files" class="read-files" role="tabpanel" aria-labelledby="tab-sync" hidden>
-            <h2 id="read-files-title">Persistent Read-Only Files (Allow on every visit)</h2>
+            <h2 id="read-files-title">LOA Logs Auto-Sync (Read-Only)</h2>
             <p id="read-files-note" class="muted"></p>
+            <div id="auto-sync-card" class="auto-sync-card">
+              <div class="auto-sync-info">
+                <strong id="auto-sync-title">Auto-link LOA Logs <code>encounters.db</code></strong>
+                <span id="auto-sync-status" class="muted">Checking for LOA Logs database...</span>
+                <span id="auto-sync-path" class="read-file-path muted"></span>
+              </div>
+              <button type="button" id="auto-sync-btn" class="btn btn-primary">Enable Auto-Sync</button>
+            </div>
             <ul id="read-files-list"></ul>
             <div id="read-files-dropzone" class="read-files-dropzone">
-              <p>Drop encounters.db here or click + Link File...</p>
+              <p>Custom file fallback: drop a file here or click + Link File...</p>
               <button type="button" id="link-read-file-btn" class="link-btn">+ Link File...</button>
             </div>
-            <div class="neria-tutorial">
-              <p>Hey! Here is <button type="button" id="neria-tutorial-btn" class="link-btn">Niome's</button> quick PowerShell tutorial to link your encounters.db file:</p>
-              <ol>
-                <li>Open the Start Menu, type PowerShell, and open Windows PowerShell.</li>
-                <li>Copy and paste the command below into the window, then press Enter:
-                  <pre><code>New-Item -ItemType Directory -Force "$env:USERPROFILE\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\NeriaData\encounters.db" -Target "$env:LOCALAPPDATA\LOA Logs\encounters.db"; explorer "$env:USERPROFILE\NeriaData"</code></pre>
-                  <button type="button" id="copy-neria-command-btn" class="link-btn" aria-live="polite">Copy</button>
-                </li>
-                <li>The command creates a NeriaData folder in your user directory, links your LOA Logs encounters.db file into it, and automatically opens the folder in File Explorer so you can drag or select the file.</li>
-              </ol>
-            </div>
             <details class="neria-faq">
-              <summary>Why does LOA Dock also need this link?</summary>
-              <p>LOA Dock runs websites inside Microsoft Edge WebView2 (Chromium). Starting with Chromium v157, browsers block websites from reading sensitive system folders like <code>AppData\Local</code> (where LOA Logs saves <code>encounters.db</code>), and normal file permissions also reset when you restart the app.</p>
-              <p>Linking <code>%USERPROFILE%\NeriaData\encounters.db</code> here lets LOA Dock automatically grant <code>neria.lol</code> read-only access on every restart—using zero extra disk space, keeping live auto-sync working, and leaving your real <code>LOA Logs</code> database untouched if you ever delete <code>NeriaData</code>.</p>
+              <summary>How does read-only auto-sync work?</summary>
+              <p>LOA Dock grants <code>neria.lol</code> read-only access to your <code>encounters.db</code> directly through WebView2—so first-time file selection works in one click and permissions persist across restarts without modifying your LOA Logs database.</p>
             </details>
           </section>
           </div>

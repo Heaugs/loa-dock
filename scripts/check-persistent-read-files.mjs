@@ -9,7 +9,7 @@ const origin = "https://example.test:8443";
 const nonce = "synthetic-nonce";
 const hostToken = "synthetic-host-token";
 
-function fixture({ pageOrigin = origin, top = true, names = ["fixture.db"] } = {}) {
+function fixture({ pageOrigin = origin, scriptOrigin = origin, top = true, names = ["fixture.db"] } = {}) {
   const sandbox = vm.createContext({ pageOrigin, top, hostToken });
   const run = (js) => vm.runInContext(js, sandbox);
   run(`
@@ -63,13 +63,19 @@ function fixture({ pageOrigin = origin, top = true, names = ["fixture.db"] } = {
       if (!consumed) pageMessages.push(data);
       return consumed;
     };
+    const pickerCalls = [];
+    window.showOpenFilePicker = async (options) => {
+      pickerCalls.push(options);
+      return [unrelated];
+    };
     const expired = new FileSystemFileHandle("FIXTURE.DB", "prompt");
     const granted = new FileSystemFileHandle("fixture.db", "granted");
+    const encountersGranted = new FileSystemFileHandle("encounters.db", "granted");
     const unrelated = new FileSystemFileHandle("elsewhere.db", "prompt");
     const coincident = new FileSystemFileHandle("fixture.db", "prompt");
     const worker = new Worker();
   `);
-  run(source.trimEnd() + "(" + [origin, nonce, hostToken, names].map(JSON.stringify).join(", ") + ");");
+  run(source.trimEnd() + "(" + [scriptOrigin, nonce, hostToken, names].map(JSON.stringify).join(", ") + ");");
   return run;
 }
 
@@ -169,27 +175,55 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
   assert.equal(await read, "prompt");
 }
 
+// Non-neria.lol origin must never intercept showOpenFilePicker.
+{
+  const run = fixture({ names: ["encounters.db"] });
+  run('emit("loa-read-files", [encountersGranted])');
+  assert.equal(await run('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("pickerCalls.length"), 1);
+}
+
+// neria.lol showOpenFilePicker interception & fallbacks (not ready, non-.db types, revoked).
+{
+  const run = fixture({ pageOrigin: "https://neria.lol", scriptOrigin: "https://neria.lol", names: ["encounters.db"] });
+  // Not ready yet -> falls back to original showOpenFilePicker.
+  assert.equal(await run('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("pickerCalls.length"), 1);
+
+  // Ready with encounters.db -> returns [encountersGranted] for default or .db picker.
+  run('emit("loa-read-files", [encountersGranted])');
+  assert.equal(await run('window.showOpenFilePicker().then((list) => list.length === 1 && list[0] === encountersGranted)'), true);
+  assert.equal(await run('window.showOpenFilePicker({ types: [{ accept: { "application/x-sqlite3": [".db"] } }] }).then((list) => list[0] === encountersGranted)'), true);
+  assert.equal(run("pickerCalls.length"), 1);
+
+  // Non-matching picker types (e.g. .png) -> falls back to original showOpenFilePicker.
+  assert.equal(await run('window.showOpenFilePicker({ types: [{ accept: { "image/png": [".png"] } }] }).then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("pickerCalls.length"), 2);
+
+  // Revoked -> falls back to original showOpenFilePicker.
+  run('emit("loa-read-files-clear")');
+  assert.equal(await run('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("pickerCalls.length"), 3);
+}
+
 console.log("Persistent read-only file shim checks passed.");
 
 
 // Exercise the editor's actual origin gate and submit handler without a browser dependency.
 const editor = readFileSync(new URL("../dist/editor.js", import.meta.url), "utf8");
 const html = readFileSync(new URL("../dist/editor.html", import.meta.url), "utf8");
-const backend = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
-const command = 'New-Item -ItemType Directory -Force "$env:USERPROFILE\\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\\NeriaData\\encounters.db" -Target "$env:LOCALAPPDATA\\LOA Logs\\encounters.db"; explorer "$env:USERPROFILE\\NeriaData"';
-assert.equal(html.match(/<pre><code>([^<]+)<\/code><\/pre>/)?.[1], command);
-assert.equal(backend.match(/const NERIA_HARDLINK_COMMAND: &str = r#"([^\n]+)"#;/)?.[1], command);
-assert.ok(backend.includes('https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283'));
+assert.ok(!html.includes('class="neria-tutorial"'));
+assert.ok(!html.includes('copy-neria-command-btn'));
+assert.ok(html.includes('id="auto-sync-card"'));
+assert.ok(html.includes('id="auto-sync-btn"'));
 assert.ok(html.includes('<details class="neria-faq">'));
-assert.ok(html.includes('<summary>Why does LOA Dock also need this link?</summary>'));
-assert.ok(html.includes('Starting with Chromium v157, browsers block websites from reading sensitive system folders like <code>AppData\\Local</code> (where LOA Logs saves <code>encounters.db</code>)'));
-assert.ok(html.includes('Linking <code>%USERPROFILE%\\NeriaData\\encounters.db</code> here lets LOA Dock automatically grant <code>neria.lol</code> read-only access on every restart'));
+assert.ok(html.includes('<summary>How does read-only auto-sync work?</summary>'));
 
 const scrollCalls = [];
 const controls = vm.createContext({ URL, scrollCalls });
 vm.runInContext(`
   const urlInput = { value: "https://neria.lol" };
-  let editingId = "neria", activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], busy = false;
+  let editingId = "neria", activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], loaLogsSync = null, busy = false;
   const titleEl = { hidden: false }, editorTabs = { hidden: true }, panelEdit = { hidden: false }, panelCss = { hidden: true };
   const tabEditBtn = ${JSON.stringify(null)} || { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
   const tabSyncBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
@@ -197,7 +231,7 @@ vm.runInContext(`
   const tabButtons = { edit: tabEditBtn, css: tabCssBtn, sync: tabSyncBtn };
   const modalBody = { scrollTo: (x, y) => scrollCalls.push([x, y]) };
   const readFilesSection = {}, readFilesNote = {}, linkReadFileBtn = {};
-  const neriaTutorialBtn = {}, copyNeriaCommandBtn = {};
+  const autoSyncCard = { dataset: {} }, autoSyncStatus = {}, autoSyncPath = {}, autoSyncBtn = {};
   const readFilesDropzone = { classList: { remove() {} } };
   const readFilesList = { querySelectorAll: () => [] };
   ${editor.slice(editor.indexOf("function httpsOrigin("), editor.indexOf("function renderReadFiles("))}
@@ -239,6 +273,26 @@ assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
 assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
 vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); updateReadFilesControls();', controls);
 assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
+
+// Auto-Sync card states: missing -> detected -> linked (including legacy NeriaData link).
+vm.runInContext('readFiles = []; loaLogsSync = { detectedPath: "C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db", legacyLinkPath: "C:\\\\Users\\\\Heitor\\\\NeriaData\\\\encounters.db", exists: false, alreadyLinked: false }; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "missing");
+assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), true);
+
+vm.runInContext('loaLogsSync.exists = true; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "detected");
+assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), false);
+assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Enable Auto-Sync");
+
+vm.runInContext('readFiles = ["C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db"]; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "linked");
+assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), false);
+assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Unlink");
+
+vm.runInContext('readFiles = ["c:\\\\users\\\\heitor\\\\neriadata\\\\encounters.db"]; updateReadFilesControls();', controls);
+assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "linked");
+assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Unlink");
+vm.runInContext('readFiles = []; loaLogsSync = null;', controls);
 
 // The CSS tab is available for every saved website, and no tabs appear while adding one.
 vm.runInContext('urlInput.value = readFilesOrigin = "https://maxroll.gg"; setActiveTab("css");', controls);

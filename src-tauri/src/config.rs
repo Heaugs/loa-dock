@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -221,6 +222,65 @@ pub fn files_for_app_save(
         return Vec::new();
     }
     sanitize_read_files(files)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoaLogsSyncInfo {
+    pub detected_path: Option<String>,
+    pub legacy_link_path: Option<String>,
+    pub exists: bool,
+    pub already_linked: bool,
+}
+
+pub fn loa_logs_db_candidates(
+    local_app_data: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) -> (Option<String>, Option<String>) {
+    let default_path = local_app_data
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("LOA Logs").join("encounters.db"))
+        .and_then(|path| path.to_str().and_then(sanitize_read_file));
+    let legacy_path = user_profile
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|base| base.join("NeriaData").join("encounters.db"))
+        .and_then(|path| path.to_str().and_then(sanitize_read_file));
+    (default_path, legacy_path)
+}
+
+pub fn detect_loa_logs_sync(
+    local_app_data: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+    linked_files: &[String],
+    is_regular: impl Fn(&str) -> bool,
+) -> LoaLogsSyncInfo {
+    let (default_path, legacy_path) = loa_logs_db_candidates(local_app_data, user_profile);
+    let default_exists = default_path.as_deref().is_some_and(&is_regular);
+    let legacy_exists = legacy_path.as_deref().is_some_and(&is_regular);
+    let exists = default_exists || legacy_exists;
+    let detected_path = if default_exists {
+        default_path.clone()
+    } else if legacy_exists {
+        legacy_path.clone()
+    } else {
+        default_path
+    };
+    let already_linked = linked_files.iter().any(|file| {
+        detected_path
+            .as_deref()
+            .is_some_and(|candidate| same_read_path(file, candidate))
+            || legacy_path
+                .as_deref()
+                .is_some_and(|candidate| same_read_path(file, candidate))
+    });
+    LoaLogsSyncInfo {
+        detected_path,
+        legacy_link_path: legacy_path,
+        exists,
+        already_linked,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -916,6 +976,80 @@ mod tests {
             &[],
             &[file]
         ));
+    }
+
+    #[test]
+    fn loa_logs_detection_handles_default_legacy_and_missing_paths() {
+        let local_app_data = OsStr::new(r"C:\Users\Heitor\AppData\Local");
+        let user_profile = OsStr::new(r"C:\Users\Heitor");
+        let default_db = r"C:\Users\Heitor\AppData\Local\LOA Logs\encounters.db";
+        let legacy_db = r"C:\Users\Heitor\NeriaData\encounters.db";
+
+        assert_eq!(sanitize_read_file(default_db).as_deref(), Some(default_db));
+
+        let detected_default = detect_loa_logs_sync(
+            Some(local_app_data),
+            Some(user_profile),
+            &[],
+            |path| same_read_path(path, default_db),
+        );
+        assert_eq!(
+            detected_default,
+            LoaLogsSyncInfo {
+                detected_path: Some(default_db.to_owned()),
+                legacy_link_path: Some(legacy_db.to_owned()),
+                exists: true,
+                already_linked: false,
+            }
+        );
+
+        let linked_legacy = detect_loa_logs_sync(
+            Some(local_app_data),
+            Some(user_profile),
+            &[legacy_db.to_uppercase()],
+            |path| same_read_path(path, default_db) || same_read_path(path, legacy_db),
+        );
+        assert!(linked_legacy.exists);
+        assert!(linked_legacy.already_linked);
+
+        let only_legacy = detect_loa_logs_sync(
+            Some(local_app_data),
+            Some(user_profile),
+            &[],
+            |path| same_read_path(path, legacy_db),
+        );
+        assert_eq!(only_legacy.detected_path.as_deref(), Some(legacy_db));
+        assert!(only_legacy.exists);
+        assert!(!only_legacy.already_linked);
+
+        let missing = detect_loa_logs_sync(
+            Some(local_app_data),
+            Some(user_profile),
+            &[],
+            |_| false,
+        );
+        assert_eq!(missing.detected_path.as_deref(), Some(default_db));
+        assert!(!missing.exists);
+        assert!(!missing.already_linked);
+    }
+
+    #[test]
+    fn config_round_trip_preserves_loa_logs_persistent_read_files() {
+        let default_db = r"C:\Users\Heitor\AppData\Local\LOA Logs\encounters.db";
+        let raw = serde_json::json!({
+            "apps": [{
+                "id": "neria",
+                "name": "Neria",
+                "url": "https://neria.lol/",
+                "persistentReadFiles": [default_db]
+            }]
+        })
+        .to_string();
+        let parsed = parse_config_str(&raw).expect("valid config");
+        assert_eq!(parsed.apps[0].persistent_read_files, vec![default_db]);
+        let round_trip = parse_config_str(&serde_json::to_string(&parsed).unwrap())
+            .expect("round-trip config");
+        assert_eq!(round_trip.apps[0].persistent_read_files, vec![default_db]);
     }
 
     #[test]
