@@ -1,5 +1,9 @@
 use crate::{
-    config::{https_origin, same_https_origin, same_read_path, sanitize_read_file, AppConfigEntry},
+    config::{
+        ensure_loa_logs_hardlink, https_origin, is_persistent_read_files_eligible_url,
+        same_https_origin, same_read_path, sanitize_read_file, AppConfigEntry,
+        MAX_PERSISTENT_READ_FILES,
+    },
     logging::log_warn,
     security::evaluate_file_permission,
 };
@@ -9,6 +13,7 @@ use std::{
     ffi::c_void,
     path::Path,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 use tauri::{webview::PermissionResponse, Url, Webview};
 use webview2_com::{
@@ -177,12 +182,19 @@ fn grant_credentials() -> Option<(String, String)> {
     (nonce != host_token).then_some((nonce, host_token))
 }
 
-fn script(origin: &str, nonce: &str, host_token: &str, names: &[&str]) -> String {
+fn script(
+    origin: &str,
+    nonce: &str,
+    host_token: &str,
+    names: &[&str],
+    auto_link_available: bool,
+) -> String {
     let args = [
         serde_json::json!(origin),
         serde_json::json!(nonce),
         serde_json::json!(host_token),
         serde_json::json!(names),
+        serde_json::json!(auto_link_available),
     ];
     let args = args.map(|value| {
         value
@@ -192,13 +204,21 @@ fn script(origin: &str, nonce: &str, host_token: &str, names: &[&str]) -> String
             .replace('\u{2029}', "\\u2029")
     });
     format!(
-        "{}({}, {}, {}, {});",
+        "{}({}, {}, {}, {}, {});",
         SHIM.trim_end(),
         args[0],
         args[1],
         args[2],
         args[3],
+        args[4],
     )
+}
+
+pub fn has_encounters_db(files: &[String]) -> bool {
+    files.iter().any(|path| {
+        let name = &path[path.rfind('\\').map_or(0, |index| index + 1)..];
+        name.eq_ignore_ascii_case("encounters.db")
+    })
 }
 
 fn host_message(kind: &str, host_token: &str, navigation: Option<&str>) -> HSTRING {
@@ -315,8 +335,10 @@ impl ReadyMessage {
 }
 
 struct Grant {
+    webview: Webview,
+    label: String,
     configured: Url,
-    files: Vec<String>,
+    files: RefCell<Vec<String>>,
     nonce: String,
     host_token: String,
     pending_navigation: Cell<Option<u64>>,
@@ -324,22 +346,23 @@ struct Grant {
     challenged_navigation: Cell<Option<u64>>,
     ready_navigation: Cell<Option<u64>>,
     current: Box<dyn Fn() -> Option<AppConfigEntry>>,
+    persist_auto_link: Arc<dyn Fn(String) -> Result<Vec<String>, String> + Send + Sync>,
 }
 
 impl Grant {
     fn is_live(&self) -> bool {
         (self.current)().is_some_and(|entry| {
-            entry.persistent_read_files == self.files
+            entry.persistent_read_files == *self.files.borrow()
                 && Url::parse(&entry.url).is_ok_and(|url| same_https_origin(&self.configured, &url))
         })
     }
 
-    fn deliver(&self, core: &ICoreWebView2, navigation: u64) -> windows_core::Result<()> {
+    fn deliver_handles(&self, core: &ICoreWebView2, navigation: u64) -> windows_core::Result<bool> {
         if self.committed_navigation.get() != Some(navigation)
             || !self.is_live()
             || !preferred_origin(core, &self.configured)
         {
-            return Ok(());
+            return Ok(false);
         }
         unsafe {
             let sender = core.cast::<ICoreWebView2_23>()?;
@@ -349,6 +372,7 @@ impl Grant {
                 .cast::<ICoreWebView2Environment14>()?;
             let mut handles: Vec<Option<IUnknown>> = self
                 .files
+                .borrow()
                 .iter()
                 .filter(|path| is_regular_read_file(path))
                 .filter_map(|path| {
@@ -365,7 +389,7 @@ impl Grant {
                 })
                 .collect();
             if handles.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let mut collection = None;
             env.CreateObjectCollection(
@@ -381,10 +405,16 @@ impl Grant {
                 || !self.is_live()
                 || !preferred_origin(core, &self.configured)
             {
-                return Ok(());
+                return Ok(false);
             }
-            sender.PostWebMessageAsJsonWithAdditionalObjects(&message, &view)
+            sender
+                .PostWebMessageAsJsonWithAdditionalObjects(&message, &view)
+                .map(|()| true)
         }
+    }
+
+    fn deliver(&self, core: &ICoreWebView2, navigation: u64) -> windows_core::Result<()> {
+        self.deliver_handles(core, navigation).map(|_| ())
     }
 
     fn listen(self: &Rc<Self>, core: &ICoreWebView2) -> windows_core::Result<()> {
@@ -472,6 +502,94 @@ impl Grant {
                                 "WebView2 could not deliver persistent read-only file handles.",
                             );
                         }
+                    } else if message.kind == "loa-read-files-auto-link"
+                        && is_persistent_read_files_eligible_url(&ready.configured)
+                    {
+                        if has_encounters_db(&ready.files.borrow()) {
+                            if !matches!(ready.deliver_handles(&core, navigation), Ok(true)) {
+                                let payload = host_message(
+                                    "loa-read-files-auto-link-failed",
+                                    &ready.host_token,
+                                    None,
+                                );
+                                let _ = core.PostWebMessageAsJson(&payload);
+                            }
+                        } else if ready.files.borrow().len() >= MAX_PERSISTENT_READ_FILES {
+                            let payload = host_message(
+                                "loa-read-files-auto-link-failed",
+                                &ready.host_token,
+                                None,
+                            );
+                            let _ = core.PostWebMessageAsJson(&payload);
+                        } else {
+                            let wv = ready.webview.clone();
+                            let label = ready.label.clone();
+                            let persist = ready.persist_auto_link.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let result = ensure_loa_logs_hardlink(
+                                    std::env::var_os("LOCALAPPDATA").as_deref(),
+                                    std::env::var_os("USERPROFILE").as_deref(),
+                                )
+                                .and_then(|path| {
+                                    if is_regular_read_file(&path) {
+                                        Ok(path)
+                                    } else {
+                                        Err(
+                                            "NeriaData\\encounters.db could not be verified as a regular file."
+                                                .to_owned(),
+                                        )
+                                    }
+                                })
+                                .and_then(|path| (persist)(path));
+                                let wv_main = wv.clone();
+                                let _ = wv.run_on_main_thread(move || {
+                                    let _ = wv_main.with_webview(move |platform| {
+                                        let Ok(core) = platform.controller().CoreWebView2()
+                                        else {
+                                            return;
+                                        };
+                                        LIVE_GRANTS.with(|grants| {
+                                            let Some(grant) = grants
+                                                .borrow()
+                                                .get(&label)
+                                                .and_then(|weak| weak.upgrade())
+                                            else {
+                                                return;
+                                            };
+                                            if grant.committed_navigation.get() != Some(navigation)
+                                                || !preferred_origin(&core, &grant.configured)
+                                            {
+                                                return;
+                                            }
+                                            match result {
+                                                Ok(files) => {
+                                                    *grant.files.borrow_mut() = files;
+                                                    if grant.is_live()
+                                                        && matches!(
+                                                            grant.deliver_handles(&core, navigation),
+                                                            Ok(true)
+                                                        )
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    log_warn(format!(
+                                                        "Could not auto-link LOA Logs database: {err}"
+                                                    ));
+                                                }
+                                            }
+                                            let payload = host_message(
+                                                "loa-read-files-auto-link-failed",
+                                                &grant.host_token,
+                                                None,
+                                            );
+                                            let _ = core.PostWebMessageAsJson(&payload);
+                                        });
+                                    });
+                                });
+                            });
+                        }
                     }
                     Ok(())
                 })),
@@ -485,8 +603,12 @@ pub fn start_app_webview(
     wv: &Webview,
     url: Url,
     current: impl Fn() -> Option<AppConfigEntry> + Send + 'static,
+    persist_auto_link: impl Fn(String) -> Result<Vec<String>, String> + Send + Sync + 'static,
 ) {
     let label = wv.label().to_owned();
+    let webview_for_grant = wv.clone();
+    let persist_auto_link: Arc<dyn Fn(String) -> Result<Vec<String>, String> + Send + Sync> =
+        Arc::new(persist_auto_link);
     let _ = wv.with_webview(move |platform| unsafe {
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
@@ -506,8 +628,11 @@ pub fn start_app_webview(
         let configured = Url::parse(&entry.url)
             .ok()
             .filter(|url| https_origin(url).is_some());
-        let Some(configured) = configured.filter(|_| !entry.persistent_read_files.is_empty())
-        else {
+        let Some(configured) = configured.filter(|url| {
+            !entry.persistent_read_files.is_empty()
+                || (is_persistent_read_files_eligible_url(url)
+                    && entry.persistent_read_files.len() < MAX_PERSISTENT_READ_FILES)
+        }) else {
             navigate();
             return;
         };
@@ -516,6 +641,9 @@ pub fn start_app_webview(
             navigate();
             return;
         };
+        let auto_link_available = is_persistent_read_files_eligible_url(&configured)
+            && !has_encounters_db(&entry.persistent_read_files)
+            && entry.persistent_read_files.len() < MAX_PERSISTENT_READ_FILES;
         let names = uniquely_named_files(&entry.persistent_read_files);
         let names: Vec<_> = names.iter().map(|(_, name)| *name).collect();
         let js = script(
@@ -523,10 +651,13 @@ pub fn start_app_webview(
             &nonce,
             &host_token,
             &names,
+            auto_link_available,
         );
         let grant = Rc::new(Grant {
+            webview: webview_for_grant,
+            label: label.clone(),
             configured,
-            files: entry.persistent_read_files,
+            files: RefCell::new(entry.persistent_read_files),
             nonce,
             host_token,
             pending_navigation: Cell::new(None),
@@ -534,6 +665,7 @@ pub fn start_app_webview(
             challenged_navigation: Cell::new(None),
             ready_navigation: Cell::new(None),
             current: Box::new(move || current()),
+            persist_auto_link,
         });
         if core.cast::<ICoreWebView2_23>().is_err()
             || core
@@ -666,7 +798,7 @@ mod tests {
         assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(nonce, new_nonce().unwrap());
 
-        let script_end = script(crafted, &nonce, crafted, &[crafted]);
+        let script_end = script(crafted, &nonce, crafted, &[crafted], false);
         let args = script_end
             .strip_prefix(SHIM.trim_end())
             .unwrap()
@@ -676,7 +808,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&format!("[{args}]")).unwrap(),
-            serde_json::json!([crafted, nonce, crafted, [crafted]])
+            serde_json::json!([crafted, nonce, crafted, [crafted], false])
         );
         assert!(!args.contains("</script>") && !args.contains('\u{2028}'));
 
@@ -688,9 +820,10 @@ mod tests {
             &nonce,
             "host-token",
             &[uniquely_named_files(&files)[0].1],
+            true,
         );
         assert!(script.ends_with(&format!(
-            r#"("https://example.com", "{nonce}", "host-token", ["sample.db"]);"#
+            r#"("https://example.com", "{nonce}", "host-token", ["sample.db"], true);"#
         )));
         assert!(!script.contains("fixtures"));
     }
@@ -720,14 +853,15 @@ mod tests {
         assert_ne!(nonce, host_token);
         assert_eq!(host_token.len(), 32);
         assert!(host_token.bytes().all(|b| b.is_ascii_hexdigit()));
-        let script = script("https://fixture.test", &nonce, &host_token, &["test.db"]);
+        let script = script("https://fixture.test", &nonce, &host_token, &["test.db"], false);
         assert!(script.ends_with(&format!(
-            r#"("https://fixture.test", "{nonce}", "{host_token}", ["test.db"]);"#
+            r#"("https://fixture.test", "{nonce}", "{host_token}", ["test.db"], false);"#
         )));
 
         for (kind, navigation) in [
             ("loa-read-files-challenge", Some("17")),
             ("loa-read-files", None),
+            ("loa-read-files-auto-link-failed", None),
             ("loa-read-files-clear", None),
         ] {
             let payload = host_message(kind, &host_token, navigation).to_string();
@@ -768,5 +902,13 @@ mod tests {
             uniquely_named_files(&paths),
             [(paths[2].as_str(), "other.bin")]
         );
+    }
+
+    #[test]
+    fn has_encounters_db_matches_case_insensitively_by_basename() {
+        assert!(!has_encounters_db(&[]));
+        assert!(!has_encounters_db(&[r"C:\NeriaData\other.db".into()]));
+        assert!(has_encounters_db(&[r"C:\Users\Test\NeriaData\encounters.db".into()]));
+        assert!(has_encounters_db(&[r"C:\Users\Test\NeriaData\ENCOUNTERS.DB".into()]));
     }
 }

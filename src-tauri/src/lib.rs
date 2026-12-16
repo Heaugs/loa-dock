@@ -938,16 +938,63 @@ fn add_app_webview(
     attach_app_hooks(app, id.to_owned(), &wv);
     #[cfg(windows)]
     {
-        let app = app.clone();
-        let id = id.to_owned();
-        let label = label.to_owned();
-        platform::start_app_webview(&wv, url, move || {
-            let shared = app.state::<SharedState>();
-            let st = lock_state(&shared);
-            (st.live_labels.get(&id) == Some(&label) && !st.shutting_down)
-                .then(|| st.config.apps.iter().find(|entry| entry.id == id).cloned())
-                .flatten()
-        });
+        let current_app = app.clone();
+        let current_id = id.to_owned();
+        let current_label = label.to_owned();
+        let link_app = app.clone();
+        let link_id = id.to_owned();
+        let link_label = label.to_owned();
+        platform::start_app_webview(
+            &wv,
+            url,
+            move || {
+                let shared = current_app.state::<SharedState>();
+                let st = lock_state(&shared);
+                (st.live_labels.get(&current_id) == Some(&current_label) && !st.shutting_down)
+                    .then(|| {
+                        st.config
+                            .apps
+                            .iter()
+                            .find(|entry| entry.id == current_id)
+                            .cloned()
+                    })
+                    .flatten()
+            },
+            move |path| {
+                let shared = link_app.state::<SharedState>();
+                let mut st = lock_state(&shared);
+                if st.live_labels.get(&link_id) != Some(&link_label) || st.shutting_down {
+                    return Err("Webview is no longer active.".to_owned());
+                }
+                let entry = st
+                    .config
+                    .apps
+                    .iter_mut()
+                    .find(|entry| entry.id == link_id)
+                    .ok_or_else(|| "App entry not found.".to_owned())?;
+                if !Url::parse(&entry.url).is_ok_and(|u| is_persistent_read_files_eligible_url(&u))
+                {
+                    return Err("App is not eligible for LOA Logs auto-link.".to_owned());
+                }
+                if platform::has_encounters_db(&entry.persistent_read_files) {
+                    return Ok(entry.persistent_read_files.clone());
+                }
+                if entry.persistent_read_files.len() >= config::MAX_PERSISTENT_READ_FILES {
+                    return Err("Maximum of 8 persistent read-only files reached.".to_owned());
+                }
+                if !entry
+                    .persistent_read_files
+                    .iter()
+                    .any(|old| same_read_path(old, &path))
+                {
+                    entry.persistent_read_files.push(path);
+                }
+                let files = entry.persistent_read_files.clone();
+                drop(st);
+                persist_app_config(&link_app);
+                Ok(files)
+            },
+        );
     }
     Ok(wv)
 }
