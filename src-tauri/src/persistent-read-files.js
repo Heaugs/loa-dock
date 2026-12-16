@@ -119,5 +119,30 @@
     };
   }
 
+  function pickerAcceptsDb(options) {
+    const types = options?.types;
+    if (!Array.isArray(types) || types.length === 0) return true;
+    return types.some((entry) => {
+      const accept = entry?.accept;
+      if (!accept || typeof accept !== "object") return false;
+      return Object.values(accept).some((exts) =>
+        Array.isArray(exts)
+          ? exts.some((ext) => typeof ext === "string" && ext.toLowerCase() === ".db")
+          : typeof exts === "string" && exts.toLowerCase() === ".db"
+      );
+    });
+  }
+
+  if (typeof window.showOpenFilePicker === "function" && origin === "https://neria.lol") {
+    const originalPicker = window.showOpenFilePicker;
+    window.showOpenFilePicker = function showOpenFilePicker(...args) {
+      const handle = !revoked && settled ? fresh.get("encounters.db") : undefined;
+      if (handle && pickerAcceptsDb(args[0])) {
+        return Promise.resolve([handle]);
+      }
+      return originalPicker.apply(this ?? window, args);
+    };
+  }
+
   send(stringify({ type: "loa-read-files-hello", nonce }));
 })

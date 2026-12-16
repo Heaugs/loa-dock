@@ -1432,6 +1432,7 @@ struct EditorContext {
     app: Option<AppConfigEntry>,
     preview_url: Option<String>,
     can_delete: bool,
+    loa_logs_sync: Option<config::LoaLogsSyncInfo>,
 }
 
 #[derive(Serialize)]
@@ -2031,32 +2032,53 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     if caller.label() != EDITOR_LABEL {
         return None;
     }
-    let shared = app.state::<SharedState>();
-    let st = lock_state(&shared);
-    if st.minimized {
-        return None;
-    }
-    let view = st.editor_view.as_ref()?;
-    let mut target = match view {
-        EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
-        _ => None,
+    let (settings, overlay_generation, editor_generation, mut target, can_delete) = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        if st.minimized {
+            return None;
+        }
+        let view = st.editor_view.as_ref()?;
+        let target = match view {
+            EditorView::App(Some(id)) => st.config.apps.iter().find(|a| &a.id == id).cloned(),
+            _ => None,
+        };
+        let can_delete = target.is_some() && st.config.apps.len() > 1;
+        (
+            matches!(view, EditorView::Settings(_)),
+            st.overlay_backdrop.generation,
+            st.editor_generation,
+            target,
+            can_delete,
+        )
     };
+    let mut loa_logs_sync = None;
     if let Some(entry) = &mut target {
-        if !Url::parse(&entry.url).is_ok_and(|url| is_persistent_read_files_eligible_url(&url)) {
+        if Url::parse(&entry.url).is_ok_and(|url| is_persistent_read_files_eligible_url(&url)) {
+            #[cfg(windows)]
+            {
+                loa_logs_sync = Some(config::detect_loa_logs_sync(
+                    std::env::var_os("LOCALAPPDATA").as_deref(),
+                    std::env::var_os("USERPROFILE").as_deref(),
+                    &entry.persistent_read_files,
+                    platform::is_regular_read_file,
+                ));
+            }
+        } else {
             entry.persistent_read_files.clear();
         }
     }
     let preview_url = target
         .as_ref()
         .and_then(|a| icon_ref_to_preview_url(&a.icon));
-    let can_delete = target.is_some() && st.config.apps.len() > 1;
     Some(EditorContext {
-        settings: matches!(view, EditorView::Settings(_)),
-        overlay_generation: st.overlay_backdrop.generation,
-        editor_generation: st.editor_generation,
+        settings,
+        overlay_generation,
+        editor_generation,
         app: target,
         preview_url,
         can_delete,
+        loa_logs_sync,
     })
 }
 
@@ -2136,27 +2158,53 @@ fn editor_generation(app: &AppHandle) -> Result<u64, String> {
         .ok_or_else(|| "Editor is closed.".to_string())
 }
 
-const NERIA_TUTORIAL_URL: &str =
-    "https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283";
-const NERIA_HARDLINK_COMMAND: &str = r#"New-Item -ItemType Directory -Force "$env:USERPROFILE\NeriaData" | Out-Null; New-Item -ItemType HardLink -Path "$env:USERPROFILE\NeriaData\encounters.db" -Target "$env:LOCALAPPDATA\LOA Logs\encounters.db"; explorer "$env:USERPROFILE\NeriaData""#;
-
 #[tauri::command]
-fn open_neria_tutorial_link(caller: Webview) -> Result<(), String> {
+async fn link_loa_logs_db(
+    app: AppHandle,
+    caller: Webview,
+    editor_generation: u64,
+) -> Result<String, String> {
     if caller.label() != EDITOR_LABEL {
         return Err("Unauthorized".to_owned());
     }
-    open_in_system_browser(&Url::parse(NERIA_TUTORIAL_URL).expect("fixed tutorial URL"));
-    Ok(())
-}
-
-#[tauri::command]
-fn copy_neria_hardlink_command(caller: Webview) -> Result<(), String> {
-    if caller.label() != EDITOR_LABEL {
-        return Err("Unauthorized".to_owned());
+    #[cfg(windows)]
+    {
+        if !lock_state(&app.state::<SharedState>()).can_link_read_files(editor_generation) {
+            return Err("Open https://neria.lol for editing before linking a file.".to_owned());
+        }
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let info = config::detect_loa_logs_sync(
+                std::env::var_os("LOCALAPPDATA").as_deref(),
+                std::env::var_os("USERPROFILE").as_deref(),
+                &[],
+                platform::is_regular_read_file,
+            );
+            let Some(path) = info.detected_path.filter(|_| info.exists) else {
+                return Err(
+                    "LOA Logs encounters.db was not found at %LOCALAPPDATA%\\LOA Logs\\encounters.db."
+                        .to_owned(),
+                );
+            };
+            let shared = app_handle.state::<SharedState>();
+            let mut st = lock_state(&shared);
+            if !st.can_link_read_files(editor_generation) {
+                return Err("Editor context changed.".to_owned());
+            }
+            let accepted = st.register_editor_read_files(editor_generation, vec![path]);
+            accepted
+                .into_iter()
+                .next()
+                .ok_or_else(|| "Maximum of 8 persistent read-only files reached.".to_owned())
+        })
+        .await
+        .map_err(|_| "Failed to link LOA Logs database.".to_owned())?
     }
-    copy_text_to_clipboard(&caller.window(), NERIA_HARDLINK_COMMAND)
-        .then_some(())
-        .ok_or_else(|| "Could not copy the command. Please try again.".to_owned())
+    #[cfg(not(windows))]
+    {
+        let _ = (app, editor_generation);
+        Err("Persistent file linking is only supported on Windows.".to_owned())
+    }
 }
 
 fn handle_editor_drag_drop(app: &AppHandle, event: &DragDropEvent) {
@@ -3558,8 +3606,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             upload_custom_icon,
             save_app_entry,
             pick_persistent_read_file,
-            open_neria_tutorial_link,
-            copy_neria_hardlink_command,
+            link_loa_logs_db,
             delete_app_entry,
             reset_default_apps,
             get_app_version,

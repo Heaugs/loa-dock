@@ -657,6 +657,37 @@ summary:focus-visible {
 
 .read-files[hidden] { display: none; }
 
+.auto-sync-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.025);
+}
+.auto-sync-card[data-state="linked"] {
+  border-color: rgba(88, 196, 130, 0.45);
+  background: rgba(88, 196, 130, 0.08);
+}
+.auto-sync-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.auto-sync-info strong {
+  font-size: 13px;
+}
+.auto-sync-info code {
+  font-size: 12px;
+}
+.auto-sync-card .btn {
+  flex-shrink: 0;
+}
+
 .read-files-dropzone {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);

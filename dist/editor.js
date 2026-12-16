@@ -25,10 +25,12 @@ const nameInput = document.getElementById("name-input");
 const keepAliveInput = document.getElementById("keep-alive-input");
 const readFilesSection = document.getElementById("read-files");
 const readFilesNote = document.getElementById("read-files-note");
+const autoSyncCard = document.getElementById("auto-sync-card");
+const autoSyncStatus = document.getElementById("auto-sync-status");
+const autoSyncPath = document.getElementById("auto-sync-path");
+const autoSyncBtn = document.getElementById("auto-sync-btn");
 const readFilesList = document.getElementById("read-files-list");
 const readFilesDropzone = document.getElementById("read-files-dropzone");
-const copyNeriaCommandBtn = document.getElementById("copy-neria-command-btn");
-const neriaTutorialBtn = document.getElementById("neria-tutorial-btn");
 const linkReadFileBtn = document.getElementById("link-read-file-btn");
 const customizeDetails = document.getElementById("customize-details");
 const iconImg = document.getElementById("icon-img");
@@ -65,6 +67,7 @@ let activeTab = "edit";
 let savedCustomCss = "";
 let readFilesOrigin = null;
 let readFiles = [];
+let loaLogsSync = null;
 let currentIconRef = "";
 let currentPreviewUrl = "";
 let iconManuallySet = false;
@@ -251,6 +254,17 @@ function setActiveTab(tab) {
   updateReadFilesControls();
 }
 
+function sameReadPath(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+}
+
+function linkedAutoSyncPath() {
+  if (!loaLogsSync) return null;
+  return readFiles.find((path) =>
+    sameReadPath(path, loaLogsSync.detectedPath) || sameReadPath(path, loaLogsSync.legacyLinkPath)
+  ) ?? null;
+}
+
 function updateReadFilesControls() {
   const origin = httpsOrigin(urlInput.value);
   const tabs = availableTabs();
@@ -272,9 +286,34 @@ function updateReadFilesControls() {
     : origin
       ? "Save the new website origin before linking files. Saving removes existing links."
       : "File linking requires https://neria.lol.";
+  const linkedAutoPath = linkedAutoSyncPath();
+  const detected = Boolean(loaLogsSync?.exists);
+  if (linkedAutoPath) {
+    autoSyncCard.dataset.state = "linked";
+    autoSyncStatus.textContent = "Linked (read-only)";
+    autoSyncPath.textContent = linkedAutoPath;
+    autoSyncPath.title = linkedAutoPath;
+    autoSyncBtn.textContent = "Unlink";
+    autoSyncBtn.className = "btn btn-secondary";
+    autoSyncBtn.disabled = busy || !sameOrigin;
+  } else if (detected) {
+    autoSyncCard.dataset.state = "detected";
+    autoSyncStatus.textContent = "Detected LOA Logs database";
+    autoSyncPath.textContent = loaLogsSync.detectedPath ?? "";
+    autoSyncPath.title = autoSyncPath.textContent;
+    autoSyncBtn.textContent = "Enable Auto-Sync";
+    autoSyncBtn.className = "btn btn-primary";
+    autoSyncBtn.disabled = busy || !sameOrigin || readFiles.length >= 8;
+  } else {
+    autoSyncCard.dataset.state = "missing";
+    autoSyncStatus.textContent = "Not found. Launch LOA Logs once or link a custom file below.";
+    autoSyncPath.textContent = loaLogsSync?.detectedPath ?? "%LOCALAPPDATA%\\LOA Logs\\encounters.db";
+    autoSyncPath.title = autoSyncPath.textContent;
+    autoSyncBtn.textContent = "Enable Auto-Sync";
+    autoSyncBtn.className = "btn btn-primary";
+    autoSyncBtn.disabled = true;
+  }
   linkReadFileBtn.disabled = busy || !sameOrigin || readFiles.length >= 8;
-  neriaTutorialBtn.disabled = busy;
-  copyNeriaCommandBtn.disabled = busy;
   for (const button of readFilesList.querySelectorAll("button")) button.disabled = busy;
 }
 
@@ -290,12 +329,6 @@ function renderReadFiles() {
     fullPath.textContent = path;
     fullPath.title = path;
     text.append(name, fullPath);
-    if (/\\appdata\\(?:local|roaming)\\/i.test(path)) {
-      const warning = document.createElement("span");
-      warning.className = "read-file-warning";
-      warning.textContent = "WebView2 blocks reads in this AppData folder. Use the tutorial below to link the database outside AppData.";
-      text.append(warning);
-    }
     const button = document.createElement("button");
     button.type = "button";
     button.className = "link-btn link-danger";
@@ -447,6 +480,7 @@ function loadWebsiteContext(ctx) {
   modalBody?.scrollTo(0, 0);
   readFilesOrigin = ctx.app ? httpsOrigin(ctx.app.url) : null;
   readFiles = ctx.app?.persistentReadFiles ?? [];
+  loaLogsSync = ctx.loaLogsSync ?? null;
   customCssInput.value = ctx.app?.customCss ?? "";
   // Read back: textareas normalize line endings.
   savedCustomCss = customCssInput.value;
@@ -620,15 +654,21 @@ urlInput.addEventListener("input", () => {
   }
 });
 
-linkReadFileBtn.addEventListener("click", async () => {
-  if (linkReadFileBtn.disabled) return;
+autoSyncBtn.addEventListener("click", async () => {
+  if (autoSyncBtn.disabled) return;
+  const linkedPath = linkedAutoSyncPath();
+  if (linkedPath) {
+    readFiles = readFiles.filter((path) => !sameReadPath(path, linkedPath));
+    renderReadFiles();
+    return;
+  }
   const generation = editorGeneration;
   showError("");
   setBusy(true);
   try {
-    const path = await invoke("pick_persistent_read_file", { editorGeneration: generation });
+    const path = await invoke("link_loa_logs_db", { editorGeneration: generation });
     if (path && editorGeneration === generation &&
-        !readFiles.some((existing) => existing.toLowerCase() === path.toLowerCase())) {
+        !readFiles.some((existing) => sameReadPath(existing, path))) {
       readFiles.push(path);
       renderReadFiles();
     }
@@ -639,19 +679,23 @@ linkReadFileBtn.addEventListener("click", async () => {
   }
 });
 
-neriaTutorialBtn.addEventListener("click", async () => {
-  try { await invoke("open_neria_tutorial_link"); }
-  catch (error) { showError(String(error)); }
-});
-
-copyNeriaCommandBtn.addEventListener("click", async () => {
-  copyNeriaCommandBtn.disabled = true;
+linkReadFileBtn.addEventListener("click", async () => {
+  if (linkReadFileBtn.disabled) return;
+  const generation = editorGeneration;
+  showError("");
+  setBusy(true);
   try {
-    await invoke("copy_neria_hardlink_command");
-    copyNeriaCommandBtn.textContent = "Copied";
-    setTimeout(() => { copyNeriaCommandBtn.textContent = "Copy"; }, 1500);
-  } catch (error) { showError(String(error)); }
-  finally { copyNeriaCommandBtn.disabled = busy; }
+    const path = await invoke("pick_persistent_read_file", { editorGeneration: generation });
+    if (path && editorGeneration === generation &&
+        !readFiles.some((existing) => sameReadPath(existing, path))) {
+      readFiles.push(path);
+      renderReadFiles();
+    }
+  } catch (err) {
+    if (editorGeneration === generation) showError(String(err));
+  } finally {
+    setBusy(false);
+  }
 });
 
 urlInput.addEventListener("blur", () => {
