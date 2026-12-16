@@ -205,6 +205,41 @@ body {
   gap: 11px;
 }
 
+.css-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.css-panel label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.css-panel textarea {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 120px;
+  padding: 10px 11px;
+  resize: none;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  tab-size: 2;
+  outline: none;
+  user-select: text;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.css-panel textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(108, 140, 255, 0.22);
+}
+
 .icon-close-btn {
   width: 28px;
   height: 28px;
