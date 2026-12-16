@@ -843,6 +843,12 @@ fn attach_app_hooks(app: &AppHandle, app_id: String, wv: &Webview) {
     });
 }
 
+fn apply_custom_css(wv: &Webview, entry: &AppConfigEntry) {
+    if let Some(script) = config::custom_css_script(entry) {
+        let _ = wv.eval(script);
+    }
+}
+
 fn build_app_webview(
     app: &AppHandle,
     app_id: String,
@@ -858,7 +864,13 @@ fn build_app_webview(
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
         .zoom_hotkeys_enabled(true)
-        .on_page_load(move |_wv, payload| {
+        .on_page_load(move |wv, payload| {
+            // Started covers first paint; Finished restores the sheet if the page replaced it.
+            if let Some(entry) =
+                find_config_app(&load_handle, &app_id).filter(|entry| !entry.custom_css.is_empty())
+            {
+                apply_custom_css(&wv, &entry);
+            }
             let changed = {
                 let shared = load_handle.state::<SharedState>();
                 let mut st = lock_state(&shared);
@@ -2344,10 +2356,14 @@ async fn save_app_entry(
     keep_alive: bool,
     editor_generation: u64,
     persistent_read_files: Option<Vec<String>>,
+    custom_css: Option<String>,
 ) -> Result<String, String> {
     if caller.label() != EDITOR_LABEL {
         return Err("Unauthorized".to_string());
     }
+    let custom_css = custom_css
+        .map(|css| config::validate_custom_css(&css))
+        .transpose()?;
     let parsed_url = normalize_user_url(&url)?;
     let clean_name = name.trim().to_string();
     let final_name = if clean_name.is_empty() {
@@ -2413,6 +2429,9 @@ async fn save_app_entry(
             entry.icon = clean_icon;
             entry.keep_alive = keep_alive;
             entry.persistent_read_files = files;
+            if let Some(css) = custom_css {
+                entry.custom_css = css;
+            }
 
             let retired = (files_changed || origin_changed)
                 .then_some((previous_url, revoke || origin_changed));
@@ -2432,6 +2451,7 @@ async fn save_app_entry(
                 keep_alive,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: custom_css.unwrap_or_default(),
             });
             (new_id, true, None, None)
         };
@@ -2481,6 +2501,17 @@ fn finish_app_save(app: &AppHandle, pending: PendingAppSave) {
             }
         }
         retire_file_context(app, &previous_url, label.as_deref(), clear);
+    }
+    let live_label = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        st.live_labels.get(&id).cloned()
+    };
+    if let (Some(wv), Some(entry)) = (
+        live_label.and_then(|label| app.get_webview(&label)),
+        find_config_app(app, &id),
+    ) {
+        apply_custom_css(&wv, &entry);
     }
     sync_app_keep_alive(app, &id, Some(keep_alive), navigate_to.clone());
     if is_new || recreate_active {
@@ -2547,12 +2578,13 @@ fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), String> {
             .collect();
 
         for entry in &mut defaults.apps {
-            entry.zoom_factor = st
-                .config
-                .apps
-                .iter()
-                .find(|app| app.id == entry.id)
-                .and_then(|app| app.zoom_factor);
+            let Some(old) = st.config.apps.iter().find(|app| app.id == entry.id) else {
+                continue;
+            };
+            entry.zoom_factor = old.zoom_factor;
+            if old.url == entry.url {
+                entry.custom_css.clone_from(&old.custom_css);
+            }
         }
         st.config.apps = defaults.apps;
         st.keep_alive_ids = keep_alive_ids_from_apps(&st.config.apps);

@@ -33,6 +33,38 @@ pub struct AppConfigEntry {
     pub zoom_factor: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub persistent_read_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_css: String,
+}
+
+pub const MAX_CUSTOM_CSS_BYTES: usize = 64 * 1024;
+
+pub fn validate_custom_css(css: &str) -> Result<String, String> {
+    if css.len() > MAX_CUSTOM_CSS_BYTES {
+        return Err("Custom CSS must be 64 KB or smaller.".to_owned());
+    }
+    Ok(if css.trim().is_empty() {
+        String::new()
+    } else {
+        css.to_owned()
+    })
+}
+
+/// Script that installs, replaces, or (when empty) removes the site's CSS. It only acts on the
+/// configured host, ignoring a leading `www.` because sites commonly redirect between the two.
+pub fn custom_css_script(entry: &AppConfigEntry) -> Option<String> {
+    let url = Url::parse(&entry.url).ok()?;
+    let host = url.host_str()?;
+    let mut host = host.strip_prefix("www.").unwrap_or(host).to_owned();
+    if let Some(port) = url.port() {
+        host.push_str(&format!(":{port}"));
+    }
+    Some(format!(
+        "{}({}, {});",
+        include_str!("custom-css.js").trim_end(),
+        serde_json::json!(host),
+        serde_json::json!(entry.custom_css),
+    ))
 }
 
 pub const MAX_PERSISTENT_READ_FILES: usize = 8;
@@ -406,6 +438,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: true,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "lostark-bible".to_string(),
@@ -415,6 +448,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "loa-sim".to_string(),
@@ -424,6 +458,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "loseii".to_string(),
@@ -433,6 +468,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "maxroll".to_string(),
@@ -442,6 +478,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "honing-forecast".to_string(),
@@ -451,6 +488,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
             AppConfigEntry {
                 id: "bid-calc".to_string(),
@@ -460,6 +498,7 @@ pub fn default_config() -> AppConfig {
                 keep_alive: false,
                 zoom_factor: None,
                 persistent_read_files: Vec::new(),
+                custom_css: String::new(),
             },
         ],
     }
@@ -622,6 +661,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             keep_alive: entry.keep_alive,
             zoom_factor: entry.zoom_factor.and_then(sanitize_zoom),
             persistent_read_files,
+            custom_css: validate_custom_css(&entry.custom_css).unwrap_or_default(),
         });
     }
 
@@ -695,6 +735,35 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_css_round_trips_and_is_omitted_when_blank() {
+        let mut cfg = default_config();
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("customCss"));
+        cfg.apps[0].custom_css = "body { color: \"red\"; }\n".to_owned();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(parse_config_str(&saved), Some(cfg));
+    }
+
+    #[test]
+    fn custom_css_validation_normalizes_blank_and_rejects_oversized_text() {
+        assert_eq!(validate_custom_css(" \n\t"), Ok(String::new()));
+        let max = "a".repeat(MAX_CUSTOM_CSS_BYTES);
+        assert_eq!(validate_custom_css(&max), Ok(max.clone()));
+        assert!(validate_custom_css(&(max + "a")).is_err());
+    }
+
+    #[test]
+    fn custom_css_script_escapes_text_and_targets_the_configured_host() {
+        let mut entry = default_config().apps.remove(0);
+        entry.url = "https://www.example.com:8443/path".to_owned();
+        entry.custom_css = "\"); alert(1); //\n".to_owned();
+        assert!(custom_css_script(&entry)
+            .unwrap()
+            .ends_with(r#"("example.com:8443", "\"); alert(1); //\n");"#));
+        entry.url = "not a url".to_owned();
+        assert_eq!(custom_css_script(&entry), None);
+    }
 
     #[test]
     fn read_paths_accept_full_drive_and_unc_paths_and_normalize_verbatim() {
@@ -1328,6 +1397,7 @@ mod tests {
             keep_alive: true,
             zoom_factor: Some(0.80),
             persistent_read_files: Vec::new(),
+            custom_css: String::new(),
         });
         save_config(&dir, &cfg).unwrap();
 
