@@ -1259,7 +1259,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ensure_loa_logs_hardlink_creates_reuses_refreshes_and_rejects_symlinks() {
-        let root = std::env::temp_dir().join(format!(
+        let temp_root = std::env::temp_dir();
+        let temp_root = fs::canonicalize(&temp_root)
+            .ok()
+            .and_then(|path| path.to_str().and_then(sanitize_read_file))
+            .map(PathBuf::from)
+            .unwrap_or(temp_root);
+        let root = temp_root.join(format!(
             "arkesia-hardlink-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
