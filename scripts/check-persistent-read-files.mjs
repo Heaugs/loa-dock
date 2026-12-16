@@ -200,10 +200,15 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
   assert.equal(await run('window.showOpenFilePicker({ types: [{ accept: { "image/png": [".png"] } }] }).then((list) => list[0] === unrelated)'), true);
   assert.equal(run("pickerCalls.length"), 2);
 
+  // Multi-file picker ({ multiple: true }, with or without .db types) -> falls back to original showOpenFilePicker.
+  assert.equal(await run('window.showOpenFilePicker({ multiple: true }).then((list) => list[0] === unrelated)'), true);
+  assert.equal(await run('window.showOpenFilePicker({ multiple: true, types: [{ accept: { "application/x-sqlite3": [".db"] } }] }).then((list) => list[0] === unrelated)'), true);
+  assert.equal(run("pickerCalls.length"), 4);
+
   // Revoked -> falls back to original showOpenFilePicker.
   run('emit("loa-read-files-clear")');
   assert.equal(await run('window.showOpenFilePicker().then((list) => list[0] === unrelated)'), true);
-  assert.equal(run("pickerCalls.length"), 3);
+  assert.equal(run("pickerCalls.length"), 5);
 }
 
 console.log("Persistent read-only file shim checks passed.");
@@ -275,7 +280,7 @@ vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); up
 assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
 
 // Auto-Sync card states: missing -> detected -> linked (including legacy NeriaData link).
-vm.runInContext('readFiles = []; loaLogsSync = { detectedPath: "C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db", legacyLinkPath: "C:\\\\Users\\\\Heitor\\\\NeriaData\\\\encounters.db", exists: false, alreadyLinked: false }; updateReadFilesControls();', controls);
+vm.runInContext('readFiles = []; loaLogsSync = { detectedPath: "C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db", legacyLinkPath: "C:\\\\Users\\\\Heitor\\\\NeriaData\\\\encounters.db", exists: false }; updateReadFilesControls();', controls);
 assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "missing");
 assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), true);
 

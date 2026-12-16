@@ -2060,7 +2060,6 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
                 loa_logs_sync = Some(config::detect_loa_logs_sync(
                     std::env::var_os("LOCALAPPDATA").as_deref(),
                     std::env::var_os("USERPROFILE").as_deref(),
-                    &entry.persistent_read_files,
                     platform::is_regular_read_file,
                 ));
             }
@@ -2177,7 +2176,6 @@ async fn link_loa_logs_db(
             let info = config::detect_loa_logs_sync(
                 std::env::var_os("LOCALAPPDATA").as_deref(),
                 std::env::var_os("USERPROFILE").as_deref(),
-                &[],
                 platform::is_regular_read_file,
             );
             let Some(path) = info.detected_path.filter(|_| info.exists) else {
