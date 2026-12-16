@@ -298,7 +298,7 @@ function updateReadFilesControls() {
     autoSyncBtn.disabled = busy || !sameOrigin;
   } else if (detected) {
     autoSyncCard.dataset.state = "detected";
-    autoSyncStatus.textContent = "Detected LOA Logs database";
+    autoSyncStatus.textContent = "Detected LOA Logs database (links via %USERPROFILE%\\NeriaData)";
     autoSyncPath.textContent = loaLogsSync.detectedPath ?? "";
     autoSyncPath.title = autoSyncPath.textContent;
     autoSyncBtn.textContent = "Enable Auto-Sync";
