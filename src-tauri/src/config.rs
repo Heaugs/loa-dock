@@ -1294,9 +1294,21 @@ mod tests {
             dst_db.to_str().unwrap(),
             "returned path must be NeriaData\\encounters.db"
         );
+        let linked_path = std::path::Path::new(&linked);
         assert!(
-            !linked.to_ascii_lowercase().contains("appdata\\local"),
-            "returned path must not be inside AppData\\Local"
+            linked_path.starts_with(&neria_dir) && !linked_path.starts_with(&local_app_data),
+            "returned path must be inside simulated NeriaData and not simulated LocalAppData: {linked}"
+        );
+        let rel_under_root = linked_path
+            .strip_prefix(&root)
+            .expect("returned path must be under test root");
+        assert!(
+            !rel_under_root
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("appdata\\local"),
+            "relative path under test root must not contain AppData\\Local: {}",
+            rel_under_root.display()
         );
         assert_eq!(
             win_hardlink::file_identity(&src_db).unwrap(),
