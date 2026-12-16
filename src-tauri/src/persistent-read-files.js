@@ -1,4 +1,4 @@
-((origin, nonce, hostToken, names) => {
+((origin, nonce, hostToken, names, autoLinkAvailable = false) => {
   if (window.top !== window || window.location.origin !== origin) return;
   const bridge = window.chrome?.webview;
   if (!bridge || !window.FileSystemFileHandle || !window.IDBRequest) return;
@@ -6,17 +6,55 @@
   const fresh = new Map();
   const stored = new WeakSet();
   const approved = new Set(names.map((name) => name.toLowerCase()));
+  const canAutoLink = Boolean(autoLinkAvailable) && origin === "https://neria.lol";
+  if (canAutoLink) approved.add("encounters.db");
   const kind = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "kind").get;
   const name = Object.getOwnPropertyDescriptor(FileSystemHandle.prototype, "name").get;
   const send = bridge.postMessage.bind(bridge);
   const stringify = JSON.stringify;
   const challenge = "loa-read-files-challenge";
   const files = "loa-read-files";
+  const autoLinkFailed = "loa-read-files-auto-link-failed";
   const clear = "loa-read-files-clear";
   let ready;
   const handlesReady = new Promise((resolve) => { ready = resolve; });
   let settled = false;
   let revoked = false;
+  let autoLinkPromise = null;
+  let resolveAutoLink = null;
+
+  function settleAutoLink(handle) {
+    const resolve = resolveAutoLink;
+    resolveAutoLink = null;
+    autoLinkPromise = null;
+    if (resolve) resolve(handle);
+  }
+
+  function requestAutoLink() {
+    if (revoked || !canAutoLink) return Promise.resolve(undefined);
+    const existing = fresh.get("encounters.db");
+    if (existing) return Promise.resolve(existing);
+    if (autoLinkPromise) return autoLinkPromise;
+    autoLinkPromise = new Promise((resolve) => {
+      let done = false;
+      const finish = (handle) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (resolveAutoLink === finish) resolveAutoLink = null;
+        autoLinkPromise = null;
+        resolve(handle);
+      };
+      resolveAutoLink = finish;
+      const timer = setTimeout(() => finish(fresh.get("encounters.db")), 1500);
+      try {
+        send(stringify({ type: "loa-read-files-auto-link", nonce }));
+      } catch {
+        finish(undefined);
+      }
+    });
+    return autoLinkPromise;
+  }
 
   function fileKey(handle) {
     try {
@@ -29,7 +67,8 @@
   bridge.addEventListener("message", (event) => {
     const data = event.data;
     if (data?.hostToken !== hostToken ||
-        (data.type !== challenge && data.type !== files && data.type !== clear)) return;
+        (data.type !== challenge && data.type !== files &&
+         data.type !== autoLinkFailed && data.type !== clear)) return;
     event.stopImmediatePropagation?.();
     if (revoked) return;
 
@@ -45,11 +84,16 @@
         }
         settled = true;
         ready();
+        settleAutoLink(fresh.get("encounters.db"));
+        break;
+      case autoLinkFailed:
+        settleAutoLink(undefined);
         break;
       case clear:
         revoked = settled = true;
         fresh.clear();
         ready();
+        settleAutoLink(undefined);
         break;
     }
   }, true);
@@ -137,12 +181,51 @@
   if (typeof window.showOpenFilePicker === "function" && origin === "https://neria.lol") {
     const originalPicker = window.showOpenFilePicker;
     window.showOpenFilePicker = function showOpenFilePicker(...args) {
-      const handle = !revoked && settled ? fresh.get("encounters.db") : undefined;
-      if (handle && pickerAcceptsDb(args[0])) {
-        return Promise.resolve([handle]);
+      if (!revoked && pickerAcceptsDb(args[0])) {
+        const handle = settled ? fresh.get("encounters.db") : undefined;
+        if (handle) return Promise.resolve([handle]);
+        if (canAutoLink && window.navigator?.userActivation?.isActive) {
+          return requestAutoLink().then((linked) =>
+            linked ? [linked] : originalPicker.apply(this ?? window, args)
+          );
+        }
       }
       return originalPicker.apply(this ?? window, args);
     };
+  }
+
+  if (typeof window.addEventListener === "function" &&
+      typeof window.DataTransferItem?.prototype?.getAsFileSystemHandle === "function" &&
+      origin === "https://neria.lol") {
+    const dropItems = new WeakMap();
+    const originalGetHandle = window.DataTransferItem.prototype.getAsFileSystemHandle;
+    window.DataTransferItem.prototype.getAsFileSystemHandle = function getAsFileSystemHandle() {
+      const linkPromise = dropItems.get(this);
+      if (!linkPromise || revoked) {
+        return originalGetHandle.apply(this, arguments);
+      }
+      const fallback = originalGetHandle.apply(this, arguments);
+      fallback.catch(() => {});
+      return linkPromise.then((linked) => linked ?? fallback);
+    };
+    window.addEventListener("drop", (event) => {
+      if (revoked || !canAutoLink || event?.isTrusted !== true || fresh.has("encounters.db")) return;
+      const items = event.dataTransfer?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item?.kind !== "file") continue;
+        let fileName;
+        try {
+          fileName = item.getAsFile?.()?.name;
+        } catch {
+          fileName = undefined;
+        }
+        if (typeof fileName === "string" && fileName.toLowerCase() === "encounters.db") {
+          dropItems.set(item, requestAutoLink());
+        }
+      }
+    }, true);
   }
 
   send(stringify({ type: "loa-read-files-hello", nonce }));
