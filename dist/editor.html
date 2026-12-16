@@ -210,7 +210,7 @@
             </div>
             <details class="neria-faq">
               <summary>How does read-only auto-sync work?</summary>
-              <p>LOA Dock grants <code>neria.lol</code> read-only access to your <code>encounters.db</code> directly through WebView2—so first-time file selection works in one click and permissions persist across restarts without modifying your LOA Logs database.</p>
+              <p>LOA Dock creates a zero-space link at <code>%USERPROFILE%\NeriaData\encounters.db</code> pointing to your <code>LOA Logs\encounters.db</code> (outside <code>AppData\Local</code> so Chromium allows it) and grants <code>neria.lol</code> read-only access—so first-time file selection works in one click and permissions persist across restarts without modifying your LOA Logs database.</p>
             </details>
           </section>
           </div>

@@ -272,6 +272,201 @@ pub fn detect_loa_logs_sync(
     }
 }
 
+#[cfg(windows)]
+mod win_hardlink {
+    use std::{
+        ffi::c_void,
+        fs::{self, OpenOptions},
+        io,
+        os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+        path::Path,
+    };
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    pub(super) fn file_identity(path: &Path) -> io::Result<(u32, u32, u32)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path is a reparse point",
+            ));
+        }
+        Ok((
+            info.volume_serial_number,
+            info.file_index_high,
+            info.file_index_low,
+        ))
+    }
+
+    pub(super) fn create_hardlink(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::hard_link(src, dst).map_err(|err| {
+            if err.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) {
+                "Cannot auto-link LOA Logs encounters.db because %LOCALAPPDATA% and %USERPROFILE%\\NeriaData are on different drives. Use + Link File... to pick a file on the same drive.".to_owned()
+            } else {
+                format!("Could not create NeriaData\\encounters.db link: {err}")
+            }
+        })
+    }
+}
+
+/// Ensures `%USERPROFILE%\NeriaData\encounters.db` is an NTFS hardlink to
+/// `%LOCALAPPDATA%\LOA Logs\encounters.db` (or reuses an existing valid
+/// `%USERPROFILE%\NeriaData\encounters.db` if LOA Logs is not at `%LOCALAPPDATA%`),
+/// returning the `%USERPROFILE%\NeriaData\encounters.db` path so WebView2/Chromium
+/// never sees a `%LOCALAPPDATA%` handle.
+#[cfg(windows)]
+pub fn ensure_loa_logs_hardlink(
+    local_app_data: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) -> Result<String, String> {
+    let (default_path, legacy_path) = loa_logs_db_candidates(local_app_data, user_profile);
+    let Some(dst) = legacy_path else {
+        return Err("Could not determine %USERPROFILE%\\NeriaData\\encounters.db.".to_owned());
+    };
+    let dst_path = Path::new(&dst);
+
+    let Some(src) = default_path else {
+        return fallback_existing_neria_db(dst_path, &dst);
+    };
+    let src_path = Path::new(&src);
+
+    let src_meta = match fs::symlink_metadata(src_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return fallback_existing_neria_db(dst_path, &dst);
+        }
+        Err(err) => {
+            return Err(format!("Could not access LOA Logs encounters.db: {err}"));
+        }
+    };
+    if win_hardlink::is_reparse_or_symlink(&src_meta) {
+        return Err("LOA Logs encounters.db cannot be a symlink or reparse point.".to_owned());
+    }
+    if !src_meta.is_file() {
+        return Err("LOA Logs encounters.db is not a regular file.".to_owned());
+    }
+
+    let neria_dir = dst_path
+        .parent()
+        .ok_or_else(|| "Could not determine %USERPROFILE%\\NeriaData folder.".to_owned())?;
+    match fs::symlink_metadata(neria_dir) {
+        Ok(dir_meta) => {
+            if win_hardlink::is_reparse_or_symlink(&dir_meta) {
+                return Err("NeriaData folder cannot be a symlink or reparse point.".to_owned());
+            }
+            if !dir_meta.is_dir() {
+                return Err("NeriaData exists and is not a folder.".to_owned());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(neria_dir)
+                .map_err(|err| format!("Could not create NeriaData folder: {err}"))?;
+        }
+        Err(err) => {
+            return Err(format!("Could not access NeriaData folder: {err}"));
+        }
+    }
+
+    match fs::symlink_metadata(dst_path) {
+        Ok(dst_meta) => {
+            if win_hardlink::is_reparse_or_symlink(&dst_meta) {
+                return Err(
+                    "NeriaData\\encounters.db cannot be a symlink or reparse point.".to_owned(),
+                );
+            }
+            if !dst_meta.is_file() {
+                return Err("NeriaData\\encounters.db exists and is not a regular file.".to_owned());
+            }
+            let src_id = win_hardlink::file_identity(src_path)
+                .map_err(|err| format!("Could not inspect LOA Logs encounters.db: {err}"))?;
+            let dst_id = win_hardlink::file_identity(dst_path)
+                .map_err(|err| format!("Could not inspect NeriaData\\encounters.db: {err}"))?;
+            if src_id == dst_id {
+                return Ok(dst);
+            }
+            fs::remove_file(dst_path)
+                .map_err(|err| format!("Could not replace stale NeriaData\\encounters.db: {err}"))?;
+            win_hardlink::create_hardlink(src_path, dst_path)?;
+            Ok(dst)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            win_hardlink::create_hardlink(src_path, dst_path)?;
+            Ok(dst)
+        }
+        Err(err) => Err(format!("Could not access NeriaData\\encounters.db: {err}")),
+    }
+}
+
+#[cfg(windows)]
+fn fallback_existing_neria_db(dst_path: &Path, dst: &str) -> Result<String, String> {
+    match fs::symlink_metadata(dst_path) {
+        Ok(meta) => {
+            if win_hardlink::is_reparse_or_symlink(&meta) {
+                return Err(
+                    "NeriaData\\encounters.db cannot be a symlink or reparse point.".to_owned(),
+                );
+            }
+            if meta.is_file() {
+                Ok(dst.to_owned())
+            } else {
+                Err("NeriaData\\encounters.db exists and is not a regular file.".to_owned())
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(
+            "LOA Logs encounters.db was not found at %LOCALAPPDATA%\\LOA Logs\\encounters.db."
+                .to_owned(),
+        ),
+        Err(err) => Err(format!("Could not access NeriaData\\encounters.db: {err}")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -1013,6 +1208,130 @@ mod tests {
         );
         assert_eq!(missing.detected_path.as_deref(), Some(default_db));
         assert!(!missing.exists);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_loa_logs_hardlink_creates_reuses_refreshes_and_rejects_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "arkesia-hardlink-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let local_app_data = root.join("LocalAppData");
+        let user_profile = root.join("UserProfile");
+        let loa_logs_dir = local_app_data.join("LOA Logs");
+        let src_db = loa_logs_dir.join("encounters.db");
+        let neria_dir = user_profile.join("NeriaData");
+        let dst_db = neria_dir.join("encounters.db");
+        fs::create_dir_all(&loa_logs_dir).unwrap();
+        fs::create_dir_all(&user_profile).unwrap();
+        fs::write(&src_db, b"encounter-v1").unwrap();
+
+        // 1. Fresh hardlink creation returns NeriaData\encounters.db (never AppData\Local).
+        let linked = ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect("fresh hardlink should succeed");
+        assert_eq!(
+            linked,
+            dst_db.to_str().unwrap(),
+            "returned path must be NeriaData\\encounters.db"
+        );
+        assert!(
+            !linked.to_ascii_lowercase().contains("appdata\\local"),
+            "returned path must not be inside AppData\\Local"
+        );
+        assert_eq!(
+            win_hardlink::file_identity(&src_db).unwrap(),
+            win_hardlink::file_identity(&dst_db).unwrap()
+        );
+        assert_eq!(fs::read(&dst_db).unwrap(), b"encounter-v1");
+
+        // 2. Idempotent reuse when already hardlinked to the same file.
+        let src_id_before = win_hardlink::file_identity(&src_db).unwrap();
+        let reused = ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect("idempotent reuse should succeed");
+        assert_eq!(reused, linked);
+        assert_eq!(
+            win_hardlink::file_identity(&dst_db).unwrap(),
+            src_id_before
+        );
+
+        // 3. Refreshing a stale regular file replaces only dst_db and never touches src_db.
+        fs::remove_file(&dst_db).unwrap();
+        fs::write(&dst_db, b"stale-copy").unwrap();
+        assert_ne!(
+            win_hardlink::file_identity(&src_db).unwrap(),
+            win_hardlink::file_identity(&dst_db).unwrap()
+        );
+        let refreshed = ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect("stale file should be replaced with hardlink");
+        assert_eq!(refreshed, linked);
+        assert_eq!(
+            win_hardlink::file_identity(&src_db).unwrap(),
+            win_hardlink::file_identity(&dst_db).unwrap()
+        );
+        assert_eq!(fs::read(&src_db).unwrap(), b"encounter-v1");
+        assert_eq!(fs::read(&dst_db).unwrap(), b"encounter-v1");
+
+        // 4. Reject symlink/reparse point target file (if OS allows symlink creation, or junction).
+        fs::remove_file(&dst_db).unwrap();
+        if std::os::windows::fs::symlink_file(&src_db, &dst_db).is_ok() {
+            let err = ensure_loa_logs_hardlink(
+                Some(local_app_data.as_os_str()),
+                Some(user_profile.as_os_str()),
+            )
+            .expect_err("symlink target file must be rejected");
+            assert!(err.contains("symlink or reparse point"), "{err}");
+            fs::remove_file(&dst_db).unwrap();
+        }
+
+        // 5. Reject symlink/reparse point NeriaData directory (NTFS junction works unprivileged).
+        fs::remove_dir_all(&neria_dir).unwrap();
+        let junction_target = root.join("JunctionTarget");
+        fs::create_dir_all(&junction_target).unwrap();
+        let mklink_status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                neria_dir.to_str().unwrap(),
+                junction_target.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mklink_status.status.success(), "mklink /J failed");
+        let err = ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect_err("reparse point NeriaData dir must be rejected");
+        assert!(err.contains("symlink or reparse point"), "{err}");
+        fs::remove_dir(&neria_dir).unwrap();
+
+        // 6. Fallback when LOA Logs\encounters.db is absent but NeriaData\encounters.db exists.
+        fs::remove_file(&src_db).unwrap();
+        fs::create_dir_all(&neria_dir).unwrap();
+        fs::write(&dst_db, b"legacy-db").unwrap();
+        let fallback = ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect("existing NeriaData\\encounters.db should be accepted as fallback");
+        assert_eq!(fallback, dst_db.to_str().unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -2173,17 +2173,15 @@ async fn link_loa_logs_db(
         }
         let app_handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let info = config::detect_loa_logs_sync(
+            let path = config::ensure_loa_logs_hardlink(
                 std::env::var_os("LOCALAPPDATA").as_deref(),
                 std::env::var_os("USERPROFILE").as_deref(),
-                platform::is_regular_read_file,
-            );
-            let Some(path) = info.detected_path.filter(|_| info.exists) else {
+            )?;
+            if !platform::is_regular_read_file(&path) {
                 return Err(
-                    "LOA Logs encounters.db was not found at %LOCALAPPDATA%\\LOA Logs\\encounters.db."
-                        .to_owned(),
+                    "NeriaData\\encounters.db could not be verified as a regular file.".to_owned(),
                 );
-            };
+            }
             let shared = app_handle.state::<SharedState>();
             let mut st = lock_state(&shared);
             if !st.can_link_read_files(editor_generation) {
