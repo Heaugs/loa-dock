@@ -1109,7 +1109,7 @@ mod tests {
 
     #[test]
     fn release_with_installer_and_signature_can_self_update() {
-        let ok = check(vec![asset(SETUP_SIG), asset(SETUP)], "1.1.1", KEY);
+        let ok = check(vec![asset(SETUP_SIG), asset(SETUP)], "1.1.0", KEY);
         assert!(ok.update_available && ok.can_self_update);
         assert_eq!(ok.latest_version, "1.2.0");
         assert_eq!(ok.asset_name.as_deref(), Some(SETUP));
@@ -1119,7 +1119,7 @@ mod tests {
         let dotted = SETUP.replace("LOA-Dock", "LOA.Dock");
         let ok = check(
             vec![asset(&dotted), asset(&format!("{dotted}.sig"))],
-            "1.1.1",
+            "1.1.0",
             KEY,
         );
         assert!(ok.can_self_update);
@@ -1127,7 +1127,7 @@ mod tests {
         let current = check(vec![asset(SETUP), asset(SETUP_SIG)], "1.2.0", KEY);
         assert!(!current.update_available && !current.can_self_update);
 
-        let no_key = check(vec![asset(SETUP), asset(SETUP_SIG)], "1.1.1", "");
+        let no_key = check(vec![asset(SETUP), asset(SETUP_SIG)], "1.1.0", "");
         assert!(!no_key.can_self_update);
         assert!(no_key
             .fallback_reason
@@ -1147,7 +1147,7 @@ mod tests {
             (WINDOWS_INSTALLER, SETUP, SETUP_SIG),
             (LINUX_INSTALLER, APPIMAGE, APPIMAGE_SIG),
         ] {
-            let ok = check_kind(all(), "1.1.1", KEY, kind, None);
+            let ok = check_kind(all(), "1.1.0", KEY, kind, None);
             assert!(ok.can_self_update);
             assert_eq!(ok.asset_name.as_deref(), Some(name));
             assert!(ok.download_url.unwrap().ends_with(&format!("/{name}")));
@@ -1157,7 +1157,7 @@ mod tests {
                 .ends_with(&format!("/{signature}")));
 
             let reason = |assets: Vec<serde_json::Value>| {
-                let info = check_kind(assets, "1.1.1", KEY, kind, None);
+                let info = check_kind(assets, "1.1.0", KEY, kind, None);
                 assert!(info.update_available && !info.can_self_update);
                 info.fallback_reason.unwrap()
             };
@@ -1183,7 +1183,7 @@ mod tests {
             "evil-LOA-Dock_1.2.0_amd64.AppImage",
         ] {
             let assets = vec![asset(spoofed), asset(&format!("{spoofed}.sig"))];
-            let info = check_kind(assets, "1.1.1", KEY, LINUX_INSTALLER, None);
+            let info = check_kind(assets, "1.1.0", KEY, LINUX_INSTALLER, None);
             assert_eq!(info.fallback_reason.as_deref(), Some(MISSING_INSTALLER));
         }
     }
@@ -1192,7 +1192,7 @@ mod tests {
     fn a_copy_that_cannot_replace_itself_opens_the_release_page() {
         let assets = || vec![asset(APPIMAGE), asset(APPIMAGE_SIG)];
         let blocked = Some(NOT_REPLACEABLE);
-        let info = check_kind(assets(), "1.1.1", KEY, LINUX_INSTALLER, blocked);
+        let info = check_kind(assets(), "1.1.0", KEY, LINUX_INSTALLER, blocked);
         assert!(info.update_available && !info.can_self_update);
         assert_eq!(info.fallback_reason.as_deref(), blocked);
         let current = check_kind(assets(), "1.2.0", KEY, LINUX_INSTALLER, blocked);
@@ -1202,7 +1202,7 @@ mod tests {
     #[test]
     fn missing_duplicate_spoofed_or_oversized_assets_block_self_update() {
         let blocked = |assets: Vec<serde_json::Value>, reason: &str| {
-            let info = check(assets, "1.1.1", KEY);
+            let info = check(assets, "1.1.0", KEY);
             assert!(info.update_available && !info.can_self_update);
             assert_eq!(info.fallback_reason.as_deref(), Some(reason));
             info
@@ -1268,7 +1268,7 @@ mod tests {
         {
             let mut assets = vec![asset(SETUP), asset(SETUP_SIG)];
             assets[index]["size"] = limit.into();
-            assert!(check(assets.clone(), "1.1.1", KEY).can_self_update);
+            assert!(check(assets.clone(), "1.1.0", KEY).can_self_update);
             assets[index]["size"] = (limit + 1).into();
             blocked(assets, OVERSIZED);
         }

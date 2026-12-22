@@ -182,13 +182,13 @@ mod tests {
         assert_eq!(
             autostart_entry(
                 "LOA Dock",
-                "/home/test/My Apps/LOA-Dock_1.1.1_amd64.AppImage"
+                "/home/test/My Apps/LOA-Dock_1.1.0_amd64.AppImage"
             )
             .unwrap(),
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=LOA Dock\n\
-             Exec=\"/home/test/My Apps/LOA-Dock_1.1.1_amd64.AppImage\"\n\
+             Exec=\"/home/test/My Apps/LOA-Dock_1.1.0_amd64.AppImage\"\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n"
         );

@@ -12,7 +12,7 @@ Instead of keeping a pile of browser tabs open in the background while playing, 
 
 Download `LOA-Dock_<version>_x64-setup.exe` from the [latest release](https://github.com/Heaugs/loa-dock/releases/latest) and run it. It installs LOA Dock for your Windows user in `%LOCALAPPDATA%\LOA Dock\`, without administrator rights, and adds a Start Menu shortcut. If Microsoft Edge WebView2 is missing, the installer downloads it.
 
-**Coming from the portable v1.1.0?** Close LOA Dock, run the installer once, then delete the old `loa-dock.exe`. Your websites and settings are kept. If you use **Start with Windows**, turn it on again in the installed app.
+**Coming from v1.0.6 or another portable version?** Close LOA Dock, run the installer once, then delete the old `loa-dock.exe`. Your websites and settings are kept. If you use **Start with Windows**, turn it on again in the installed app.
 
 ### Linux
 

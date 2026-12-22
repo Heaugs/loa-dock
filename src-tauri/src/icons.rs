@@ -614,7 +614,7 @@ mod tests {
             assert!(!is_public_ip(ip), "{blocked} must be blocked");
         }
 
-        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        for allowed in ["9.9.9.9", "8.8.8.8", "2606:4700:4700::1111"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(is_public_ip(ip), "{allowed} should be allowed");
         }
@@ -643,11 +643,11 @@ mod tests {
 
     #[test]
     fn favicon_candidates_resolve_against_the_final_redirect_url() {
-        let start = Url::parse("https://1.1.1.1/start").unwrap();
+        let start = Url::parse("https://9.9.9.9/start").unwrap();
         let page = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |url, limit| {
             assert_eq!(limit, MAX_HTML_BYTES);
             match url.as_str() {
-                "https://1.1.1.1/start" => Ok((
+                "https://9.9.9.9/start" => Ok((
                     302,
                     Some("https://8.8.8.8/locale/de/home".to_string()),
                     Vec::new(),
@@ -667,12 +667,12 @@ mod tests {
             "https://8.8.8.8/locale/de/assets/logo.png"
         );
         assert_eq!(urls[1].as_str(), "https://8.8.8.8/favicon.ico");
-        assert_eq!(urls[2].as_str(), "https://1.1.1.1/favicon.ico");
+        assert_eq!(urls[2].as_str(), "https://9.9.9.9/favicon.ico");
     }
 
     #[test]
     fn redirect_guard_still_checks_the_destination_before_requesting_it() {
-        let start = Url::parse("https://1.1.1.1/start").unwrap();
+        let start = Url::parse("https://9.9.9.9/start").unwrap();
         let err = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |url, _| {
             assert_eq!(url, &start);
             Ok((
@@ -851,11 +851,11 @@ mod tests {
 
     #[test]
     fn qa_redirect_loop_terminates_at_hop_limit() {
-        let start = Url::parse("https://1.1.1.1/loop").unwrap();
+        let start = Url::parse("https://9.9.9.9/loop").unwrap();
         let mut hops = 0usize;
         let err = http_get_following_safe_redirects(&start, MAX_HTML_BYTES, |_, _| {
             hops += 1;
-            Ok((302, Some("https://1.1.1.1/loop".to_string()), Vec::new()))
+            Ok((302, Some("https://9.9.9.9/loop".to_string()), Vec::new()))
         })
         .unwrap_err();
         assert_eq!(err, "Too many redirects.");
