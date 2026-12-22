@@ -1322,10 +1322,10 @@ mod tests {
 
     #[test]
     fn loa_logs_detection_handles_default_legacy_and_missing_paths() {
-        let local_app_data = OsStr::new(r"C:\Users\Heitor\AppData\Local");
-        let user_profile = OsStr::new(r"C:\Users\Heitor");
-        let default_db = r"C:\Users\Heitor\AppData\Local\LOA Logs\encounters.db";
-        let legacy_db = r"C:\Users\Heitor\NeriaData\encounters.db";
+        let local_app_data = OsStr::new(r"C:\Users\Test\AppData\Local");
+        let user_profile = OsStr::new(r"C:\Users\Test");
+        let default_db = r"C:\Users\Test\AppData\Local\LOA Logs\encounters.db";
+        let legacy_db = r"C:\Users\Test\NeriaData\encounters.db";
 
         assert_eq!(sanitize_read_file(default_db).as_deref(), Some(default_db));
 
@@ -1597,7 +1597,7 @@ mod tests {
 
     #[test]
     fn config_round_trip_preserves_loa_logs_persistent_read_files() {
-        let default_db = r"C:\Users\Heitor\AppData\Local\LOA Logs\encounters.db";
+        let default_db = r"C:\Users\Test\AppData\Local\LOA Logs\encounters.db";
         let raw = serde_json::json!({
             "apps": [{
                 "id": "neria",

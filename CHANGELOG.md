@@ -2,6 +2,15 @@
 
 All notable changes to **LOA Dock** are documented in this file.
 
+## [1.1.1] - 2026-12-22
+
+### Added
+- **Per-user installer:** Releases now include `loa-dock.msi` alongside the portable `loa-dock.exe`. It installs to `%LOCALAPPDATA%\LOA Dock` without administrator rights, adds a Start Menu shortcut and an **Installed apps** entry, and downloads Microsoft Edge WebView2 if it is missing (`src-tauri/windows/loa-dock.wxs`).
+- **Windows file details:** `loa-dock.exe` now carries its own product name, publisher, description and version (`VERSIONINFO`), plus a manifest that runs it without administrator rights (`asInvoker`) (`src-tauri/build.rs`, `src-tauri/windows/loa-dock.manifest`).
+
+### Changed
+- **Release checksums:** The signed `SHA256SUMS.txt` now lists both `loa-dock.exe` and `loa-dock.msi`. The in-app updater always updates from the `loa-dock.exe` entry, for installed and portable copies alike.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

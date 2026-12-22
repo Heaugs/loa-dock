@@ -501,8 +501,8 @@ for (const [url, allowed] of [
 }
 assert.equal(tabNames(null, "https://neria.lol/"), "app", "no tabs while adding a website");
 
-const detectedPath = "C:\\Users\\Heitor\\AppData\\Local\\LOA Logs\\encounters.db";
-const legacyLinkPath = "C:\\Users\\Heitor\\NeriaData\\encounters.db";
+const detectedPath = "C:\\Users\\Test\\AppData\\Local\\LOA Logs\\encounters.db";
+const legacyLinkPath = "C:\\Users\\Test\\NeriaData\\encounters.db";
 const sync = { detectedPath, legacyLinkPath, exists: true };
 assert.equal(linkedDatabase([], sync), undefined);
 assert.equal(linkedDatabase(["C:\\other.db"], sync), undefined);
