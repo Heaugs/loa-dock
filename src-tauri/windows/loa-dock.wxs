@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Per-user variant of tauri-bundler's main.wxs, which only supports per-machine installs.
+     The install folder is fixed so the in-app updater can always replace loa-dock.exe. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Product
+            Id="*"
+            Name="{{product_name}}"
+            UpgradeCode="{{upgrade_code}}"
+            Language="!(loc.TauriLanguage)"
+            Manufacturer="{{manufacturer}}"
+            Version="{{version}}">
+
+        <Package Id="*"
+                 Description="{{product_name}} per-user installer"
+                 InstallerVersion="450"
+                 Languages="0"
+                 Compressed="yes"
+                 InstallScope="perUser"
+                 InstallPrivileges="limited"
+                 SummaryCodepage="!(loc.TauriCodepage)"/>
+
+        <!-- Always overwrite loa-dock.exe, even if the in-app updater already changed it. -->
+        <Property Id="REINSTALLMODE" Value="amus" />
+        <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="!(loc.DowngradeErrorMessage)" AllowSameVersionUpgrades="yes" />
+        <InstallExecuteSequence>
+            <!-- Keep the shortcut, and so any taskbar pin, across upgrades. -->
+            <RemoveShortcuts>Installed AND NOT UPGRADINGPRODUCTCODE</RemoveShortcuts>
+        </InstallExecuteSequence>
+
+        <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+
+        <Icon Id="ProductIcon" SourceFile="{{icon_path}}"/>
+        <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+        <!-- A repair would restore the version this MSI shipped over a self-updated one. -->
+        <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+        <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize"/>
+        {{#if homepage}}
+        <Property Id="ARPURLINFOABOUT" Value="{{homepage}}"/>
+        <Property Id="ARPHELPLINK" Value="{{homepage}}"/>
+        {{/if}}
+
+        <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchApp)" />
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1"/>
+        <CustomAction Id="LaunchApplication" Impersonate="yes" FileKey="LoaDockExe" ExeCommand="" Return="asyncNoWait" />
+        <UIRef Id="WixUI_InstallDir" />
+        <UI>
+            <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+            <!-- Skip the license and folder dialogs. The last matching NewDialog wins. -->
+            <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="9">NOT Installed</Publish>
+            <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="9">NOT Installed</Publish>
+        </UI>
+
+        <Directory Id="TARGETDIR" Name="SourceDir">
+            <Directory Id="LocalAppDataFolder">
+                <Directory Id="INSTALLDIR" Name="{{product_name}}"/>
+            </Directory>
+            <Directory Id="ProgramMenuFolder"/>
+        </Directory>
+
+        <DirectoryRef Id="INSTALLDIR">
+            <!-- Per-user components need an HKCU key path (ICE38). -->
+            <Component Id="LoaDock" Guid="74b8fa1c-1c38-4b18-ab57-6bd62c071256" Win64="yes">
+                <RegistryValue Root="HKCU" Key="Software\\{{manufacturer}}\\{{product_name}}" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+                <File Id="LoaDockExe" Name="loa-dock.exe" Source="{{main_binary_path}}" Checksum="yes">
+                    <Shortcut Id="StartMenuShortcut"
+                              Directory="ProgramMenuFolder"
+                              Name="{{product_name}}"
+                              Description="Multi-app desktop dock for Lost Ark"
+                              Icon="ProductIcon"
+                              WorkingDirectory="INSTALLDIR"/>
+                </File>
+                <!-- Leftovers of an interrupted in-app update. -->
+                <RemoveFile Id="StagedUpdate" Name="loa-dock.exe.new" On="uninstall"/>
+                <RemoveFile Id="UpdateBackup" Name="loa-dock.exe.old" On="uninstall"/>
+                <RemoveFolder Id="RemoveInstallDir" On="uninstall"/>
+            </Component>
+        </DirectoryRef>
+
+        <Feature Id="MainProgram" Title="{{product_name}}" Level="1" AllowAdvertise="no" Absent="disallow">
+            <ComponentRef Id="LoaDock"/>
+        </Feature>
+
+        {{#if download_bootstrapper}}
+        <!-- Same WebView2 detection and download as tauri-bundler. Without admin rights the
+             bootstrapper installs the runtime for the current user only. -->
+        <Property Id="INSTALLED_WEBVIEW2_VERSION">
+            <RegistrySearch Id="Webview2VersionSystemx64" Root="HKLM" Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" />
+            <RegistrySearch Id="Webview2VersionSystemx86" Root="HKLM" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" />
+            <RegistrySearch Id="Webview2VersionUser" Root="HKCU" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw"/>
+        </Property>
+        <CustomAction Id='DownloadAndInvokeBootstrapper' Directory="INSTALLDIR" Execute="deferred" ExeCommand='powershell.exe -NoProfile -windowstyle hidden try [\{] [\[]Net.ServicePointManager[\]]::SecurityProtocol = [\[]Net.SecurityProtocolType[\]]::Tls12 [\}] catch [\{][\}]; Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$env:TEMP\MicrosoftEdgeWebview2Setup.exe" ; Start-Process -FilePath "$env:TEMP\MicrosoftEdgeWebview2Setup.exe" -ArgumentList ({{webview_installer_args}} &apos;/install&apos;) -Wait' Return='check'/>
+        <InstallExecuteSequence>
+            <Custom Action='DownloadAndInvokeBootstrapper' Before='InstallFinalize'>
+                <![CDATA[NOT(REMOVE OR INSTALLED_WEBVIEW2_VERSION)]]>
+            </Custom>
+        </InstallExecuteSequence>
+        {{/if}}
+    </Product>
+</Wix>

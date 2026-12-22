@@ -888,6 +888,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn multi_entry_sha256sums_selects_only_the_portable_exe() {
+        let exe = "a".repeat(64);
+        let msi = "b".repeat(64);
+        let exe_line = format!("{exe}  loa-dock.exe\n");
+        let msi_line = format!("{msi}  loa-dock.msi\n");
+        for body in [
+            format!("{exe_line}{msi_line}"),
+            format!("{msi_line}{exe_line}"),
+        ] {
+            assert_eq!(
+                parse_sha256sums(&body, EXPECTED_ASSET_NAMES),
+                Some(exe.clone())
+            );
+        }
+        // Without a valid loa-dock.exe entry the update must stop, not use the MSI hash.
+        for body in [
+            msi_line.clone(),
+            format!("{msi_line}{}  loa-dock.exe\n", &exe[..63]),
+            format!("{msi_line}{exe}  loa-dock.exe.msi\n"),
+        ] {
+            assert_eq!(parse_sha256sums(&body, EXPECTED_ASSET_NAMES), None);
+        }
+    }
+
+    #[test]
+    fn release_with_msi_listed_first_updates_from_the_portable_exe() {
+        let asset = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url":
+                    format!("https://github.com/Heaugs/loa-dock/releases/download/v1.2.0/{name}")
+            })
+        };
+        let mut release = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "assets": [
+                asset("loa-dock.msi"),
+                asset("loa-dock.exe"),
+                asset(CHECKSUM_ASSET_NAME),
+                asset(SIGNATURE_ASSET_NAME)
+            ]
+        });
+        let parse = |release: &serde_json::Value| {
+            parse_latest_release_json(
+                "1.1.0",
+                &serde_json::to_vec(release).unwrap(),
+                true,
+                RELEASE_SIGNING_PUBLIC_KEY_HEX,
+            )
+            .unwrap()
+        };
+
+        let info = parse(&release);
+        assert!(info.can_self_update);
+        assert_eq!(info.asset_name.as_deref(), Some("loa-dock.exe"));
+        assert!(info.download_url.unwrap().ends_with("/loa-dock.exe"));
+
+        release["assets"].as_array_mut().unwrap().remove(1);
+        let msi_only = parse(&release);
+        assert!(!msi_only.can_self_update);
+        assert_eq!(msi_only.download_url, None);
+    }
+
     fn ephemeral_node_keys() -> (String, String, String) {
         let output = Command::new("node")
             .args([

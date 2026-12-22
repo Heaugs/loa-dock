@@ -56,6 +56,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tauri-winres",
  "webview2-com",
  "windows-core",
 ]

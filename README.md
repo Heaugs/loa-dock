@@ -6,6 +6,30 @@ Instead of keeping a pile of browser tabs open in the background while playing, 
 
 *(Yes, it's basically a browser in a nutshell—without your 47 other tabs eating RAM in the middle of a raid.)*
 
+## Download
+
+Get LOA Dock from the [latest release](https://github.com/Heaugs/loa-dock/releases/latest). Both options run without administrator rights, use the same settings and update themselves from inside the app.
+
+| File | Choose it if you want |
+|---|---|
+| `loa-dock.msi` | An installer for your Windows user only: installs to `%LOCALAPPDATA%\LOA Dock\`, adds a Start Menu shortcut and an entry in **Installed apps**, and downloads Microsoft Edge WebView2 if it is missing. |
+| `loa-dock.exe` | A portable app: put it in any folder you can write to and run it. |
+
+After an in-app update, **Installed apps** keeps showing the version the installer added. The titlebar shows the version that is running.
+
+### Verify your download
+
+`SHA256SUMS.txt` lists the SHA-256 hash of both files. In the folder with your download, run:
+
+```powershell
+Get-FileHash .\loa-dock.msi, .\loa-dock.exe -Algorithm SHA256 -ErrorAction SilentlyContinue
+Get-Content .\SHA256SUMS.txt
+```
+
+The hashes must match (upper or lower case does not matter). `SHA256SUMS.txt.sig` is the Ed25519 signature of that list, which the in-app updater checks before it installs anything.
+
+The files have no Windows code-signing certificate, so SmartScreen may show "Windows protected your PC" and Microsoft Defender may report a false positive. Check the hash first. If it matches, you can choose **More info → Run anyway**, and report a false positive to [Microsoft](https://www.microsoft.com/wdsi/filesubmission). If it does not match, delete the file and download it again from the release page.
+
 ## Default Sites
 
 Configured in `config.json` on first launch:
@@ -63,4 +87,10 @@ Build the frontend first, because the Rust binary embeds it (see [`ui/README.md`
 pnpm --dir ui install --frozen-lockfile
 pnpm --dir ui build
 cargo build --manifest-path src-tauri\Cargo.toml --release --bin loa-dock
+```
+
+To package that build as the per-user installer, install the Tauri CLI (`cargo install tauri-cli --version 2.12.6 --locked`) and run this from `src-tauri`. The first run downloads the WiX toolset.
+
+```powershell
+cargo tauri bundle --no-sign --no-binary-patching --bundles msi --config tauri.loadock.conf.json
 ```

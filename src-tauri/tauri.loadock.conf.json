@@ -1,5 +1,6 @@
 {
   "productName": "LOA Dock",
+  "mainBinaryName": "loa-dock",
   "version": "1.1.0",
   "identifier": "com.local.loadock",
   "build": {
@@ -17,6 +18,27 @@
     "windows": []
   },
   "bundle": {
-    "active": false
+    "active": true,
+    "targets": [
+      "msi"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "publisher": "Heaugs",
+    "copyright": "Copyright (c) 2026 Heaugs",
+    "shortDescription": "Multi-app desktop dock for Lost Ark",
+    "homepage": "https://github.com/Heaugs/loa-dock",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "allowDowngrades": false,
+      "wix": {
+        "upgradeCode": "43943ba8-43f1-4c00-985f-09d7ba530425",
+        "template": "windows/loa-dock.wxs"
+      }
+    }
   }
 }

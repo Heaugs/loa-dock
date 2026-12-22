@@ -17,6 +17,8 @@ path = "src/bin/loa_dock.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# Already in the tree through tauri-build; used by build.rs for loa-dock.exe metadata.
+tauri-winres = "0.3"
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false }

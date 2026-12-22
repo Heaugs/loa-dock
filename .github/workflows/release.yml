@@ -90,13 +90,31 @@ jobs:
           LOA_DOCK_VERSION: ${{ github.ref_name }}
         run: cargo build --release --bin loa-dock
 
+      # Build tool only: it is not a dependency of the app.
+      - name: Install Tauri CLI
+        shell: pwsh
+        run: cargo install tauri-cli --version 2.12.6 --locked
+
+      # Packages the loa-dock.exe built above. --no-binary-patching keeps the exe inside the MSI
+      # identical to the portable download.
+      - name: Build per-user MSI installer
+        shell: pwsh
+        working-directory: src-tauri
+        run: cargo tauri bundle --ci --no-sign --no-binary-patching --bundles msi --config tauri.loadock.conf.json
+
       - name: Prepare release assets
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           Copy-Item "src-tauri/target/release/loa-dock.exe" "release-assets/loa-dock.exe" -Force
-          $hash = (Get-FileHash "release-assets/loa-dock.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  loa-dock.exe" | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ascii
+          # The MSI version comes from tauri.loadock.conf.json, so this fails if the tag does not match it.
+          $version = $env:GITHUB_REF_NAME -replace '^[vV]', ''
+          Copy-Item "src-tauri/target/release/bundle/msi/LOA Dock_${version}_x64_en-US.msi" "release-assets/loa-dock.msi" -Force
+          $sums = foreach ($name in @("loa-dock.exe", "loa-dock.msi")) {
+            $hash = (Get-FileHash "release-assets/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sums | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ascii
 
       - name: Sign and verify release checksums
         shell: pwsh
@@ -139,6 +157,7 @@ jobs:
 
           gh release create $tag `
             "release-assets/loa-dock.exe" `
+            "release-assets/loa-dock.msi" `
             "release-assets/SHA256SUMS.txt" `
             "release-assets/SHA256SUMS.txt.sig" `
             --title "LOA Dock $tag" `
