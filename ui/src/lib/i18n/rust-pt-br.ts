@@ -157,45 +157,30 @@ export const rustPtBR: Record<string, string> = {
     "A página da versão no GitHub foi aberta para baixar a atualização.",
   "Update check task failed.": "Falha na verificação de atualizações.",
   "Update download task failed.": "Falha no download da atualização.",
-  "Release is missing a trusted SHA256SUMS.txt.sig; use a release with signed checksums.":
-    "A versão não tem um SHA256SUMS.txt.sig confiável; use uma versão com somas de verificação assinadas.",
-  "Release does not contain a Windows LOA Dock binary.":
-    "A versão não contém um executável do LOA Dock para Windows.",
-  "Release is missing SHA256SUMS.txt; opening GitHub release page instead.":
-    "A versão não tem SHA256SUMS.txt; abrindo a página da versão no GitHub.",
-  "App folder is read-only; opening GitHub release page instead.":
-    "A pasta do app é somente leitura; abrindo a página da versão no GitHub.",
+  "Release does not contain exactly one LOA Dock installer; opening GitHub release page instead.":
+    "A versão não contém exatamente um instalador do LOA Dock; abrindo a página da versão no GitHub.",
+  "Release does not contain exactly one trusted signature for the installer; opening GitHub release page instead.":
+    "A versão não contém exatamente uma assinatura confiável do instalador; abrindo a página da versão no GitHub.",
   "This build has no release signing public key. Use an official LOA Dock build or rebuild with LOA_DOCK_UPDATE_PUBKEY.":
     "Esta compilação não tem a chave pública de assinatura. Use uma versão oficial do LOA Dock ou recompile com LOA_DOCK_UPDATE_PUBKEY.",
   "This build has an invalid release signing public key. Use an official LOA Dock build or rebuild with a valid LOA_DOCK_UPDATE_PUBKEY.":
     "A chave pública de assinatura desta compilação é inválida. Use uma versão oficial do LOA Dock ou recompile com uma LOA_DOCK_UPDATE_PUBKEY válida.",
-  "SHA256SUMS.txt.sig must contain a 128-digit hex Ed25519 signature.":
-    "SHA256SUMS.txt.sig deve conter uma assinatura Ed25519 de 128 dígitos hexadecimais.",
-  "SHA256SUMS.txt.sig does not verify with the pinned release key. Use a correctly signed LOA Dock release.":
-    "SHA256SUMS.txt.sig não corresponde à chave oficial. Use uma versão do LOA Dock assinada corretamente.",
+  "The installer signature must be a 128-digit hex Ed25519 signature.":
+    "A assinatura do instalador deve ser uma assinatura Ed25519 de 128 dígitos hexadecimais.",
+  "The installer signature does not verify with the pinned release key. Use a correctly signed LOA Dock release.":
+    "A assinatura do instalador não corresponde à chave oficial. Use uma versão do LOA Dock assinada corretamente.",
   "GitHub returned an unexpected release response.": "O GitHub retornou uma resposta inesperada.",
   "Invalid GitHub API URL.": "URL da API do GitHub inválida.",
-  "No download URL available for this release.": "Esta versão não tem URL de download.",
-  "No SHA256SUMS.txt available for this release.": "Esta versão não tem SHA256SUMS.txt.",
   "Invalid download URL.": "URL de download inválida.",
-  "Invalid checksum URL.": "URL da soma de verificação inválida.",
   "Invalid signature URL.": "URL da assinatura inválida.",
   "Refused update from untrusted host.": "Atualização de um host não confiável recusada.",
-  "Could not download SHA256SUMS.txt.sig: {e}": "Não foi possível baixar SHA256SUMS.txt.sig: {e}",
-  "Invalid UTF-8 in SHA256SUMS.txt.": "SHA256SUMS.txt contém UTF-8 inválido.",
-  "Could not find LOA Dock.exe checksum in SHA256SUMS.txt.":
-    "A soma de verificação do LOA Dock.exe não está em SHA256SUMS.txt.",
-  "SHA-256 verification failed (expected {expected_hash}, got {actual_hash}).":
-    "Falha na verificação SHA-256 (esperado {expected_hash}, obtido {actual_hash}).",
+  "Could not download the installer signature: {e}":
+    "Não foi possível baixar a assinatura do instalador: {e}",
   "Downloaded file is not a valid Windows executable.":
     "O arquivo baixado não é um executável válido do Windows.",
-  "Could not locate the running executable.": "Não foi possível localizar o executável em uso.",
-  "Could not write staged update file: {e}": "Não foi possível gravar o arquivo da atualização: {e}",
-  "Failed to launch updater process: {e}": "Falha ao iniciar o atualizador: {e}",
+  "Could not write the update installer: {e}": "Não foi possível gravar o instalador da atualização: {e}",
+  "Failed to launch the update installer: {e}": "Falha ao iniciar o instalador da atualização: {e}",
   "Self-update is disabled for {}.": "A atualização automática está desativada para {}.",
-  "Failed to initialize Windows SHA-256 provider.": "Falha ao iniciar o SHA-256 do Windows.",
-  "Failed to create SHA-256 hash handle.": "Falha ao preparar o cálculo SHA-256.",
-  "Failed to compute SHA-256 digest.": "Falha ao calcular o SHA-256.",
   "In-app updates are only supported on Windows.": "Atualizações pelo app só funcionam no Windows.",
   "Blocked redirect to untrusted host.": "Redirecionamento para um host não confiável bloqueado.",
   "Could not reach GitHub (check your internet connection).":

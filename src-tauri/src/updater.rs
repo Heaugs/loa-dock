@@ -2,12 +2,10 @@ use crate::AppBranding;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsString,
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    thread,
-    time::Duration,
 };
 use tauri::Url;
 
@@ -17,10 +15,8 @@ pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/Heaugs/loa-dock/releases/latest";
 
 const MAX_API_BYTES: usize = 512 * 1024;
-const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4 * 1024;
-#[cfg(windows)]
-const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
@@ -31,17 +27,23 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "github-releases.githubusercontent.com",
 ];
 
-const EXPECTED_ASSET_NAMES: &[&str] = &["LOA Dock.exe", "LOA.Dock.exe", "loa-dock.exe"];
-const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
-const SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+/// `release.yml` publishes the first form. The second is how GitHub stores Tauri's own
+/// `LOA Dock_...` file name.
+const INSTALLER_PREFIXES: &[&str] = &["LOA-Dock", "LOA.Dock"];
+/// Silent upgrade that keeps existing shortcuts and starts the new version when it is done.
+const INSTALLER_ARGS: &[&str] = &["/S", "/UPDATE", "/R"];
+const UPDATE_DIR_PREFIX: &str = "loa-dock-update-";
 const RELEASE_SIGNING_PUBLIC_KEY_HEX: &str =
     "f8b0f800ade2daece35220d03733f28fabf5e4771fb68c3ce44cda5bfb8888dd";
 const UPDATE_PUBLIC_KEY_HEX: &str = match option_env!("LOA_DOCK_UPDATE_PUBKEY") {
     Some(key) => key,
     None => RELEASE_SIGNING_PUBLIC_KEY_HEX,
 };
+const MISSING_INSTALLER: &str =
+    "Release does not contain exactly one LOA Dock installer; opening GitHub release page instead.";
 const MISSING_SIGNATURE: &str =
-    "Release is missing a trusted SHA256SUMS.txt.sig; use a release with signed checksums.";
+    "Release does not contain exactly one trusted signature for the installer; opening GitHub release page instead.";
+const OVERSIZED: &str = "Download exceeded maximum allowed size.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,7 +54,6 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub asset_name: Option<String>,
     pub download_url: Option<String>,
-    pub sha256_url: Option<String>,
     pub signature_url: Option<String>,
     pub can_self_update: bool,
     pub fallback_reason: Option<String>,
@@ -83,6 +84,8 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: usize,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -121,30 +124,6 @@ pub fn is_allowed_github_url(url: &Url) -> bool {
     ALLOWED_GITHUB_HOSTS.contains(&lower.as_str())
 }
 
-pub fn parse_sha256sums(contents: &str, candidate_names: &[&str]) -> Option<String> {
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let (Some(hash), Some(rest)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let rest = rest.trim().trim_start_matches('*');
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        if candidate_names
-            .iter()
-            .any(|name| rest.eq_ignore_ascii_case(name))
-        {
-            return Some(hash.to_ascii_lowercase());
-        }
-    }
-    None
-}
-
 fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     if hex.len() != 2 * N || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -166,9 +145,9 @@ fn release_signing_key(hex: &str) -> Result<VerifyingKey, String> {
         .ok_or_else(|| "This build has an invalid release signing public key. Use an official LOA Dock build or rebuild with a valid LOA_DOCK_UPDATE_PUBKEY.".to_string())
 }
 
-fn verify_checksum_signature(
+fn verify_installer_signature(
     key: &VerifyingKey,
-    checksums: &[u8],
+    installer: &[u8],
     signature_file: &[u8],
 ) -> Result<(), String> {
     let signature = std::str::from_utf8(signature_file)
@@ -176,16 +155,30 @@ fn verify_checksum_signature(
         .and_then(|hex| decode_hex(hex.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])))
         .map(|bytes| Signature::from_bytes(&bytes))
         .ok_or_else(|| {
-            "SHA256SUMS.txt.sig must contain a 128-digit hex Ed25519 signature.".to_string()
+            "The installer signature must be a 128-digit hex Ed25519 signature.".to_string()
         })?;
-    key.verify_strict(checksums, &signature)
-        .map_err(|_| "SHA256SUMS.txt.sig does not verify with the pinned release key. Use a correctly signed LOA Dock release.".to_string())
+    key.verify_strict(installer, &signature)
+        .map_err(|_| "The installer signature does not verify with the pinned release key. Use a correctly signed LOA Dock release.".to_string())
+}
+
+/// The only asset with one of `names` (ignoring case), or `None` if there is not exactly one.
+fn single_asset<'a>(assets: &'a [GitHubAsset], names: &[String]) -> Option<&'a GitHubAsset> {
+    let mut found = assets
+        .iter()
+        .filter(|a| names.iter().any(|name| a.name.eq_ignore_ascii_case(name)));
+    found.next().filter(|_| found.next().is_none())
+}
+
+fn installer_names(version: &str) -> Vec<String> {
+    INSTALLER_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}_{version}_x64-setup.exe"))
+        .collect()
 }
 
 pub fn parse_latest_release_json(
     current_version: &str,
     body: &[u8],
-    dir_writable: bool,
     public_key_hex: &str,
 ) -> Result<UpdateCheckResult, String> {
     let release: GitHubRelease = serde_json::from_slice(body)
@@ -199,7 +192,6 @@ pub fn parse_latest_release_json(
             release_url: RELEASES_PAGE_URL.to_string(),
             asset_name: None,
             download_url: None,
-            sha256_url: None,
             signature_url: None,
             can_self_update: false,
             fallback_reason: None,
@@ -219,53 +211,31 @@ pub fn parse_latest_release_json(
         .map(|u| u.to_string())
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
 
-    let exe_asset = release.assets.iter().find(|a| {
-        EXPECTED_ASSET_NAMES
-            .iter()
-            .any(|expected| a.name.eq_ignore_ascii_case(expected))
-    });
+    let installer = single_asset(&release.assets, &installer_names(&latest_clean));
+    let signature =
+        installer.and_then(|a| single_asset(&release.assets, &[format!("{}.sig", a.name)]));
     let trusted_url = |a: &GitHubAsset| {
         Url::parse(&a.browser_download_url)
             .ok()
             .filter(is_allowed_github_url)
             .map(|u| u.to_string())
     };
-    let asset_url = |name: &str| {
-        release
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case(name))
-            .and_then(trusted_url)
-    };
-    let download_url = exe_asset.and_then(trusted_url);
-    let sha256_url = asset_url(CHECKSUM_ASSET_NAME);
-    let signature_url = asset_url(SIGNATURE_ASSET_NAME);
-    let asset_name = exe_asset.map(|a| a.name.clone());
+    let download_url = installer.and_then(trusted_url);
+    let signature_url = signature.and_then(trusted_url);
+    let asset_name = installer.map(|a| a.name.clone());
+    let oversized = installer.is_some_and(|a| a.size > MAX_INSTALLER_BYTES)
+        || signature.is_some_and(|a| a.size > MAX_SIGNATURE_BYTES);
 
     let (can_self_update, fallback_reason) = if !update_available {
         (false, None)
     } else if download_url.is_none() {
-        (
-            false,
-            Some("Release does not contain a Windows LOA Dock binary.".to_string()),
-        )
-    } else if sha256_url.is_none() {
-        (
-            false,
-            Some(
-                "Release is missing SHA256SUMS.txt; opening GitHub release page instead."
-                    .to_string(),
-            ),
-        )
+        (false, Some(MISSING_INSTALLER.to_string()))
     } else if signature_url.is_none() {
         (false, Some(MISSING_SIGNATURE.to_string()))
+    } else if oversized {
+        (false, Some(OVERSIZED.to_string()))
     } else if let Err(reason) = release_signing_key(public_key_hex) {
         (false, Some(reason))
-    } else if !dir_writable {
-        (
-            false,
-            Some("App folder is read-only; opening GitHub release page instead.".to_string()),
-        )
     } else {
         (true, None)
     };
@@ -277,27 +247,10 @@ pub fn parse_latest_release_json(
         release_url,
         asset_name,
         download_url,
-        sha256_url,
         signature_url,
         can_self_update,
         fallback_reason,
     })
-}
-
-pub fn is_current_exe_dir_writable() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(dir) = exe.parent() else {
-        return false;
-    };
-    let probe = dir.join(format!(".loa-dock-write-test-{}.tmp", std::process::id()));
-    if fs::write(&probe, b"ok").is_ok() {
-        let _ = fs::remove_file(&probe);
-        true
-    } else {
-        false
-    }
 }
 
 pub fn check_latest_release(branding: AppBranding) -> Result<UpdateCheckResult, String> {
@@ -305,116 +258,131 @@ pub fn check_latest_release(branding: AppBranding) -> Result<UpdateCheckResult, 
     let api_url =
         Url::parse(LATEST_RELEASE_API_URL).map_err(|_| "Invalid GitHub API URL.".to_string())?;
     let body = fetch_github_bytes(&api_url, MAX_API_BYTES, true)?;
-    let writable = is_current_exe_dir_writable();
-    parse_latest_release_json(APP_VERSION, &body, writable, UPDATE_PUBLIC_KEY_HEX)
+    parse_latest_release_json(APP_VERSION, &body, UPDATE_PUBLIC_KEY_HEX)
+}
+
+/// A verified installer on disk. The open handle blocks writes, renames and deletes, so the
+/// file that runs is the file that was verified.
+#[derive(Debug)]
+pub struct StagedInstaller {
+    path: PathBuf,
+    _lock: File,
 }
 
 pub fn download_and_verify_update(
     branding: AppBranding,
     info: &UpdateCheckResult,
-) -> Result<PathBuf, String> {
+) -> Result<StagedInstaller, String> {
     ensure_updates_enabled(branding)?;
     let dl_str = info
         .download_url
         .as_deref()
-        .ok_or_else(|| "No download URL available for this release.".to_string())?;
-    let sha_str = info
-        .sha256_url
-        .as_deref()
-        .ok_or_else(|| "No SHA256SUMS.txt available for this release.".to_string())?;
+        .ok_or_else(|| MISSING_INSTALLER.to_string())?;
     let sig_str = info
         .signature_url
         .as_deref()
         .ok_or_else(|| MISSING_SIGNATURE.to_string())?;
 
     let dl_url = Url::parse(dl_str).map_err(|_| "Invalid download URL.".to_string())?;
-    let sha_url = Url::parse(sha_str).map_err(|_| "Invalid checksum URL.".to_string())?;
     let sig_url = Url::parse(sig_str).map_err(|_| "Invalid signature URL.".to_string())?;
-    if ![&dl_url, &sha_url, &sig_url]
-        .into_iter()
-        .all(is_allowed_github_url)
-    {
+    if ![&dl_url, &sig_url].into_iter().all(is_allowed_github_url) {
         return Err("Refused update from untrusted host.".to_string());
     }
     let key = release_signing_key(UPDATE_PUBLIC_KEY_HEX)?;
 
     let signature = fetch_github_bytes(&sig_url, MAX_SIGNATURE_BYTES, false)
-        .map_err(|e| format!("Could not download SHA256SUMS.txt.sig: {e}"))?;
-    let sha_bytes = fetch_github_bytes(&sha_url, MAX_CHECKSUM_BYTES, false)?;
-    verify_checksum_signature(&key, &sha_bytes, &signature)?;
-    let sha_text = std::str::from_utf8(&sha_bytes)
-        .map_err(|_| "Invalid UTF-8 in SHA256SUMS.txt.".to_string())?;
+        .map_err(|e| format!("Could not download the installer signature: {e}"))?;
+    let installer = fetch_github_bytes(&dl_url, MAX_INSTALLER_BYTES, false)?;
+    stage_installer(&key, &installer, &signature, &std::env::temp_dir())
+}
 
-    let mut names_to_match: Vec<&str> = EXPECTED_ASSET_NAMES.to_vec();
-    if let Some(ref name) = info.asset_name {
-        names_to_match.push(name.as_str());
-    }
-    let expected_hash = parse_sha256sums(sha_text, &names_to_match)
-        .ok_or_else(|| "Could not find LOA Dock.exe checksum in SHA256SUMS.txt.".to_string())?;
-
-    let (exe_bytes, actual_hash) = fetch_and_hash_executable(&dl_url)?;
-    if exe_bytes.len() < 1024 || !exe_bytes.starts_with(b"MZ") {
+/// Verifies the installer, then writes it to a new folder inside `temp_dir`.
+fn stage_installer(
+    key: &VerifyingKey,
+    installer: &[u8],
+    signature: &[u8],
+    temp_dir: &Path,
+) -> Result<StagedInstaller, String> {
+    verify_installer_signature(key, installer, signature)?;
+    if installer.len() < 1024 || !installer.starts_with(b"MZ") {
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
 
-    if actual_hash != expected_hash {
-        return Err(format!(
-            "SHA-256 verification failed (expected {expected_hash}, got {actual_hash})."
-        ));
-    }
-
-    let current_exe = std::env::current_exe()
-        .map_err(|_| "Could not locate the running executable.".to_string())?;
-    let staged_path = staged_update_path(&current_exe);
-    fs::write(&staged_path, &exe_bytes)
-        .map_err(|e| format!("Could not write staged update file: {e}"))?;
-
-    Ok(staged_path)
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = temp_dir.join(format!("{UPDATE_DIR_PREFIX}{}-{nonce}", std::process::id()));
+    let path = dir.join("setup.exe");
+    // Fails if anything already has this name, so a planted folder or link is never followed.
+    fs::create_dir(&dir).map_err(|e| format!("Could not write the update installer: {e}"))?;
+    write_and_lock(&path, installer)
+        .map(|lock| StagedInstaller {
+            path: path.clone(),
+            _lock: lock,
+        })
+        .map_err(|e| {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&dir);
+            format!("Could not write the update installer: {e}")
+        })
 }
 
-pub fn spawn_staged_updater(branding: AppBranding, staged_path: &Path) -> Result<(), String> {
-    ensure_updates_enabled(branding)?;
-    let current_exe = std::env::current_exe()
-        .map_err(|_| "Could not locate the running executable.".to_string())?;
-    let pid = std::process::id().to_string();
+fn write_and_lock(path: &Path, bytes: &[u8]) -> std::io::Result<File> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
 
-    Command::new(staged_path)
-        .arg("--apply-update")
-        .arg(pid)
-        .arg(&current_exe)
+    // Windows cannot run a file that is open for writing, so reopen it read-only, block
+    // changes from now on, and check that nothing changed in between.
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .share_mode(1) // FILE_SHARE_READ only.
+            .custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT.
+    }
+    let mut lock = options.open(path)?;
+    let mut written = Vec::with_capacity(bytes.len());
+    lock.read_to_end(&mut written)?;
+    if written != bytes {
+        return Err(std::io::Error::other("the file changed on disk"));
+    }
+    Ok(lock)
+}
+
+/// Starts the silent installer. The caller must exit right after, so that `loa-dock.exe` can be
+/// replaced; the installer closes the app itself if it is still running.
+pub fn launch_installer(branding: AppBranding, staged: &StagedInstaller) -> Result<(), String> {
+    ensure_updates_enabled(branding)?;
+    Command::new(&staged.path)
+        .args(INSTALLER_ARGS)
         .spawn()
-        .map_err(|e| format!("Failed to launch updater process: {e}"))?;
+        .map_err(|e| format!("Failed to launch the update installer: {e}"))?;
     Ok(())
 }
 
-fn staged_update_path(current_exe: &Path) -> PathBuf {
-    let mut os = OsString::from(current_exe.as_os_str());
-    os.push(".new");
-    PathBuf::from(os)
-}
-
-fn backup_update_path(target_exe: &Path) -> PathBuf {
-    let mut os = OsString::from(target_exe.as_os_str());
-    os.push(".old");
-    PathBuf::from(os)
-}
-
-fn is_valid_same_dir_path(self_exe: &Path, candidate: &Path, expected_suffix: &str) -> bool {
-    let (Some(self_dir), Some(cand_dir)) = (self_exe.parent(), candidate.parent()) else {
-        return false;
-    };
-    let same_dir = match (fs::canonicalize(self_dir), fs::canonicalize(cand_dir)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => self_dir == cand_dir,
-    };
-    if !same_dir {
-        return false;
+/// Removes installers left in the temp folder by earlier updates.
+pub fn remove_old_installers(branding: AppBranding) {
+    if ensure_updates_enabled(branding).is_ok() {
+        remove_staged_installers(&std::env::temp_dir());
     }
-    candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.to_ascii_lowercase().ends_with(expected_suffix))
-        .unwrap_or(false)
+}
+
+fn remove_staged_installers(temp_dir: &Path) {
+    for entry in fs::read_dir(temp_dir).into_iter().flatten().flatten() {
+        let is_update_dir = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(UPDATE_DIR_PREFIX));
+        // `file_type` does not follow links, and `remove_dir` only removes empty folders.
+        if is_update_dir && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_file(entry.path().join("setup.exe"));
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
 }
 
 fn ensure_updates_enabled(branding: AppBranding) -> Result<(), String> {
@@ -423,225 +391,6 @@ fn ensure_updates_enabled(branding: AppBranding) -> Result<(), String> {
     } else {
         Err(format!("Self-update is disabled for {}.", branding.name))
     }
-}
-
-/// Runs early at process startup (before single-instance lock or Tauri init).
-/// Returns `true` if this invocation was `--apply-update` and should exit immediately.
-pub fn handle_update_cli_args(branding: AppBranding, args: impl Iterator<Item = OsString>) -> bool {
-    if ensure_updates_enabled(branding).is_err() {
-        return false;
-    }
-    let args: Vec<OsString> = args.collect();
-    if args.len() >= 4 && args[1] == "--apply-update" {
-        let parent_pid = args[2].to_string_lossy().parse::<u32>().ok();
-        let target = PathBuf::from(&args[3]);
-        apply_update_and_relaunch(parent_pid, &target);
-        return true;
-    }
-
-    if args.len() >= 3 && args[1] == "--cleanup-update" {
-        let staged = PathBuf::from(&args[2]);
-        if let Ok(self_exe) = std::env::current_exe() {
-            if is_valid_same_dir_path(&self_exe, &staged, ".exe.new") {
-                let backup = backup_update_path(&self_exe);
-                thread::spawn(move || {
-                    for _ in 0..15 {
-                        thread::sleep(Duration::from_millis(300));
-                        let s_gone = !staged.exists() || fs::remove_file(&staged).is_ok();
-                        let b_gone = !backup.exists() || fs::remove_file(&backup).is_ok();
-                        if s_gone && b_gone {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    false
-}
-
-fn apply_update_and_relaunch(parent_pid: Option<u32>, target_exe: &Path) {
-    let Ok(self_exe) = std::env::current_exe() else {
-        return;
-    };
-    if !is_valid_same_dir_path(&self_exe, target_exe, ".exe") {
-        return;
-    }
-
-    if let Some(pid) = parent_pid {
-        wait_for_pid_exit(pid, Duration::from_secs(15));
-    }
-
-    let backup = backup_update_path(target_exe);
-    let mut swapped = false;
-
-    for _ in 0..30 {
-        let _ = fs::remove_file(&backup);
-        let moved_old = !target_exe.exists() || fs::rename(target_exe, &backup).is_ok();
-        if moved_old {
-            match fs::copy(&self_exe, target_exe) {
-                Ok(_) => {
-                    swapped = true;
-                    break;
-                }
-                Err(_) => {
-                    if backup.exists() {
-                        let _ = fs::rename(&backup, target_exe);
-                    }
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-
-    if swapped {
-        let _ = Command::new(target_exe)
-            .arg("--cleanup-update")
-            .arg(&self_exe)
-            .spawn();
-    } else if target_exe.exists() {
-        let _ = Command::new(target_exe).spawn();
-    }
-}
-
-#[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn WaitForSingleObject(h_handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
-    }
-
-    unsafe {
-        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-        if !handle.is_null() {
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-            let _ = WaitForSingleObject(handle, ms);
-            let _ = CloseHandle(handle);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {
-    thread::sleep(Duration::from_millis(500));
-}
-
-#[cfg(windows)]
-type ByteSink<'a> = dyn FnMut(&[u8]) -> Result<(), String> + 'a;
-
-#[cfg(windows)]
-fn sha256_with(
-    read: impl FnOnce(&mut ByteSink<'_>) -> Result<(), String>,
-) -> Result<String, String> {
-    type NtStatus = i32;
-    type Handle = *mut std::ffi::c_void;
-
-    #[link(name = "bcrypt")]
-    extern "system" {
-        fn BCryptOpenAlgorithmProvider(
-            ph_algorithm: *mut Handle,
-            psz_alg_id: *const u16,
-            psz_implementation: *const u16,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptCloseAlgorithmProvider(h_algorithm: Handle, dw_flags: u32) -> NtStatus;
-        fn BCryptCreateHash(
-            h_algorithm: Handle,
-            ph_hash: *mut Handle,
-            pb_hash_object: *mut u8,
-            cb_hash_object: u32,
-            pb_secret: *const u8,
-            cb_secret: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptHashData(
-            h_hash: Handle,
-            pb_input: *const u8,
-            cb_input: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptFinishHash(
-            h_hash: Handle,
-            pb_output: *mut u8,
-            cb_output: u32,
-            dw_flags: u32,
-        ) -> NtStatus;
-        fn BCryptDestroyHash(h_hash: Handle) -> NtStatus;
-    }
-
-    let alg_name: Vec<u16> = "SHA256".encode_utf16().chain(std::iter::once(0)).collect();
-    let mut alg: Handle = std::ptr::null_mut();
-    let mut hash: Handle = std::ptr::null_mut();
-    let mut digest = [0u8; 32];
-
-    unsafe {
-        if BCryptOpenAlgorithmProvider(&mut alg, alg_name.as_ptr(), std::ptr::null(), 0) < 0 {
-            return Err("Failed to initialize Windows SHA-256 provider.".to_string());
-        }
-        let status = BCryptCreateHash(
-            alg,
-            &mut hash,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-            0,
-            0,
-        );
-        if status < 0 {
-            let _ = BCryptCloseAlgorithmProvider(alg, 0);
-            return Err("Failed to create SHA-256 hash handle.".to_string());
-        }
-
-        let result = read(&mut |chunk| {
-            if BCryptHashData(hash, chunk.as_ptr(), chunk.len() as u32, 0) < 0 {
-                return Err("Failed to compute SHA-256 digest.".to_string());
-            }
-            Ok(())
-        });
-        let finish_ok = result.is_ok()
-            && BCryptFinishHash(hash, digest.as_mut_ptr(), digest.len() as u32, 0) >= 0;
-
-        let _ = BCryptDestroyHash(hash);
-        let _ = BCryptCloseAlgorithmProvider(alg, 0);
-
-        result?;
-        if !finish_ok {
-            return Err("Failed to compute SHA-256 digest.".to_string());
-        }
-    }
-
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    Ok(hex)
-}
-
-#[cfg(windows)]
-fn fetch_and_hash_executable(url: &Url) -> Result<(Vec<u8>, String), String> {
-    let mut bytes = Vec::new();
-    let hash = sha256_with(|hash_chunk| {
-        fetch_github_chunks(url, MAX_BINARY_BYTES, false, |chunk| {
-            hash_chunk(chunk)?;
-            bytes.extend_from_slice(chunk);
-            Ok(())
-        })
-    })?;
-    Ok((bytes, hash))
-}
-
-#[cfg(not(windows))]
-fn fetch_and_hash_executable(_url: &Url) -> Result<(Vec<u8>, String), String> {
-    Err("In-app updates are only supported on Windows.".to_string())
 }
 
 fn fetch_github_bytes(url: &Url, max_bytes: usize, is_json_api: bool) -> Result<Vec<u8>, String> {
@@ -746,7 +495,7 @@ fn fetch_github_chunks(
                     break;
                 }
                 if avail as usize > max_bytes - total {
-                    return Err("Download exceeded maximum allowed size.".to_string());
+                    return Err(OVERSIZED.to_string());
                 }
                 let to_read = (avail as usize).min(chunk.len());
                 let mut read: u32 = 0;
@@ -789,18 +538,19 @@ mod tests {
             check_latest_release(ARKESIA_BRANDING).unwrap_err(),
             disabled
         );
-        let info =
-            parse_latest_release_json("1.0.0", br#"{"tag_name":"v1.0.0"}"#, true, "").unwrap();
+        let info = parse_latest_release_json("1.0.0", br#"{"tag_name":"v1.0.0"}"#, "").unwrap();
         assert_eq!(
             download_and_verify_update(ARKESIA_BRANDING, &info).unwrap_err(),
             disabled
         );
+        let staged = StagedInstaller {
+            path: PathBuf::from("unused"),
+            _lock: File::open(std::env::current_exe().unwrap()).unwrap(),
+        };
         assert_eq!(
-            spawn_staged_updater(ARKESIA_BRANDING, Path::new("unused")).unwrap_err(),
+            launch_installer(ARKESIA_BRANDING, &staged).unwrap_err(),
             disabled
         );
-        let args = std::iter::from_fn(|| panic!("Disabled updater must ignore CLI arguments"));
-        assert!(!handle_update_cli_args(ARKESIA_BRANDING, args));
         assert!(ensure_updates_enabled(LOA_DOCK_BRANDING).is_ok());
     }
 
@@ -839,119 +589,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parse_sha256sums_matches_binary_and_rejects_malformed_hashes() {
-        let valid_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let body = format!(
-            "# comment\n\
-             Checksums\n\
-             {valid_hash}\n\
-             deadbeef  wrong.exe\n\
-             {valid_hash}  LOA Dock.exe\n"
-        );
-        assert_eq!(
-            parse_sha256sums(&body, &["LOA.Dock.exe", "LOA Dock.exe"]),
-            Some(valid_hash.to_string())
-        );
-        assert_eq!(
-            parse_sha256sums("notahash  LOA Dock.exe\n", &["LOA Dock.exe"]),
-            None
-        );
-    }
-
-    #[test]
-    fn qa_parse_sha256sums_rejects_truncated_overlong_nonhex_and_spoofed_names() {
-        let valid_upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
-        let valid_lower = valid_upper.to_ascii_lowercase();
-        let short_63 = &valid_lower[..63];
-        let long_65 = format!("{valid_lower}a");
-        let non_hex = format!("g{}", &valid_lower[1..]);
-
-        let body = format!(
-            "\r\n\
-             HeaderWithoutSpaces\r\n\
-             {short_63}  LOA Dock.exe\r\n\
-             {long_65}  LOA Dock.exe\r\n\
-             {non_hex}  LOA Dock.exe\r\n\
-             {valid_lower}  LOA Dock.exe.sig\r\n\
-             {valid_lower}  evil-LOA Dock.exe\r\n\
-             {valid_upper} *LOA Dock.exe\r\n"
-        );
-        assert_eq!(
-            parse_sha256sums(&body, &["LOA.Dock.exe", "LOA Dock.exe"]),
-            Some(valid_lower)
-        );
-        assert_eq!(parse_sha256sums("", &["LOA Dock.exe"]), None);
-        assert_eq!(
-            parse_sha256sums("onlyoneword\nanother", &["LOA Dock.exe"]),
-            None
-        );
-    }
-
-    #[test]
-    fn multi_entry_sha256sums_selects_only_the_portable_exe() {
-        let exe = "a".repeat(64);
-        let msi = "b".repeat(64);
-        let exe_line = format!("{exe}  loa-dock.exe\n");
-        let msi_line = format!("{msi}  loa-dock.msi\n");
-        for body in [
-            format!("{exe_line}{msi_line}"),
-            format!("{msi_line}{exe_line}"),
-        ] {
-            assert_eq!(
-                parse_sha256sums(&body, EXPECTED_ASSET_NAMES),
-                Some(exe.clone())
-            );
-        }
-        // Without a valid loa-dock.exe entry the update must stop, not use the MSI hash.
-        for body in [
-            msi_line.clone(),
-            format!("{msi_line}{}  loa-dock.exe\n", &exe[..63]),
-            format!("{msi_line}{exe}  loa-dock.exe.msi\n"),
-        ] {
-            assert_eq!(parse_sha256sums(&body, EXPECTED_ASSET_NAMES), None);
-        }
-    }
-
-    #[test]
-    fn release_with_msi_listed_first_updates_from_the_portable_exe() {
-        let asset = |name: &str| {
-            serde_json::json!({
-                "name": name,
-                "browser_download_url":
-                    format!("https://github.com/Heaugs/loa-dock/releases/download/v1.2.0/{name}")
-            })
-        };
-        let mut release = serde_json::json!({
-            "tag_name": "v1.2.0",
-            "assets": [
-                asset("loa-dock.msi"),
-                asset("loa-dock.exe"),
-                asset(CHECKSUM_ASSET_NAME),
-                asset(SIGNATURE_ASSET_NAME)
-            ]
-        });
-        let parse = |release: &serde_json::Value| {
-            parse_latest_release_json(
-                "1.1.0",
-                &serde_json::to_vec(release).unwrap(),
-                true,
-                RELEASE_SIGNING_PUBLIC_KEY_HEX,
-            )
-            .unwrap()
-        };
-
-        let info = parse(&release);
-        assert!(info.can_self_update);
-        assert_eq!(info.asset_name.as_deref(), Some("loa-dock.exe"));
-        assert!(info.download_url.unwrap().ends_with("/loa-dock.exe"));
-
-        release["assets"].as_array_mut().unwrap().remove(1);
-        let msi_only = parse(&release);
-        assert!(!msi_only.can_self_update);
-        assert_eq!(msi_only.download_url, None);
-    }
-
     fn ephemeral_node_keys() -> (String, String, String) {
         let output = Command::new("node")
             .args([
@@ -977,31 +614,45 @@ mod tests {
         (hex, other, pem)
     }
 
-    #[test]
-    fn node_cli_signature_verifies_in_rust_over_exact_checksum_bytes() {
-        let (hex, wrong_hex, pem) = ephemeral_node_keys();
-        let key = release_signing_key(&hex).unwrap();
-        let wrong_key = release_signing_key(&wrong_hex).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "loa-dock-sign-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let checksums = dir.join(CHECKSUM_ASSET_NAME);
-        let signature = dir.join(SIGNATURE_ASSET_NAME);
-        let raw = b"# caf\xc3\xa9\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  loa-dock.exe\r\n";
-        fs::write(&checksums, raw).unwrap();
-        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ed25519-release.mjs");
-        let signed = Command::new("node")
-            .arg(&cli)
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "loa-dock-test-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn release_cli() -> Command {
+        let mut command = Command::new("node");
+        command
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ed25519-release.mjs"))
+            .env_remove("LOA_DOCK_SIGNING_KEY");
+        command
+    }
+
+    fn node_sign(dir: &TestDir, pem: &str, bytes: &[u8]) -> String {
+        let (input, output) = (dir.0.join("in.exe"), dir.0.join("in.exe.sig"));
+        fs::write(&input, bytes).unwrap();
+        let signed = release_cli()
             .args(["sign", "--in"])
-            .arg(&checksums)
+            .arg(&input)
             .arg("--out")
-            .arg(&signature)
+            .arg(&output)
             .env("LOA_DOCK_SIGNING_KEY", pem)
             .output()
             .unwrap();
@@ -1010,49 +661,122 @@ mod tests {
             "Node sign failed: {:?}",
             signed.stderr
         );
+        fs::read_to_string(output).unwrap()
+    }
+
+    #[test]
+    fn node_cli_signature_verifies_in_rust_over_exact_installer_bytes() {
+        let (hex, wrong_hex, pem) = ephemeral_node_keys();
+        let key = release_signing_key(&hex).unwrap();
+        let wrong_key = release_signing_key(&wrong_hex).unwrap();
+        let dir = TestDir::new("sign");
+        // Every byte value, so a text conversion on either side would break the signature.
+        let raw: Vec<u8> = b"MZ"
+            .iter()
+            .copied()
+            .chain((0..=255).cycle().take(4096))
+            .collect();
+        let sig_hex = node_sign(&dir, &pem, &raw);
+
         let node_verify = |public_key: &str| {
-            Command::new("node")
-                .arg(&cli)
+            release_cli()
                 .args(["verify", "--in"])
-                .arg(&checksums)
+                .arg(dir.0.join("in.exe"))
                 .arg("--sig")
-                .arg(&signature)
+                .arg(dir.0.join("in.exe.sig"))
                 .args(["--pubkey", public_key])
-                .env_remove("LOA_DOCK_SIGNING_KEY")
                 .output()
                 .unwrap()
         };
         assert!(node_verify(&hex).status.success());
         assert!(!node_verify(&wrong_hex).status.success());
-        let sig_hex = fs::read_to_string(&signature).unwrap();
-        fs::remove_file(checksums).unwrap();
-        fs::remove_file(signature).unwrap();
-        fs::remove_dir(dir).unwrap();
 
         assert_eq!(sig_hex.len(), 128);
         assert!(sig_hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        assert!(verify_checksum_signature(&key, raw, sig_hex.as_bytes()).is_ok());
+        assert!(verify_installer_signature(&key, &raw, sig_hex.as_bytes()).is_ok());
         let padded = format!(" \t{}\r\n", sig_hex.to_ascii_uppercase());
-        assert!(verify_checksum_signature(&key, raw, padded.as_bytes()).is_ok());
+        assert!(verify_installer_signature(&key, &raw, padded.as_bytes()).is_ok());
 
-        let mut tampered = *raw;
-        tampered[9] = b'1';
-        assert!(
-            verify_checksum_signature(&key, &tampered, sig_hex.as_bytes())
-                .unwrap_err()
-                .contains("does not verify")
-        );
-        let lf_only = std::str::from_utf8(raw).unwrap().replace("\r\n", "\n");
-        assert!(verify_checksum_signature(&key, lf_only.as_bytes(), sig_hex.as_bytes()).is_err());
-        assert!(verify_checksum_signature(&wrong_key, raw, sig_hex.as_bytes()).is_err());
-        for bad in [&sig_hex.as_bytes()[..127], &[b'g'; 128], &[0xff]] {
-            assert!(verify_checksum_signature(&key, raw, bad)
+        assert!(verify_installer_signature(&wrong_key, &raw, sig_hex.as_bytes()).is_err());
+        for bad in [&b""[..], &sig_hex.as_bytes()[..127], &[b'g'; 128], &[0xff]] {
+            assert!(verify_installer_signature(&key, &raw, bad)
                 .unwrap_err()
                 .contains("128-digit hex"));
         }
-        println!("Node sign and verify and Rust verify_strict accepted {} exact UTF-8 bytes with CRLF; Rust rejected tampering and LF conversion, and both rejected the wrong key.", raw.len());
+    }
+
+    #[test]
+    fn staging_rejects_tampered_installers_before_writing_anything() {
+        let (hex, _, pem) = ephemeral_node_keys();
+        let key = release_signing_key(&hex).unwrap();
+        let dir = TestDir::new("tamper");
+        let temp = TestDir::new("tamper-temp");
+        let mut raw = vec![7; 4096];
+        raw[..2].copy_from_slice(b"MZ");
+        let signature = node_sign(&dir, &pem, &raw);
+
+        let mut flipped = raw.clone();
+        flipped[4000] ^= 1;
+        let mut appended = raw.clone();
+        appended.push(0);
+        for tampered in [&flipped[..], &appended, &raw[..4095]] {
+            assert!(
+                stage_installer(&key, tampered, signature.as_bytes(), &temp.0)
+                    .unwrap_err()
+                    .contains("does not verify")
+            );
+        }
+        // A valid signature is not enough if the file is not an executable.
+        let text = vec![b'a'; 4096];
+        let text_signature = node_sign(&dir, &pem, &text);
+        assert!(
+            stage_installer(&key, &text, text_signature.as_bytes(), &temp.0)
+                .unwrap_err()
+                .contains("not a valid Windows executable")
+        );
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+
+        let staged = stage_installer(&key, &raw, signature.as_bytes(), &temp.0).unwrap();
+        assert_eq!(fs::read(&staged.path).unwrap(), raw);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_installer_is_locked_but_runs_and_is_cleaned_up() {
+        let (hex, _, pem) = ephemeral_node_keys();
+        let key = release_signing_key(&hex).unwrap();
+        let dir = TestDir::new("run");
+        let temp = TestDir::new("run-temp");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let exe = fs::read(system.join("where.exe")).unwrap();
+        let signature = node_sign(&dir, &pem, &exe);
+        let staged = stage_installer(&key, &exe, signature.as_bytes(), &temp.0).unwrap();
+
+        assert!(OpenOptions::new().write(true).open(&staged.path).is_err());
+        assert!(fs::remove_file(&staged.path).is_err());
+        assert!(fs::rename(staged.path.parent().unwrap(), temp.0.join("moved")).is_err());
+        assert!(
+            write_and_lock(&staged.path, &exe).is_err(),
+            "exclusive create"
+        );
+        assert!(Command::new(&staged.path).arg("/?").output().is_ok());
+
+        // Unrelated folders and unexpected files stay.
+        let other = temp.0.join("other");
+        let extra = temp.0.join(format!("{UPDATE_DIR_PREFIX}extra"));
+        for path in [&other, &extra] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("keep.txt"), "").unwrap();
+        }
+        let staged_dir = staged.path.parent().unwrap().to_path_buf();
+        remove_staged_installers(&temp.0);
+        assert!(staged_dir.exists(), "still locked");
+        drop(staged);
+        remove_staged_installers(&temp.0);
+        assert!(!staged_dir.exists());
+        assert!(other.join("keep.txt").exists() && extra.join("keep.txt").exists());
     }
 
     #[test]
@@ -1072,93 +796,128 @@ mod tests {
         }
     }
 
+    fn asset(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "size": 128,
+            "browser_download_url":
+                format!("https://github.com/Heaugs/loa-dock/releases/download/v1.2.0/{name}")
+        })
+    }
+
+    fn check(assets: Vec<serde_json::Value>, current: &str, key: &str) -> UpdateCheckResult {
+        let release = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/Heaugs/loa-dock/releases/tag/v1.2.0",
+            "assets": assets
+        });
+        parse_latest_release_json(current, &serde_json::to_vec(&release).unwrap(), key).unwrap()
+    }
+
+    const SETUP: &str = "LOA-Dock_1.2.0_x64-setup.exe";
+    const SETUP_SIG: &str = "LOA-Dock_1.2.0_x64-setup.exe.sig";
+    const KEY: &str = RELEASE_SIGNING_PUBLIC_KEY_HEX;
+
     #[test]
-    fn parse_latest_release_json_detects_update_and_fallback_conditions() {
-        let (public_key, _, _) = ephemeral_node_keys();
-        let mut release: serde_json::Value = serde_json::from_str(r#"{
-            "tag_name": "v1.0.1",
-            "html_url": "https://github.com/Heaugs/loa-dock/releases/tag/v1.0.1",
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {
-                    "name": "LOA.Dock.exe",
-                    "browser_download_url": "https://github.com/Heaugs/loa-dock/releases/download/v1.0.1/LOA.Dock.exe"
-                },
-                {
-                    "name": "SHA256SUMS.txt",
-                    "browser_download_url": "https://github.com/Heaugs/loa-dock/releases/download/v1.0.1/SHA256SUMS.txt"
-                },
-                {
-                    "name": "SHA256SUMS.txt.sig",
-                    "browser_download_url": "https://github.com/Heaugs/loa-dock/releases/download/v1.0.1/SHA256SUMS.txt.sig"
-                }
-            ]
-        }"#).unwrap();
-        let parse = |release: &serde_json::Value, version, writable, key| {
-            parse_latest_release_json(
-                version,
-                &serde_json::to_vec(release).unwrap(),
-                writable,
-                key,
-            )
-            .unwrap()
-        };
+    fn release_with_installer_and_signature_can_self_update() {
+        let ok = check(vec![asset(SETUP_SIG), asset(SETUP)], "1.1.1", KEY);
+        assert!(ok.update_available && ok.can_self_update);
+        assert_eq!(ok.latest_version, "1.2.0");
+        assert_eq!(ok.asset_name.as_deref(), Some(SETUP));
+        assert!(ok.download_url.unwrap().ends_with("_x64-setup.exe"));
+        assert!(ok.signature_url.unwrap().ends_with("_x64-setup.exe.sig"));
 
-        let ok = parse(&release, "1.0.0", true, &public_key);
-        assert!(ok.update_available);
+        let dotted = SETUP.replace("LOA-Dock", "LOA.Dock");
+        let ok = check(
+            vec![asset(&dotted), asset(&format!("{dotted}.sig"))],
+            "1.1.1",
+            KEY,
+        );
         assert!(ok.can_self_update);
-        assert_eq!(ok.latest_version, "1.0.1");
 
-        let readonly = parse(&release, "1.0.0", false, &public_key);
-        assert!(readonly.update_available);
-        assert!(!readonly.can_self_update);
-        assert!(readonly.fallback_reason.is_some());
+        let current = check(vec![asset(SETUP), asset(SETUP_SIG)], "1.2.0", KEY);
+        assert!(!current.update_available && !current.can_self_update);
 
-        let up_to_date = parse(&release, "1.0.1", true, &public_key);
-        assert!(!up_to_date.update_available);
-        assert!(!up_to_date.can_self_update);
-
-        let no_key = parse(&release, "1.0.0", true, "");
+        let no_key = check(vec![asset(SETUP), asset(SETUP_SIG)], "1.1.1", "");
         assert!(!no_key.can_self_update);
         assert!(no_key
             .fallback_reason
             .unwrap()
             .contains("no release signing public key"));
-
-        for url in ["http://github.com/sig", "https://example.com/sig"] {
-            release["assets"][2]["browser_download_url"] = url.into();
-            let untrusted = parse(&release, "1.0.0", true, &public_key);
-            assert!(!untrusted.can_self_update);
-            assert_eq!(
-                untrusted.fallback_reason.as_deref(),
-                Some(MISSING_SIGNATURE)
-            );
-        }
-        release["assets"].as_array_mut().unwrap().pop();
-        let unsigned = parse(&release, "1.0.0", true, &public_key);
-        assert!(!unsigned.can_self_update);
-        assert_eq!(unsigned.fallback_reason.as_deref(), Some(MISSING_SIGNATURE));
-        assert_eq!(
-            download_and_verify_update(crate::LOA_DOCK_BRANDING, &unsigned).unwrap_err(),
-            MISSING_SIGNATURE
-        );
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_bcrypt_sha256_matches_nist_vectors() {
+    fn missing_duplicate_spoofed_or_oversized_assets_block_self_update() {
+        let blocked = |assets: Vec<serde_json::Value>, reason: &str| {
+            let info = check(assets, "1.1.1", KEY);
+            assert!(info.update_available && !info.can_self_update);
+            assert_eq!(info.fallback_reason.as_deref(), Some(reason));
+            info
+        };
+        let dotted = SETUP.replace("LOA-Dock", "LOA.Dock");
+
+        // Neither download starts without both files, even if the caller ignores the flag.
+        let info = blocked(vec![], MISSING_INSTALLER);
         assert_eq!(
-            sha256_with(|_| Ok(())).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            download_and_verify_update(crate::LOA_DOCK_BRANDING, &info).unwrap_err(),
+            MISSING_INSTALLER
         );
+        let info = blocked(vec![asset(SETUP)], MISSING_SIGNATURE);
         assert_eq!(
-            sha256_with(|consume| {
-                consume(b"a")?;
-                consume(b"bc")
-            })
-            .unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            download_and_verify_update(crate::LOA_DOCK_BRANDING, &info).unwrap_err(),
+            MISSING_SIGNATURE
         );
+        blocked(vec![asset(SETUP_SIG)], MISSING_INSTALLER);
+
+        for duplicate in [SETUP, &SETUP.to_uppercase(), &dotted] {
+            blocked(
+                vec![asset(SETUP), asset(SETUP_SIG), asset(duplicate)],
+                MISSING_INSTALLER,
+            );
+        }
+        blocked(
+            vec![asset(SETUP), asset(SETUP_SIG), asset(SETUP_SIG)],
+            MISSING_SIGNATURE,
+        );
+
+        for spoofed in [
+            "loa-dock.exe",
+            "LOA-Dock_1.1.9_x64-setup.exe",
+            "LOA-Dock_1.2.0_arm64-setup.exe",
+            "evil-LOA-Dock_1.2.0_x64-setup.exe",
+            "LOA-Dock_1.2.0_x64-setup.exe.exe",
+        ] {
+            blocked(
+                vec![asset(spoofed), asset(&format!("{spoofed}.sig"))],
+                MISSING_INSTALLER,
+            );
+        }
+        for spoofed in [
+            "SHA256SUMS.txt.sig",
+            "LOA-Dock_1.1.9_x64-setup.exe.sig",
+            &format!("{dotted}.sig"),
+        ] {
+            blocked(vec![asset(SETUP), asset(spoofed)], MISSING_SIGNATURE);
+        }
+
+        for url in ["http://github.com/file", "https://example.com/file"] {
+            let mut untrusted = asset(SETUP);
+            untrusted["browser_download_url"] = url.into();
+            blocked(vec![untrusted, asset(SETUP_SIG)], MISSING_INSTALLER);
+            let mut untrusted = asset(SETUP_SIG);
+            untrusted["browser_download_url"] = url.into();
+            blocked(vec![asset(SETUP), untrusted], MISSING_SIGNATURE);
+        }
+
+        for (index, limit) in [MAX_INSTALLER_BYTES, MAX_SIGNATURE_BYTES]
+            .into_iter()
+            .enumerate()
+        {
+            let mut assets = vec![asset(SETUP), asset(SETUP_SIG)];
+            assets[index]["size"] = limit.into();
+            assert!(check(assets.clone(), "1.1.1", KEY).can_self_update);
+            assets[index]["size"] = (limit + 1).into();
+            blocked(assets, OVERSIZED);
+        }
     }
 }

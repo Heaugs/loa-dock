@@ -8,27 +8,21 @@ Instead of keeping a pile of browser tabs open in the background while playing, 
 
 ## Download
 
-Get LOA Dock from the [latest release](https://github.com/Heaugs/loa-dock/releases/latest). Both options run without administrator rights, use the same settings and update themselves from inside the app.
+Download `LOA-Dock_<version>_x64-setup.exe` from the [latest release](https://github.com/Heaugs/loa-dock/releases/latest) and run it. It installs LOA Dock for your Windows user in `%LOCALAPPDATA%\LOA Dock\`, without administrator rights, and adds a Start Menu shortcut. If Microsoft Edge WebView2 is missing, the installer downloads it.
 
-| File | Choose it if you want |
-|---|---|
-| `loa-dock.msi` | An installer for your Windows user only: installs to `%LOCALAPPDATA%\LOA Dock\`, adds a Start Menu shortcut and an entry in **Installed apps**, and downloads Microsoft Edge WebView2 if it is missing. |
-| `loa-dock.exe` | A portable app: put it in any folder you can write to and run it. |
+LOA Dock updates itself: click the version button in the titlebar when a new version is available.
 
-After an in-app update, **Installed apps** keeps showing the version the installer added. The titlebar shows the version that is running.
+**Coming from the portable v1.1.0?** Close LOA Dock, run the installer once, then delete the old `loa-dock.exe`. Your websites and settings are kept. If you use **Start with Windows**, turn it on again in the installed app.
 
 ### Verify your download
 
-`SHA256SUMS.txt` lists the SHA-256 hash of both files. In the folder with your download, run:
+The installer has no Windows code-signing certificate, so SmartScreen may show "Windows protected your PC" and Microsoft Defender may report a false positive. The `.sig` file next to it is its Ed25519 signature, which the in-app updater checks before it installs anything. To check it yourself, download both files into a copy of this repository and run this with [Node.js](https://nodejs.org/) (replace `<version>`):
 
 ```powershell
-Get-FileHash .\loa-dock.msi, .\loa-dock.exe -Algorithm SHA256 -ErrorAction SilentlyContinue
-Get-Content .\SHA256SUMS.txt
+node scripts/ed25519-release.mjs verify --in LOA-Dock_<version>_x64-setup.exe --sig LOA-Dock_<version>_x64-setup.exe.sig --pubkey f8b0f800ade2daece35220d03733f28fabf5e4771fb68c3ce44cda5bfb8888dd
 ```
 
-The hashes must match (upper or lower case does not matter). `SHA256SUMS.txt.sig` is the Ed25519 signature of that list, which the in-app updater checks before it installs anything.
-
-The files have no Windows code-signing certificate, so SmartScreen may show "Windows protected your PC" and Microsoft Defender may report a false positive. Check the hash first. If it matches, you can choose **More info → Run anyway**, and report a false positive to [Microsoft](https://www.microsoft.com/wdsi/filesubmission). If it does not match, delete the file and download it again from the release page.
+No output means the signature is valid, and you can choose **More info → Run anyway**. You can report a false positive to [Microsoft](https://www.microsoft.com/wdsi/filesubmission). If the check fails, delete the file and download it again from the release page.
 
 ## Default Sites
 
@@ -89,8 +83,8 @@ pnpm --dir ui build
 cargo build --manifest-path src-tauri\Cargo.toml --release --bin loa-dock
 ```
 
-To package that build as the per-user installer, install the Tauri CLI (`cargo install tauri-cli --version 2.12.6 --locked`) and run this from `src-tauri`. The first run downloads the WiX toolset.
+To package that build as the installer, install the Tauri CLI (`cargo install tauri-cli --version 2.12.6 --locked`) and run this from `src-tauri`. The first run downloads NSIS.
 
 ```powershell
-cargo tauri bundle --no-sign --no-binary-patching --bundles msi --config tauri.loadock.conf.json
+cargo tauri bundle --no-sign --no-binary-patching --bundles nsis --config tauri.loadock.conf.json
 ```

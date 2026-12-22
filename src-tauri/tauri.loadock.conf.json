@@ -20,7 +20,7 @@
   "bundle": {
     "active": true,
     "targets": [
-      "msi"
+      "nsis"
     ],
     "icon": [
       "icons/icon.ico"
@@ -35,6 +35,15 @@
         "silent": true
       },
       "allowDowngrades": false,
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "languages": [
+          "English",
+          "PortugueseBR"
+        ],
+        "displayLanguageSelector": false
+      },
       "wix": {
         "upgradeCode": "43943ba8-43f1-4c00-985f-09d7ba530425",
         "template": "windows/loa-dock.wxs"

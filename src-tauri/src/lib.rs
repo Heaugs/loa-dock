@@ -45,8 +45,8 @@ use crate::{
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
     updater::{
-        check_latest_release, download_and_verify_update, handle_update_cli_args,
-        spawn_staged_updater, InstallUpdateResult, UpdateCheckResult, APP_VERSION,
+        check_latest_release, download_and_verify_update, launch_installer,
+        remove_old_installers, InstallUpdateResult, UpdateCheckResult, APP_VERSION,
         RELEASES_PAGE_URL,
     },
 };
@@ -2830,15 +2830,15 @@ async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdate
         info.current_version, info.latest_version
     ));
     let info_for_dl = info.clone();
-    let staged_path = tauri::async_runtime::spawn_blocking(move || {
+    let staged = tauri::async_runtime::spawn_blocking(move || {
         download_and_verify_update(branding, &info_for_dl)
     })
     .await
     .map_err(|_| "Update download task failed.".to_string())??;
 
-    spawn_staged_updater(branding, &staged_path)?;
+    launch_installer(branding, &staged)?;
     log_info(format!(
-        "Verified Ed25519 signature and SHA-256, then launched staged updater for v{}; exiting to swap binary",
+        "Verified the Ed25519 signature and launched the v{} installer; exiting so it can replace the app",
         info.latest_version
     ));
 
@@ -3616,10 +3616,6 @@ pub fn run() {
 }
 
 pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::Wry>) {
-    if handle_update_cli_args(branding, std::env::args_os()) {
-        return;
-    }
-
     let Some(instance_guard) = acquire_single_instance(branding.mutex_name, branding.name) else {
         return;
     };
@@ -3836,6 +3832,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 let update_check_handle = app.handle().clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_secs(8));
+                    remove_old_installers(branding);
                     if let Ok(info) = check_latest_release(branding) {
                         if info.update_available {
                             log_info(format!(
