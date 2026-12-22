@@ -59,7 +59,7 @@
         title="Close"
         aria-label="Close"
         disabled={session.busy}
-        onclick={close}
+        onclick={() => close()}
       >
         <XIcon />
       </Button>
@@ -87,7 +87,7 @@
   {/if}
 
   <Sheet.Footer class="mt-3 flex-row justify-end border-t">
-    <Button variant="outline" disabled={session.busy} onclick={close}>Cancel</Button>
+    <Button variant="outline" disabled={session.busy} onclick={() => close()}>Cancel</Button>
     <Button type="submit" disabled={session.busy || saveDisabled}>{saveLabel}</Button>
   </Sheet.Footer>
 </form>
