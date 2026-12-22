@@ -29,7 +29,6 @@ export interface RailState {
   canGoBack: boolean;
   canGoForward: boolean;
   tabs: Tab[];
-  power: { awake: number; sleeping: number };
   accentColor: string;
 }
 

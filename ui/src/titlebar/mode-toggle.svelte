@@ -1,20 +1,14 @@
 <script lang="ts">
-  import { setMode, userPrefersMode } from "mode-watcher";
-  import MonitorIcon from "@lucide/svelte/icons/monitor";
+  import { mode, toggleMode } from "mode-watcher";
   import MoonIcon from "@lucide/svelte/icons/moon";
   import SunIcon from "@lucide/svelte/icons/sun";
   import { Button } from "$lib/components/ui/button/index.js";
   import { cn } from "$lib/utils.js";
 
-  const modes = [
-    { value: "light", label: "Light", Icon: SunIcon },
-    { value: "dark", label: "Dark", Icon: MoonIcon },
-    { value: "system", label: "System", Icon: MonitorIcon },
-  ] as const;
-
-  const index = $derived(modes.findIndex((mode) => mode.value === userPrefersMode.current));
-  const next = $derived(modes[(index + 1) % modes.length]);
-  const hint = $derived(`Theme: ${modes[index]?.label}. Switch to ${next.label}`);
+  // `mode` is the visible theme, so one click also flips correctly from the System setting.
+  const dark = $derived(mode.current !== "light");
+  const hint = $derived(`Switch to ${dark ? "light" : "dark"} theme`);
+  const icon = "absolute size-3.5 transition-[transform,opacity] duration-200 ease-out";
 </script>
 
 <Button
@@ -23,14 +17,8 @@
   class="text-muted-foreground relative overflow-hidden"
   title={hint}
   aria-label={hint}
-  onclick={() => setMode(next.value)}
+  onclick={() => toggleMode()}
 >
-  {#each modes as { value, Icon }, i (value)}
-    <Icon
-      class={cn(
-        "absolute size-3.5 transition-[transform,opacity] duration-200 ease-out",
-        i !== index && "scale-50 rotate-90 opacity-0",
-      )}
-    />
-  {/each}
+  <SunIcon class={cn(icon, dark && "scale-50 rotate-90 opacity-0")} />
+  <MoonIcon class={cn(icon, !dark && "scale-50 rotate-90 opacity-0")} />
 </Button>

@@ -167,7 +167,7 @@
 </script>
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
-<Toaster position="bottom-left" />
+<Toaster position="bottom-right" />
 
 <!-- Same snapshot twice: fading only the blurred copy dissolves to and from the real page. -->
 {#if backdropUrl && backdropReady}
@@ -192,7 +192,8 @@
 <Sheet.Root {open} onOpenChangeComplete={(isOpen) => !isOpen && finishClose()}>
   {#if view}
     <Sheet.Content
-      class="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-[600px]"
+      side="left"
+      class="gap-0 data-[side=left]:w-full data-[side=left]:sm:max-w-[600px]"
       showCloseButton={false}
       preventScroll={false}
       onOpenAutoFocus={(event) => event.preventDefault()}

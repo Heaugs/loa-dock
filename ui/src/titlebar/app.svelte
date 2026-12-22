@@ -8,7 +8,6 @@
   import CopyIcon from "@lucide/svelte/icons/copy";
   import MaximizeIcon from "@lucide/svelte/icons/square";
   import MinusIcon from "@lucide/svelte/icons/minus";
-  import MoonStarIcon from "@lucide/svelte/icons/moon-star";
   import PinIcon from "@lucide/svelte/icons/pin";
   import XIcon from "@lucide/svelte/icons/x";
   import AppIcon from "$lib/app-icon.svelte";
@@ -21,8 +20,6 @@
   import ModeToggle from "./mode-toggle.svelte";
   import { UpdateController } from "./update.svelte";
 
-  const SLEEP_HINT = "Click to sleep all inactive tabs";
-
   let appName = $state("");
   let rail = $state.raw<RailState | null>(null);
   let focused = $state(true);
@@ -30,12 +27,10 @@
   let pinned = $state(false);
   let feedback = $state("");
   let copyLabel = $state("Copy URL");
-  let power = $state<{ message: string; warning: boolean } | null>(null);
-  let powerHint = $state(SLEEP_HINT);
+  let warning = $state("");
   const update = new UpdateController((message) => (feedback = message));
-  let sleeping = false;
   let copyTimer: ReturnType<typeof setTimeout>;
-  let powerTimer: ReturnType<typeof setTimeout>;
+  let warningTimer: ReturnType<typeof setTimeout>;
 
   const tab = $derived(rail?.tabs.find((tab) => tab.id === rail?.activeId));
   const tabId = $derived(tab?.id);
@@ -65,31 +60,10 @@
     action(event.detail === 2 ? "toggle-maximize" : "drag");
   }
 
-  async function refreshWorkingSet() {
-    const mb = await invoke<number | null>("get_working_set_mb").catch(() => null);
-    powerHint = mb === null ? SLEEP_HINT : `Working set: ${mb} MB — ${SLEEP_HINT}`;
-  }
-
-  function showPower(message: string, duration: number, warning = false) {
-    clearTimeout(powerTimer);
-    power = { message, warning };
-    feedback = message;
-    powerTimer = setTimeout(() => (power = null), duration);
-  }
-
-  async function sleepInactiveTabs() {
-    if (sleeping) return;
-    sleeping = true;
-    const count = await invoke<number | null>("sleep_all_inactive_tabs").catch(() => null);
-    sleeping = false;
-    showPower(
-      count === null
-        ? "Could not sleep tabs"
-        : count === 0
-          ? "No inactive tabs to sleep"
-          : `Put ${count} ${count === 1 ? "tab" : "tabs"} to sleep`,
-      1600,
-    );
+  function showWarning(message: string) {
+    clearTimeout(warningTimer);
+    warning = feedback = message;
+    warningTimer = setTimeout(() => (warning = ""), 9000);
   }
 
   async function copyUrl() {
@@ -120,7 +94,7 @@
         pinned = payload === true;
       }),
       listen<string>("settings-warning", ({ payload }) => {
-        if (typeof payload === "string") showPower(`Settings saved. ${payload}`, 9000, true);
+        if (typeof payload === "string") showWarning(`Settings saved. ${payload}`);
       }),
       update.start(),
     ]);
@@ -174,31 +148,11 @@
     {/if}
   </div>
 
-  {#if update.version && !power?.warning}
+  {#if warning}
+    <span class="text-warning mx-3 max-w-[55%] truncate" title={warning}>{warning}</span>
+  {:else if update.version}
     <GitHubButton {update} />
   {/if}
-  <Button
-    variant="ghost"
-    size="xs"
-    class={cn(
-      "text-muted-foreground mx-1.5 h-5.5 min-w-0 shrink rounded-full tabular-nums",
-      power?.warning && "text-warning max-w-[55%]",
-    )}
-    title={power?.warning ? power.message : powerHint}
-    disabled={!rail}
-    onpointerenter={refreshWorkingSet}
-    onfocus={refreshWorkingSet}
-    onclick={sleepInactiveTabs}
-  >
-    {#if !power}<MoonStarIcon data-icon="inline-start" />{/if}
-    <span class="truncate">
-      <!-- Near the 480px minimum width only the numbers fit. -->
-      {#if power}{power.message}{:else if rail}{rail.power.awake}<span class="max-[560px]:sr-only"
-          >{" "}awake</span
-        >{" · "}{rail.power.sleeping}<span class="max-[560px]:sr-only">{" "}sleeping</span
-        >{:else}—{/if}
-    </span>
-  </Button>
   <span class="sr-only" role="status">{feedback}</span>
 
   <Separator orientation="vertical" class="my-2" />
