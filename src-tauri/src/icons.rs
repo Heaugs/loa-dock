@@ -378,7 +378,6 @@ pub fn sweep_orphan_icons(config_dir: &Path, apps: &[AppConfigEntry]) {
     }
 }
 
-#[cfg(any(windows, test))]
 fn favicon_user_agent() -> String {
     format!("LOA-Dock/{}", crate::updater::APP_VERSION)
 }
@@ -455,9 +454,20 @@ fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, 
     }
 }
 
-#[cfg(not(windows))]
-fn http_get_single(_url: &Url, _max_bytes: usize) -> Result<(u32, Option<String>, Vec<u8>), String> {
-    Err("Direct favicon fetch is only implemented on Windows.".to_string())
+#[cfg(target_os = "linux")]
+fn http_get_single(url: &Url, max_bytes: usize) -> Result<(u32, Option<String>, Vec<u8>), String> {
+    use std::io::Read;
+
+    let mut response = crate::platform::http::Response::get(url, &favicon_user_agent(), &[], 5)
+        .map_err(|_| "Failed to send HTTP request.".to_string())?;
+    let status = response.status();
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Ok((status, response.location(), Vec::new()));
+    }
+    let mut body = Vec::new();
+    // Like on Windows, a cut connection keeps what arrived; the image check decides.
+    let _ = response.by_ref().take(max_bytes as u64).read_to_end(&mut body);
+    Ok((status, None, body))
 }
 
 type HttpResponse = (u32, Option<String>, Vec<u8>);
@@ -531,7 +541,12 @@ pub fn icon_ref_to_preview_url(icon_ref: &str) -> Option<String> {
         Some(icon_ref.to_string())
     } else if let Some(filename) = icon_ref.strip_prefix("custom-icons/") {
         if is_safe_icon_filename(filename) {
-            Some(format!("http://appicon.localhost/{filename}"))
+            // WebView2 maps custom schemes to http://<scheme>.localhost.
+            Some(if cfg!(windows) {
+                format!("http://appicon.localhost/{filename}")
+            } else {
+                format!("appicon://localhost/{filename}")
+            })
         } else {
             None
         }

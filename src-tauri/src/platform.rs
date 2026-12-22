@@ -1,19 +1,27 @@
 #[cfg(windows)]
 use crate::{
     config::{sanitize_zoom, ZoomStep, DEFAULT_ZOOM},
-    logging::log_warn,
-};
-use crate::{
     hibernation::{resolve_shortcut, ShortcutAction},
+    logging::log_warn,
     security::is_safe_external_browser_url,
 };
-use std::path::Path;
 #[cfg(windows)]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
+#[cfg(windows)]
 use tauri::{AppHandle, Url, Webview, Window};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+#[cfg(any(target_os = "linux", test))]
+mod xdg;
 
 #[cfg(windows)]
 mod persistent;
@@ -921,28 +929,7 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-#[cfg(not(windows))]
-pub struct SingleInstanceGuard;
-
-#[cfg(not(windows))]
-pub struct SingleInstanceWake;
-
-#[cfg(not(windows))]
-impl SingleInstanceWake {
-    pub fn start<F>(self, _app: AppHandle, _on_wake: F)
-    where
-        F: Fn(&AppHandle) + Send + Sync + 'static,
-    {
-    }
-}
-
-#[cfg(not(windows))]
-impl SingleInstanceGuard {
-    pub fn take_wake_listener(&self) -> Option<SingleInstanceWake> {
-        None
-    }
-}
-
+#[cfg(windows)]
 fn wake_event_name(mutex_name: &str) -> String {
     format!("{mutex_name}_WakeEvent")
 }
@@ -1014,11 +1001,6 @@ pub fn acquire_single_instance(mutex_name: &str, _window_title: &str) -> Option<
     }
 }
 
-#[cfg(not(windows))]
-pub fn acquire_single_instance(_mutex_name: &str, _window_title: &str) -> Option<SingleInstanceGuard> {
-    Some(SingleInstanceGuard)
-}
-
 #[cfg(windows)]
 pub fn is_window_really_visible(window: &Window) -> bool {
     #[link(name = "user32")]
@@ -1030,11 +1012,6 @@ pub fn is_window_really_visible(window: &Window) -> bool {
     } else {
         window.is_visible().unwrap_or(false)
     }
-}
-
-#[cfg(not(windows))]
-pub fn is_window_really_visible(window: &Window) -> bool {
-    window.is_visible().unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -1055,11 +1032,6 @@ pub fn hide_window_reliable(window: &Window) {
             }
         }
     }
-}
-
-#[cfg(not(windows))]
-pub fn hide_window_reliable(window: &Window) {
-    let _ = window.hide();
 }
 
 #[cfg(windows)]
@@ -1090,13 +1062,6 @@ pub fn show_window_reliable(window: &Window) {
             let _ = SetForegroundWindow(hwnd.0);
         }
     }
-    let _ = window.set_focus();
-}
-
-#[cfg(not(windows))]
-pub fn show_window_reliable(window: &Window) {
-    let _ = window.show();
-    let _ = window.unminimize();
     let _ = window.set_focus();
 }
 
@@ -1134,19 +1099,6 @@ pub fn open_in_system_browser(url: &Url) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn open_in_system_browser(url: &Url) {
-    if !is_safe_external_browser_url(url) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .spawn();
-}
-
 #[cfg(windows)]
 pub fn open_folder_in_file_manager(dir: &Path) {
     if !dir.is_dir() {
@@ -1182,17 +1134,6 @@ pub fn open_folder_in_file_manager(dir: &Path) {
             SW_SHOW,
         );
     }
-}
-
-#[cfg(not(windows))]
-pub fn open_folder_in_file_manager(dir: &Path) {
-    if !dir.is_dir() {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(dir).spawn();
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }
 
 #[cfg(windows)]
@@ -1255,11 +1196,6 @@ pub fn copy_text_to_clipboard(window: &Window, text: &str) -> bool {
     }
 }
 
-#[cfg(not(windows))]
-pub fn copy_text_to_clipboard(_window: &Window, _text: &str) -> bool {
-    false
-}
-
 #[cfg(windows)]
 pub fn suspend_webview(wv: &Webview) {
     let _ = wv.hide();
@@ -1274,11 +1210,6 @@ pub fn suspend_webview(wv: &Webview) {
             }
         }
     });
-}
-
-#[cfg(not(windows))]
-pub fn suspend_webview(wv: &Webview) {
-    let _ = wv.hide();
 }
 
 #[cfg(any(windows, test))]
@@ -1417,15 +1348,6 @@ mod webview_preview {
 #[cfg(windows)]
 pub use webview_preview::capture_webview_preview;
 
-#[cfg(not(windows))]
-pub fn capture_webview_preview(
-    _wv: &Webview,
-    _is_current: impl FnOnce() -> bool + Send + 'static,
-    on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
-) {
-    on_complete(None);
-}
-
 #[cfg(windows)]
 pub fn post_webview_message(wv: &Webview, message: String) {
     let message = to_wide_null(&message);
@@ -1435,9 +1357,6 @@ pub fn post_webview_message(wv: &Webview, message: String) {
         }
     });
 }
-
-#[cfg(not(windows))]
-pub fn post_webview_message(_wv: &Webview, _message: String) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipRect {
@@ -1521,9 +1440,6 @@ pub fn clip_webview(wv: &Webview, rects: Option<Vec<ClipRect>>) {
     });
 }
 
-#[cfg(not(windows))]
-pub fn clip_webview(_wv: &Webview, _rects: Option<Vec<ClipRect>>) {}
-
 #[cfg(windows)]
 pub fn focus_visible_webview(
     wv: &Webview,
@@ -1550,15 +1466,6 @@ pub fn focus_visible_webview(
                 .is_ok();
         on_focus(focused);
     })
-}
-
-#[cfg(not(windows))]
-pub fn focus_visible_webview(
-    wv: &Webview,
-    on_focus: impl FnOnce(bool) + Send + 'static,
-) -> tauri::Result<()> {
-    on_focus(wv.set_focus().is_ok());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1625,9 +1532,6 @@ pub fn resume_webview(wv: &Webview) {
     });
 }
 
-#[cfg(not(windows))]
-pub fn resume_webview(_wv: &Webview) {}
-
 #[cfg(windows)]
 pub fn set_keep_alive_low_memory(wv: &Webview, low: bool) {
     let _ = wv.with_webview(move |pw| unsafe {
@@ -1643,9 +1547,6 @@ pub fn set_keep_alive_low_memory(wv: &Webview, low: bool) {
         }
     });
 }
-
-#[cfg(not(windows))]
-pub fn set_keep_alive_low_memory(_wv: &Webview, _low: bool) {}
 
 #[cfg(windows)]
 pub fn perform_webview_navigation(wv: &Webview, action: NavAction) {
@@ -1666,16 +1567,6 @@ pub fn perform_webview_navigation(wv: &Webview, action: NavAction) {
     });
 }
 
-#[cfg(not(windows))]
-pub fn perform_webview_navigation(wv: &Webview, action: NavAction) {
-    let script = match action {
-        NavAction::Back => "window.history.back()",
-        NavAction::Forward => "window.history.forward()",
-        NavAction::Reload => "window.location.reload()",
-    };
-    let _ = wv.eval(script);
-}
-
 #[cfg(windows)]
 pub fn trim_process_working_set() {
     #[link(name = "kernel32")]
@@ -1691,9 +1582,6 @@ pub fn trim_process_working_set() {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
-
-#[cfg(not(windows))]
-pub fn trim_process_working_set() {}
 
 #[cfg(windows)]
 pub fn attach_shortcut_hook<C, F>(
@@ -1787,19 +1675,6 @@ pub fn attach_shortcut_hook<C, F>(
     });
 }
 
-#[cfg(not(windows))]
-pub fn attach_shortcut_hook<C, F>(
-    _app: &AppHandle,
-    _wv: &Webview,
-    _is_content: bool,
-    _app_count_fn: C,
-    _on_shortcut: F,
-) where
-    C: Fn(&AppHandle) -> usize + Send + Sync + 'static,
-    F: Fn(&AppHandle, &str, ShortcutAction) + Send + Sync + 'static,
-{
-}
-
 #[cfg(windows)]
 pub fn attach_zoom_hook<F>(app: &AppHandle, wv: &Webview, stored_factor: Option<f64>, on_zoom: F)
 where
@@ -1859,17 +1734,6 @@ where
     });
 }
 
-#[cfg(not(windows))]
-pub fn attach_zoom_hook<F>(
-    _app: &AppHandle,
-    _wv: &Webview,
-    _stored_factor: Option<f64>,
-    _on_zoom: F,
-) where
-    F: Fn(&AppHandle, &str, f64) + Send + 'static,
-{
-}
-
 #[cfg(windows)]
 pub fn attach_history_hook<F>(app: &AppHandle, app_id: String, wv: &Webview, on_history: F)
 where
@@ -1892,13 +1756,6 @@ where
             let _ = core.add_HistoryChanged(&handler, &mut token);
         }
     });
-}
-
-#[cfg(not(windows))]
-pub fn attach_history_hook<F>(_app: &AppHandle, _app_id: String, _wv: &Webview, _on_history: F)
-where
-    F: Fn(&AppHandle, &str, bool, bool) + Send + Sync + 'static,
-{
 }
 
 #[derive(Debug, Clone)]
@@ -1993,15 +1850,4 @@ where
             let _ = core.add_ProcessFailed(&handler, &mut token);
         }
     });
-}
-
-#[cfg(not(windows))]
-pub fn attach_process_failed_hook<F>(
-    _app: &AppHandle,
-    _target_id: String,
-    _wv: &Webview,
-    _on_failed: F,
-) where
-    F: Fn(&AppHandle, &str, ProcessFailedReport) + Send + Sync + 'static,
-{
 }

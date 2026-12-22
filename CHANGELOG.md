@@ -5,12 +5,14 @@ All notable changes to **LOA Dock** are documented in this file.
 ## [1.1.1] - 2026-12-22
 
 ### Added
+- **Linux version:** `LOA-Dock_<version>_amd64.AppImage` runs LOA Dock on 64-bit x86 Linux desktops, with tabs, sleep timers, tray, custom CSS, zoom and window shortcuts (`src-tauri/src/platform/linux.rs`). Auto-Sync and the global hotkey stay Windows-only, and Settings says so.
+- **Start at login on Linux:** The Settings toggle adds an XDG autostart entry (`src-tauri/src/platform/xdg.rs`).
 - **Windows installer:** `LOA-Dock_<version>_x64-setup.exe` installs LOA Dock for your Windows user in `%LOCALAPPDATA%\LOA Dock` without administrator rights. It adds a Start Menu shortcut and an **Installed apps** entry, and downloads Microsoft Edge WebView2 if it is missing.
 - **Windows file details:** `loa-dock.exe` now carries its own product name, publisher, description and version (`VERSIONINFO`), plus a manifest that runs it without administrator rights (`asInvoker`) (`src-tauri/build.rs`, `src-tauri/windows/loa-dock.manifest`).
 
 ### Changed
-- **In-app updates:** LOA Dock now downloads the new installer, checks its Ed25519 signature (`.sig`), runs it silently and restarts. **Installed apps** shows the updated version (`src-tauri/src/updater.rs`).
-- **Release files:** Each release now has only the installer and its `.sig`.
+- **In-app updates:** LOA Dock now downloads the new installer, checks its Ed25519 signature (`.sig`), runs it silently and restarts. **Installed apps** shows the updated version. On Linux it checks the new AppImage the same way before it replaces the running one (`src-tauri/src/updater.rs`).
+- **Release files:** Each release now has only the Windows installer, the Linux AppImage and a `.sig` for each.
 
 ### Removed
 - **Portable `loa-dock.exe` and `SHA256SUMS.txt`:** To move from the v1.1.0 portable app, run the installer once. Your websites and settings are kept.

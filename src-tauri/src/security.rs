@@ -1,10 +1,13 @@
-use crate::config::{same_https_origin, AppConfigEntry};
+#[cfg(any(windows, test))]
+use crate::config::same_https_origin;
+use crate::config::AppConfigEntry;
 use tauri::{
     webview::{PermissionKind, PermissionResponse},
     Url,
 };
 
 // Independent of keepAlive and scoped to the default HTTPS port.
+#[cfg(any(windows, test))]
 const TRUSTED_FS_ACCESS_HOSTS: &[&str] = &["neria.lol"];
 
 #[derive(Debug, PartialEq, Eq)]

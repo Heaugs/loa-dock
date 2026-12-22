@@ -1,7 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::{
     collections::HashSet,
-    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -167,6 +168,7 @@ pub fn same_read_path(a: &str, b: &str) -> bool {
     a.to_uppercase() == b.to_uppercase()
 }
 
+#[cfg(windows)]
 pub fn https_origin(url: &Url) -> Option<String> {
     (url.scheme() == "https" && url.host_str().is_some())
         .then(|| url.origin().ascii_serialization())
@@ -215,6 +217,7 @@ pub struct LoaLogsSyncInfo {
     pub exists: bool,
 }
 
+#[cfg(windows)]
 pub fn loa_logs_db_candidates(
     local_app_data: Option<&OsStr>,
     user_profile: Option<&OsStr>,
@@ -232,6 +235,7 @@ pub fn loa_logs_db_candidates(
     (default_path, legacy_path)
 }
 
+#[cfg(windows)]
 pub fn detect_loa_logs_sync(
     local_app_data: Option<&OsStr>,
     user_profile: Option<&OsStr>,
@@ -1320,6 +1324,8 @@ mod tests {
         ));
     }
 
+    // Windows paths only join correctly on Windows.
+    #[cfg(windows)]
     #[test]
     fn loa_logs_detection_handles_default_legacy_and_missing_paths() {
         let local_app_data = OsStr::new(r"C:\Users\Test\AppData\Local");

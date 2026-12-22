@@ -7,6 +7,8 @@ mod security;
 mod tray;
 mod updater;
 
+#[cfg(target_os = "linux")]
+use crate::platform::autostart;
 #[cfg(windows)]
 use crate::platform::{startup_registry, GlobalHotkey};
 use crate::{
@@ -45,9 +47,8 @@ use crate::{
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
     updater::{
-        check_latest_release, download_and_verify_update, launch_installer,
-        remove_old_installers, InstallUpdateResult, UpdateCheckResult, APP_VERSION,
-        RELEASES_PAGE_URL,
+        check_latest_release, download_and_verify_update, launch_installer, InstallUpdateResult,
+        UpdateCheckResult, APP_VERSION, RELEASES_PAGE_URL,
     },
 };
 use serde::Serialize;
@@ -349,6 +350,60 @@ fn editor_bounds(logical: LogicalSize<f64>, revealed: bool) -> Rect {
     }
 }
 
+/// Moves a child webview. Tauri's own calls do nothing on Linux.
+fn set_webview_bounds(wv: &Webview, bounds: Rect) -> tauri::Result<()> {
+    #[cfg(windows)]
+    return wv.set_bounds(bounds);
+    #[cfg(target_os = "linux")]
+    {
+        // Every caller passes logical units, so the scale does not matter.
+        let position = bounds.position.to_logical::<f64>(1.0);
+        let size = bounds.size.to_logical::<f64>(1.0);
+        platform::place_webview(wv, position.x, position.y, size.width, size.height)
+    }
+}
+
+fn place_webview(wv: &Webview, position: LogicalPosition<f64>, size: LogicalSize<f64>) {
+    #[cfg(windows)]
+    {
+        let _ = wv.set_position(position);
+        let _ = wv.set_size(size);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = set_webview_bounds(
+        wv,
+        Rect {
+            position: position.into(),
+            size: size.into(),
+        },
+    );
+}
+
+fn resize_sidebar(sidebar: &Webview, size: LogicalSize<f64>) -> tauri::Result<()> {
+    #[cfg(windows)]
+    return sidebar.set_size(size);
+    #[cfg(target_os = "linux")]
+    set_webview_bounds(
+        sidebar,
+        Rect {
+            position: sidebar_origin().into(),
+            size: size.into(),
+        },
+    )
+}
+
+fn add_child_webview(
+    window: &Window,
+    builder: WebviewBuilder<tauri::Wry>,
+    position: Position,
+    size: Size,
+) -> tauri::Result<Webview> {
+    let webview = window.add_child(builder, position, size)?;
+    #[cfg(target_os = "linux")]
+    set_webview_bounds(&webview, Rect { position, size })?;
+    Ok(webview)
+}
+
 // Shared Chromium/WebView2 arguments applied identically to EVERY webview (required by WebView2
 // when sharing a user data directory):
 // - Keeps wry defaults (disables mini menu, PDF OOUI, SmartScreen)
@@ -492,13 +547,11 @@ fn emit_titlebar_maximized(app: &AppHandle) {
 
 fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
     if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
-        let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = titlebar.set_size(titlebar_size(logical));
+        place_webview(&titlebar, LogicalPosition::new(0.0, 0.0), titlebar_size(logical));
     }
 
     if let Some(sidebar) = app.get_webview("sidebar") {
-        let _ = sidebar.set_position(sidebar_origin());
-        let _ = sidebar.set_size(sidebar_size(logical.height));
+        place_webview(&sidebar, sidebar_origin(), sidebar_size(logical.height));
     }
 
     let (active_label, editor_revealed) = {
@@ -516,13 +569,12 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
 
     if let Some(label) = active_label {
         if let Some(wv) = app.get_webview(&label) {
-            let _ = wv.set_position(content_origin());
-            let _ = wv.set_size(content_size(logical));
+            place_webview(&wv, content_origin(), content_size(logical));
         }
     }
 
     if let Some((revealed, editor)) = editor_revealed.zip(app.get_webview(EDITOR_LABEL)) {
-        let _ = editor.set_bounds(editor_bounds(logical, revealed));
+        let _ = set_webview_bounds(&editor, editor_bounds(logical, revealed));
     }
 }
 
@@ -534,8 +586,7 @@ fn resize_webview_to_window(app: &AppHandle, wv: &Webview) {
             }
             let scale = window.scale_factor().unwrap_or(1.0);
             let logical = phys.to_logical::<f64>(scale);
-            let _ = wv.set_position(content_origin());
-            let _ = wv.set_size(content_size(logical));
+            place_webview(wv, content_origin(), content_size(logical));
         }
     }
 }
@@ -632,14 +683,15 @@ fn add_chrome_webview(
     } else {
         "sidebar.html"
     };
-    let webview = window.add_child(
+    let webview = add_child_webview(
+        window,
         WebviewBuilder::new(label, WebviewUrl::App(page.into()))
             .background_color(tauri::window::Color(20, 20, 24, 255))
             .additional_browser_args(BROWSER_ARGS)
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(false),
-        position,
-        size,
+        position.into(),
+        size.into(),
     )?;
     let app = window.app_handle();
     attach_shortcut_hook(app, &webview, false, current_app_count, execute_shortcut);
@@ -905,7 +957,8 @@ fn build_app_webview(
         .background_color(DARK_BG)
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
-        .zoom_hotkeys_enabled(true)
+        // On Linux this injects a script that needs IPC access; our own hook covers zoom there.
+        .zoom_hotkeys_enabled(cfg!(windows))
         .on_page_load(move |wv, payload| {
             // Started covers first paint; Finished restores the sheet if the page replaced it.
             if let Some(entry) =
@@ -972,10 +1025,11 @@ fn add_app_webview(
     let initial_url = Url::parse("about:blank").expect("valid blank URL");
     #[cfg(not(windows))]
     let initial_url = url;
-    let wv = window.add_child(
+    let wv = add_child_webview(
+        window,
         build_app_webview(app, id.to_owned(), label, initial_url),
-        content_origin(),
-        content_size(logical),
+        content_origin().into(),
+        content_size(logical).into(),
     )?;
     attach_app_hooks(app, id.to_owned(), &wv);
     #[cfg(windows)]
@@ -1366,8 +1420,7 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
                 resume_webview(sidebar);
                 lock_state(&shared).power_low.remove("sidebar");
             }
-            let _ = sidebar.set_position(sidebar_origin());
-            let _ = sidebar.set_size(sidebar_size(logical.height));
+            place_webview(sidebar, sidebar_origin(), sidebar_size(logical.height));
             let _ = sidebar.show();
         }
 
@@ -1376,8 +1429,7 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
                 resume_webview(&titlebar);
                 lock_state(&shared).power_low.remove(TITLEBAR_LABEL);
             }
-            let _ = titlebar.set_position(LogicalPosition::new(0.0, 0.0));
-            let _ = titlebar.set_size(titlebar_size(logical));
+            place_webview(&titlebar, LogicalPosition::new(0.0, 0.0), titlebar_size(logical));
             let _ = titlebar.show();
         }
         emit_titlebar_maximized(app);
@@ -1689,13 +1741,17 @@ fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_genera
         if physical.width == 0 || physical.height == 0 {
             return None;
         }
-        editor.set_bounds(bounds).ok()?;
+        set_webview_bounds(&editor, bounds).ok()?;
         editor.show().ok()?;
-        let actual = editor.bounds().ok()?;
-        if actual.position.to_physical::<i32>(scale) != bounds.position.to_physical::<i32>(scale)
-            || actual.size.to_physical::<u32>(scale) != bounds.size.to_physical::<u32>(scale)
+        // Wry cannot report where a webview is on Linux.
+        #[cfg(windows)]
         {
-            return None;
+            let actual = editor.bounds().ok()?;
+            if actual.position.to_physical::<i32>(scale) != bounds.position.to_physical::<i32>(scale)
+                || actual.size.to_physical::<u32>(scale) != bounds.size.to_physical::<u32>(scale)
+            {
+                return None;
+            }
         }
         let handle = app.clone();
         focus_visible_webview(&editor, move |focused| {
@@ -1796,7 +1852,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
 
     if let Some(existing) = app.get_webview(EDITOR_LABEL) {
         if opening {
-            let _ = existing.set_bounds(editor_bounds(logical, false));
+            let _ = set_webview_bounds(&existing, editor_bounds(logical, false));
             resume_webview(&existing);
             let _ = existing.show();
         }
@@ -1810,7 +1866,8 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
         };
         let bounds = editor_bounds(logical, false);
         // Tauri 2.12's child builder exposes focus, but no initial visibility option.
-        let editor = match window.add_child(
+        let editor = match add_child_webview(
+            &window,
             WebviewBuilder::new(EDITOR_LABEL, WebviewUrl::App("editor.html".into()))
                 .background_color(DARK_BG)
                 .focused(false)
@@ -1989,8 +2046,12 @@ fn get_settings_state(app: AppHandle, caller: Webview) -> Result<SettingsState, 
         startup_registry::is_enabled(brand)
             .map_err(|error| format!("Could not read Windows startup: {error}"))
     };
-    #[cfg(not(windows))]
-    let startup = Err("Start with Windows is available on Windows.".to_owned());
+    #[cfg(target_os = "linux")]
+    let startup = {
+        let brand = lock_state(&shared).branding.name;
+        autostart::is_enabled(brand)
+            .map_err(|error| format!("Could not read the autostart entry: {error}"))
+    };
     let start_with_windows = startup.as_ref().ok().copied();
     let mut st = lock_state(&shared);
     if let Some(EditorView::Settings(initial)) = &mut st.editor_view {
@@ -2024,6 +2085,7 @@ fn register_global_hotkey(
 }
 
 /// True while the shortcut field in Settings is capturing keys.
+#[cfg(windows)]
 pub(crate) fn is_recording_hotkey(app: &AppHandle) -> bool {
     lock_state(&app.state::<SharedState>()).is_recording_hotkey()
 }
@@ -2082,7 +2144,6 @@ fn save_settings(
         (st.config_dir.clone(), st.config.clone(), startup_change)
     };
 
-    #[cfg(windows)]
     let hotkey_changed = config.global_hotkey != settings.global_hotkey;
     settings.apply_to(&mut config);
     // Synchronous IPC runs on the UI thread alongside the other config writers.
@@ -2092,27 +2153,32 @@ fn save_settings(
     shared.hibernate_cvar.notify_one();
     sync_tray_menu(&app);
 
-    #[cfg(windows)]
-    {
-        let mut warnings = Vec::new();
-        if hotkey_changed {
-            if let Err(warning) = replace_global_hotkey(&app, settings.global_hotkey.as_deref()) {
-                warnings.push(warning);
-            }
+    let mut warnings = Vec::new();
+    if hotkey_changed {
+        #[cfg(windows)]
+        if let Err(warning) = replace_global_hotkey(&app, settings.global_hotkey.as_deref()) {
+            warnings.push(warning);
         }
-        if let Some(enabled) = startup_change {
-            let brand = lock_state(&shared).branding.name;
-            if let Err(error) = startup_registry::set_enabled(brand, enabled) {
-                warnings.push(format!("Could not change Windows startup: {error}"));
-            }
-        }
-        if !warnings.is_empty() {
-            log_warn(warnings.join(" "));
-            let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warnings);
+        #[cfg(target_os = "linux")]
+        if settings.global_hotkey.is_some() {
+            warnings.push("The global hotkey is only available on Windows.".to_owned());
         }
     }
-    #[cfg(not(windows))]
-    let _ = startup_change;
+    if let Some(enabled) = startup_change {
+        let brand = lock_state(&shared).branding.name;
+        #[cfg(windows)]
+        if let Err(error) = startup_registry::set_enabled(brand, enabled) {
+            warnings.push(format!("Could not change Windows startup: {error}"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = autostart::set_enabled(brand, enabled) {
+            warnings.push(format!("Could not change the autostart entry: {error}"));
+        }
+    }
+    if !warnings.is_empty() {
+        log_warn(warnings.join(" "));
+        let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warnings);
+    }
 
     close_editor_overlay(&app, true);
     Ok(())
@@ -2221,7 +2287,10 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
             st.config.language,
         )
     };
+    #[cfg(windows)]
     let mut loa_logs_sync = None;
+    #[cfg(target_os = "linux")]
+    let loa_logs_sync = None;
     if let Some(entry) = &mut target {
         if Url::parse(&entry.url).is_ok_and(|url| is_persistent_read_files_eligible_url(&url)) {
             #[cfg(windows)]
@@ -3240,6 +3309,7 @@ struct MenuArea {
 
 /// Makes room for the right-click menu beside the rail. The extra width stays clipped away, so the
 /// page below remains visible and clickable, until `reveal_app_menu` reports where the menu is.
+/// Linux cannot clip a webview, so the whole widened sidebar covers the page until the menu closes.
 #[tauri::command]
 fn open_app_menu(app: AppHandle, caller: Webview, id: String) -> Option<AppMenu> {
     if caller.label() != "sidebar" {
@@ -3265,7 +3335,7 @@ fn open_app_menu(app: AppHandle, caller: Webview, id: String) -> Option<AppMenu>
     clip_webview(&caller, Some(sidebar_clip(scale, None)));
     let mut size = sidebar_size(logical.height);
     size.width = (SIDEBAR_WIDTH + APP_MENU_SPACE).min(logical.width);
-    if caller.set_size(size).is_err() {
+    if resize_sidebar(&caller, size).is_err() {
         clip_webview(&caller, None);
         return None;
     }
@@ -3289,7 +3359,7 @@ fn close_app_menu(caller: Webview) {
     let window = caller.window();
     let scale = window.scale_factor().unwrap_or(1.0);
     if let Ok(size) = window.inner_size() {
-        let _ = caller.set_size(sidebar_size(size.to_logical::<f64>(scale).height));
+        let _ = resize_sidebar(&caller, sidebar_size(size.to_logical::<f64>(scale).height));
     }
     clip_webview(&caller, None);
 }
@@ -3568,6 +3638,17 @@ fn titlebar_action(caller: Webview, action: String) {
             let _ = window.start_dragging();
         }
         "minimize" => {
+            // GTK does not report minimizing as a resize, which is how Windows gets to the tray.
+            #[cfg(target_os = "linux")]
+            {
+                let app = window.app_handle();
+                let to_tray = lock_state(&app.state::<SharedState>()).config.minimize_to_tray;
+                if to_tray {
+                    capture_window_bounds(&window);
+                    hide_main_window_to_tray(app);
+                    return;
+                }
+            }
             let _ = window.minimize();
         }
         "toggle-maximize" => {
@@ -3724,6 +3805,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             }
 
             let window = win_builder.build()?;
+            #[cfg(target_os = "linux")]
+            platform::init_layout(&window)?;
             let initial_bounds = saved_bounds.or_else(|| normal_window_bounds(&window));
             if saved_bounds.is_some_and(|bounds| bounds.maximized) {
                 window.maximize()?;
@@ -3832,7 +3915,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 let update_check_handle = app.handle().clone();
                 thread::spawn(move || {
                     thread::sleep(std::time::Duration::from_secs(8));
-                    remove_old_installers(branding);
+                    #[cfg(windows)]
+                    updater::remove_old_installers(branding);
                     if let Ok(info) = check_latest_release(branding) {
                         if info.update_available {
                             log_info(format!(
@@ -3925,6 +4009,11 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 }
                 WindowEvent::Focused(focused) => {
                     let _ = app_handle.emit_to(TITLEBAR_LABEL, "titlebar-focused", *focused);
+                    // GTK can report the window as minimized until just after it is shown again.
+                    #[cfg(target_os = "linux")]
+                    if *focused && lock_state(&app_handle.state::<SharedState>()).minimized {
+                        schedule_window_restore(&app_handle, &win_handle);
+                    }
                 }
                 WindowEvent::Moved(_) => {
                     capture_window_bounds(&win_handle);

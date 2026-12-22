@@ -26,10 +26,14 @@ interface WebsiteTab {
   label: MessageKey;
 }
 
-/** Tabs for a website; `savedUrl` is null while adding one. Auto-Sync needs both URLs on the exact origin. */
-export function websiteTabs(savedUrl: string | null, url: string): WebsiteTab[] {
+/**
+ * Tabs for a website; `savedUrl` is null while adding one. Auto-Sync needs both URLs on the exact origin,
+ * and `autoSync` is false where the app does not support it.
+ */
+export function websiteTabs(savedUrl: string | null, url: string, autoSync = true): WebsiteTab[] {
   if (savedUrl === null) return [{ value: "app", label: "website.tabApp" }];
-  const sync = httpsOrigin(url) === NERIA_ORIGIN && httpsOrigin(savedUrl) === NERIA_ORIGIN;
+  const sync =
+    autoSync && httpsOrigin(url) === NERIA_ORIGIN && httpsOrigin(savedUrl) === NERIA_ORIGIN;
   const syncTab: WebsiteTab = { value: "sync", label: "website.tabSync" };
   return [
     { value: "app", label: "website.tabApp" },

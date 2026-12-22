@@ -1,5 +1,7 @@
+#[cfg(windows)]
 use std::{env, fs, path::Path};
 
+#[cfg(windows)]
 const LOA_DOCK_MANIFEST: &str = include_str!("windows/loa-dock.manifest");
 
 fn main() {
@@ -16,6 +18,7 @@ fn main() {
 
     tauri_build::build();
 
+    #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
@@ -26,6 +29,7 @@ fn main() {
 /// `tauri_build` links one `resource.lib`, branded from `tauri.conf.json`, into every binary.
 /// Keep that resource for `arkesia` only and give `loa-dock` its own, because an executable
 /// cannot hold two VERSIONINFO resources.
+#[cfg(windows)]
 fn split_windows_resources() {
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set by Cargo");
     let shared = Path::new(&out_dir).join("resource.lib");
@@ -56,6 +60,7 @@ fn split_windows_resources() {
 }
 
 /// The 32-byte null entry that starts every 32-bit `.res` file.
+#[cfg(windows)]
 const EMPTY_RES: [u8; 32] = [
     0, 0, 0, 0, 0x20, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0,

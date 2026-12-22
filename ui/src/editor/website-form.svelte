@@ -11,6 +11,7 @@
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import { t } from "$lib/i18n/index.svelte";
+  import { isLinux } from "$lib/platform";
   import { invoke, type EditorContext } from "$lib/tauri";
   import { cn } from "$lib/utils.js";
   import FormShell from "./form-shell.svelte";
@@ -63,7 +64,7 @@
   let lastFetchedUrl = app?.url.trim() ?? "";
   let fetchTimer: ReturnType<typeof setTimeout>;
 
-  const tabs = $derived(websiteTabs(app?.url ?? null, url));
+  const tabs = $derived(websiteTabs(app?.url ?? null, url, !isLinux));
   const syncAvailable = $derived(tabs.some(({ value }) => value === "sync"));
   const initials = $derived.by(() => {
     if (name.trim()) return name.trim().slice(0, 2).toUpperCase();

@@ -1,9 +1,11 @@
 use crate::{
-    config::{
-        is_persistent_read_files_eligible_url, same_read_path, sanitize_read_file, AppConfig,
-        AppConfigEntry, Language, WindowBounds, ZoomStep, MAX_PERSISTENT_READ_FILES,
-    },
+    config::{AppConfig, AppConfigEntry, Language, WindowBounds, ZoomStep},
     AppBranding, ChromeRecovery,
+};
+#[cfg(any(windows, test))]
+use crate::config::{
+    is_persistent_read_files_eligible_url, same_read_path, sanitize_read_file,
+    MAX_PERSISTENT_READ_FILES,
 };
 use serde::Serialize;
 use std::{
@@ -196,6 +198,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(any(windows, test))]
     pub fn can_link_read_files(&self, generation: u64) -> bool {
         let Some(EditorView::App(Some(id))) = &self.editor_view else {
             return false;
@@ -212,6 +215,7 @@ impl AppState {
             })
     }
 
+    #[cfg(any(windows, test))]
     pub fn is_recording_hotkey(&self) -> bool {
         !self.minimized
             && matches!(self.editor_view, Some(EditorView::Settings(_)))
@@ -219,6 +223,7 @@ impl AppState {
     }
 
     // Callers validate disk metadata before taking SharedState; only native selections enter here.
+    #[cfg(any(windows, test))]
     pub fn register_editor_read_files(
         &mut self,
         generation: u64,

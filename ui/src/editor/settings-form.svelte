@@ -9,6 +9,7 @@
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import * as ToggleGroup from "$lib/components/ui/toggle-group/index.js";
   import { applyLanguage, fromRust, i18n, LANGUAGES, t } from "$lib/i18n/index.svelte";
+  import { isLinux } from "$lib/platform";
   import { invoke, listen, type SettingsState } from "$lib/tauri";
   import AppearancePanel from "./appearance-panel.svelte";
   import FormShell from "./form-shell.svelte";
@@ -73,7 +74,7 @@
     if (!form.checkValidity()) {
       tab = "general";
       await tick();
-      // The browser writes its own message in the Windows language.
+      // The browser writes its own message in the system language.
       for (const input of timers) {
         if (!input.validity.valid) input.setCustomValidity(t("settings.timerInvalid"));
       }
@@ -163,7 +164,7 @@
 
 <FormShell
   title={t("settings.title")}
-  description={t("settings.description")}
+  description={t(isLinux ? "settings.descriptionLinux" : "settings.description")}
   tabs={[
     { value: "general", label: t("settings.general") },
     { value: "appearance", label: t("settings.appearance") },
@@ -258,7 +259,7 @@
     </Card.Root>
 
     <Card.Root size="sm">
-      <Card.Header><Card.Title>{t("settings.windows")}</Card.Title></Card.Header>
+      <Card.Header><Card.Title>{t(isLinux ? "settings.system" : "settings.windows")}</Card.Title></Card.Header>
       <Card.Content>
         <Field.Group class="gap-4">
           {@render toggle(
@@ -277,7 +278,7 @@
           )}
           {@render toggle(
             "start-with-windows",
-            t("settings.startWithWindows"),
+            t(isLinux ? "settings.startAtLogin" : "settings.startWithWindows"),
             fromRust(initial?.startupError ?? ""),
             () => startWithWindows,
             (value) => (startWithWindows = value),
@@ -288,7 +289,13 @@
     </Card.Root>
 
     <Card.Root size="sm">
-      <Card.Header><Card.Title>{t("settings.hotkey")}</Card.Title></Card.Header>
+      <Card.Header>
+        <Card.Title>{t("settings.hotkey")}</Card.Title>
+        {#if isLinux}
+          <Card.Description>{t("settings.hotkeyWindowsOnly")}</Card.Description>
+        {/if}
+      </Card.Header>
+      {#if !isLinux}
       <Card.Content>
         <Field.Group class="gap-4">
           {@render toggle(
@@ -323,6 +330,7 @@
           </Field.Field>
         </Field.Group>
       </Card.Content>
+      {/if}
     </Card.Root>
     </div>
   </Tabs.Content>

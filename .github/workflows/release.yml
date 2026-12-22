@@ -6,17 +6,36 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  build:
+    name: build-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            bundle: nsis
+            suffix: x64-setup.exe
+          # The AppImage needs at least the glibc version of this runner.
+          - name: linux
+            os: ubuntu-latest
+            bundle: appimage
+            suffix: amd64.AppImage
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      # Tauri bundles without FUSE, and only one of the two appindicator packages is needed.
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential file libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf xdg-utils xvfb dbus-x11
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,6 +77,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           node --check scripts/ed25519-release.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve release signing public key
         shell: pwsh
@@ -79,40 +99,61 @@ jobs:
         shell: pwsh
         working-directory: src-tauri
         run: |
-          cargo test
+          cargo check --locked --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build LOA Dock release binary
         shell: pwsh
         working-directory: src-tauri
         env:
           LOA_DOCK_VERSION: ${{ github.ref_name }}
-        run: cargo build --release --bin loa-dock
+        run: cargo build --locked --release --bin loa-dock
 
       # Build tool only: it is not a dependency of the app.
       - name: Install Tauri CLI
         shell: pwsh
         run: cargo install tauri-cli --version 2.12.6 --locked
 
-      # Packages the loa-dock.exe built above without modifying it.
-      - name: Build per-user NSIS installer
+      # Packages the executable built above without modifying it.
+      - name: Build installer or AppImage
         shell: pwsh
         working-directory: src-tauri
-        run: cargo tauri bundle --ci --no-sign --no-binary-patching --bundles nsis --config tauri.loadock.conf.json
+        env:
+          # The packaged libraries are already stripped, and linuxdeploy's own strip is too old for some.
+          NO_STRIP: "true"
+        run: cargo tauri bundle --ci --no-sign --no-binary-patching --bundles ${{ matrix.bundle }} --config tauri.loadock.conf.json
 
       # The in-app updater only accepts this exact file name with a matching .sig.
-      - name: Prepare release installer
+      - name: Prepare release file
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           # The version comes from tauri.loadock.conf.json, so this fails if the tag does not match it.
           $version = $env:GITHUB_REF_NAME -replace '^[vV]', ''
-          $installer = "release-assets/LOA-Dock_${version}_x64-setup.exe"
-          Copy-Item "src-tauri/target/release/bundle/nsis/LOA Dock_${version}_x64-setup.exe" $installer -ErrorAction Stop
+          $installer = "release-assets/LOA-Dock_${version}_${{ matrix.suffix }}"
+          Copy-Item "src-tauri/target/release/bundle/${{ matrix.bundle }}/LOA Dock_${version}_${{ matrix.suffix }}" $installer -ErrorAction Stop
           "INSTALLER=$installer" >> $env:GITHUB_ENV
 
-      - name: Sign and verify installer
+      # The window must stay open for 30 seconds; a crash ends the process earlier.
+      - name: Start the AppImage
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          chmod 755 "$INSTALLER"
+          status=0
+          xvfb-run -a dbus-run-session -- timeout --kill-after=10 30 "$INSTALLER" || status=$?
+          cat ~/.config/com.local.loadock/logs/session.log
+          if [ "$status" -ne 124 ]; then
+            echo "The AppImage stopped early with exit code $status."
+            exit 1
+          fi
+
+      - name: Sign and verify release file
         shell: pwsh
         env:
           LOA_DOCK_SIGNING_KEY: ${{ secrets.LOA_DOCK_SIGNING_KEY }}
@@ -125,11 +166,49 @@ jobs:
           node scripts/ed25519-release.mjs verify --in $env:INSTALLER --sig "$env:INSTALLER.sig" --pubkey $env:LOA_DOCK_UPDATE_PUBKEY
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Store release file and signature
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      # The full history is only for the release notes.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
       - name: Create GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $version = $env:GITHUB_REF_NAME -replace '^[vV]', ''
+          $names = foreach ($suffix in @("x64-setup.exe", "amd64.AppImage")) {
+            "LOA-Dock_${version}_$suffix"
+            "LOA-Dock_${version}_$suffix.sig"
+          }
+          $found = @(Get-ChildItem release-assets -Recurse -File -Force | ForEach-Object Name)
+          if (Compare-Object $names $found) {
+            throw "Expected exactly these release files: $names. Found: $found"
+          }
+          $assets = $names | ForEach-Object { "release-assets/$_" }
+
           $tag = $env:GITHUB_REF_NAME
           git fetch --tags --force 2>$null | Out-Null
           $objType = (git for-each-ref "refs/tags/$tag" --format="%(objecttype)" | Out-String).Trim()
@@ -152,8 +231,6 @@ jobs:
           $notesFile = "$env:RUNNER_TEMP/RELEASE_NOTES.md"
           Set-Content -Path $notesFile -Value $tagNotes -Encoding utf8
 
-          gh release create $tag `
-            $env:INSTALLER `
-            "$env:INSTALLER.sig" `
+          gh release create $tag @assets `
             --title "LOA Dock $tag" `
             --notes-file $notesFile

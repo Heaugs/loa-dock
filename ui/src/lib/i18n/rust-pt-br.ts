@@ -36,7 +36,15 @@ export const rustPtBR: Record<string, string> = {
   "Could not change Windows startup: {error}":
     "Não foi possível alterar a inicialização do Windows: {error}",
   "Windows startup state is unavailable.": "O estado da inicialização do Windows não está disponível.",
-  "Start with Windows is available on Windows.": "Iniciar com o Windows só funciona no Windows.",
+  "Could not read the autostart entry: {error}":
+    "Não foi possível ler a inicialização automática: {error}",
+  "Could not change the autostart entry: {error}":
+    "Não foi possível alterar a inicialização automática: {error}",
+  "The executable path cannot be used for autostart.":
+    "O caminho do executável não pode ser usado na inicialização automática.",
+  "Could not find the autostart folder.": "Não foi possível localizar a pasta de inicialização automática.",
+  "Could not find the LOA Dock executable.": "Não foi possível localizar o executável do LOA Dock.",
+  "The global hotkey is only available on Windows.": "O atalho global só está disponível no Windows.",
   "The executable path cannot be used for Windows startup.":
     "O caminho do executável não pode ser usado na inicialização do Windows.",
   "The executable path is not valid Unicode.": "O caminho do executável não é Unicode válido.",
@@ -85,7 +93,6 @@ export const rustPtBR: Record<string, string> = {
   "Host resolved to no addresses.": "O site não tem nenhum endereço.",
   "Refusing to fetch from a private or local network address.":
     "Não é permitido buscar em endereços de rede privada ou local.",
-  "Direct favicon fetch is only implemented on Windows.": "A busca de ícones só funciona no Windows.",
   "Redirect missing Location header.": "O redirecionamento não informa o destino.",
   "Invalid redirect URL.": "URL de redirecionamento inválida.",
   "Too many redirects.": "Redirecionamentos demais.",
@@ -181,7 +188,11 @@ export const rustPtBR: Record<string, string> = {
   "Could not write the update installer: {e}": "Não foi possível gravar o instalador da atualização: {e}",
   "Failed to launch the update installer: {e}": "Falha ao iniciar o instalador da atualização: {e}",
   "Self-update is disabled for {}.": "A atualização automática está desativada para {}.",
-  "In-app updates are only supported on Windows.": "Atualizações pelo app só funcionam no Windows.",
+  "LOA Dock is not running from an AppImage it can replace; opening GitHub release page instead.":
+    "O LOA Dock não está rodando de um AppImage que ele possa substituir; abrindo a página da versão no GitHub.",
+  "Downloaded file is not a valid AppImage.": "O arquivo baixado não é um AppImage válido.",
+  "The update is installed, but LOA Dock could not restart: {e}":
+    "A atualização foi instalada, mas o LOA Dock não conseguiu reiniciar: {e}",
   "Blocked redirect to untrusted host.": "Redirecionamento para um host não confiável bloqueado.",
   "Could not reach GitHub (check your internet connection).":
     "Não foi possível acessar o GitHub (verifique sua conexão com a internet).",

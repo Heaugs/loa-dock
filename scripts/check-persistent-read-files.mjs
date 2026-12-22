@@ -485,7 +485,10 @@ const { ptBR } = await import("../ui/src/lib/i18n/pt-br.ts");
 const { rustPtBR } = await import("../ui/src/lib/i18n/rust-pt-br.ts");
 const { translateRust } = await import("../ui/src/lib/i18n/rust.ts");
 const { EditorSession } = await import("../ui/src/editor/session.svelte.ts");
-const tabNames = (saved, url) => websiteTabs(saved, url).map(({ value }) => value).join();
+const tabNames = (saved, url, autoSync) =>
+  websiteTabs(saved, url, autoSync).map(({ value }) => value).join();
+// Linux has no Auto-Sync.
+assert.equal(tabNames("https://neria.lol/", "https://neria.lol/", false), "app,css");
 
 for (const [url, allowed] of [
   ["https://neria.lol", true], ["https://NERIA.LOL:443/path", true], ["neria.lol", true],
