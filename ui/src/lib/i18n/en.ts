@@ -39,7 +39,7 @@ export const en = {
   "menu.website": "Website",
   "menu.moveUp": "Move up",
   "menu.moveDown": "Move down",
-  "menu.edit": "Edit...",
+  "menu.edit": "Edit",
   "menu.removeGroup": "Remove website",
   "menu.remove": "Remove",
 

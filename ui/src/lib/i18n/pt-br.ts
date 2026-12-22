@@ -40,7 +40,7 @@ export const ptBR: Record<keyof typeof en, string> = {
   "menu.website": "Site",
   "menu.moveUp": "Mover para cima",
   "menu.moveDown": "Mover para baixo",
-  "menu.edit": "Editar...",
+  "menu.edit": "Editar",
   "menu.removeGroup": "Remover site",
   "menu.remove": "Remover",
 
@@ -183,7 +183,7 @@ export const ptBR: Record<keyof typeof en, string> = {
   "sync.files": "Arquivos vinculados",
   "sync.revoke": "Revogar",
   "sync.revokeFile": "Revogar {name}",
-  "sync.faqQuestion": "Como funciona a sincronização automática somente leitura?",
+  "sync.faqQuestion": "Como funciona a sincronização automática?",
   "sync.faqAnswer":
     "O LOA Dock aplica automaticamente a sugestão de {niome}, criando um link em `%USERPROFILE%\\NeriaData\\encounters.db` que aponta para o seu `LOA Logs\\encounters.db`. Mantê-lo fora de `AppData\\Local` contorna o bloqueio do Chromium a arquivos nessa pasta. Só o `neria.lol` recebe acesso, e apenas de leitura: ele não pode modificar seu banco de dados do LOA Logs, e essa permissão continua valendo depois de reiniciar.",
   "sync.niomeHint": "Abrir a mensagem de Niome no Discord",
