@@ -3,7 +3,11 @@
   "version": "1.0.6",
   "identifier": "com.local.loadock",
   "build": {
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "beforeBuildCommand": {
+      "script": "pnpm install --frozen-lockfile && pnpm build",
+      "cwd": "../ui"
+    }
   },
   "app": {
     "withGlobalTauri": true,

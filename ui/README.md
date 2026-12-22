@@ -1,0 +1,33 @@
+# LOA Dock UI
+
+Svelte 5 frontend for the three local WebViews. Vite builds one page per WebView into `../dist`, which
+Rust embeds at compile time. `dist/` is generated, so **build here before any `cargo` command**:
+
+```powershell
+pnpm --dir ui install --frozen-lockfile
+pnpm --dir ui check
+pnpm --dir ui build
+```
+
+| Page | WebView label | Source |
+|---|---|---|
+| `sidebar.html` | `sidebar` (64px wide, so native `title` tooltips only) | `src/sidebar/` |
+| `titlebar.html` | `titlebar` (32px high) | `src/titlebar/` |
+| `editor.html` | `app-editor` (created on open, destroyed on close) | `src/editor/` |
+
+`src/lib/components/ui/` holds vendored shadcn-svelte components. Scripts injected into external websites
+live in `src-tauri/src/*.js`, not here.
+
+## Contracts
+
+- **IPC:** pages use `window.__TAURI__` through `src/lib/tauri.ts`. Rust checks the caller label on every command.
+- **Accent:** `config.json` `accentColor` is the source of truth. `set_accent_color` validates `#RRGGBB`, saves,
+  then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
+- **Theme:** `mode-watcher` keeps the mode in localStorage and syncs the WebViews through `storage` events.
+- **First paint:** `public/theme-init.js` applies both before rendering. Its keys must match `src/lib/theme.ts`.
+
+## CSP (`script-src 'self'; style-src 'self'`)
+
+- No inline `<script>`, `<style>`, `eval` or WASM. `scripts/check-dist-html.mjs` checks the built pages.
+- No static `style="..."` on elements: use classes or `style:` directives, which go through the CSSOM.
+- Keep `disableHeadScriptInjection` and `disableTransitions={false}` on `ModeWatcher`; both would inject inline tags.

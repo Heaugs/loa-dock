@@ -49,6 +49,7 @@ pub struct RailState {
     pub can_go_forward: bool,
     pub tabs: Vec<TabStateInfo>,
     pub power: TabPowerSummary,
+    pub accent_color: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -506,6 +507,7 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         can_go_forward,
         tabs,
         power,
+        accent_color: st.config.accent_color().to_owned(),
     }
 }
 

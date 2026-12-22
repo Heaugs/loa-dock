@@ -7,3 +7,7 @@
 Thumbs.db
 *.log
 *.tmp
+
+# Generated frontend (run `pnpm --dir ui build`)
+/dist/
+/ui/node_modules/

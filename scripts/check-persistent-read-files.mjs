@@ -475,215 +475,81 @@ for (const options of [{ top: false }, { pageOrigin: "https://example.test" }]) 
 
 console.log("Persistent read-only file shim checks passed.");
 
+// Exercise the editor's own origin gate and save/close ordering. Node strips the types; runes become plain values.
+globalThis.$state = (value) => value;
+const { addReadFiles, httpsOrigin, linkedDatabase, MAX_READ_FILES, websiteTabs } =
+  await import("../ui/src/editor/read-files.ts");
+const { EditorSession } = await import("../ui/src/editor/session.svelte.ts");
+const tabNames = (saved, url) => websiteTabs(saved, url).map(({ value }) => value).join();
 
-// Exercise the editor's actual origin gate and submit handler without a browser dependency.
-const editor = readFileSync(new URL("../dist/editor.js", import.meta.url), "utf8");
-const html = readFileSync(new URL("../dist/editor.html", import.meta.url), "utf8");
-assert.ok(!html.includes('class="neria-tutorial"'));
-assert.ok(!html.includes('copy-neria-command-btn'));
-assert.ok(html.includes('id="auto-sync-card"'));
-assert.ok(html.includes('id="auto-sync-btn"'));
-assert.ok(html.includes('<details class="neria-faq">'));
-assert.ok(html.includes('<summary>How does read-only auto-sync work?</summary>'));
-
-const scrollCalls = [];
-const controls = vm.createContext({ URL, scrollCalls });
-vm.runInContext(`
-  const urlInput = { value: "https://neria.lol" };
-  let editingId = "neria", activeTab = "edit", readFilesOrigin = "https://neria.lol", readFiles = [], loaLogsSync = null, busy = false;
-  const titleEl = { hidden: false }, editorTabs = { hidden: true }, panelEdit = { hidden: false }, panelCss = { hidden: true };
-  const tabEditBtn = ${JSON.stringify(null)} || { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
-  const tabSyncBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
-  const tabCssBtn = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return this.attrs[k]; } };
-  const tabButtons = { edit: tabEditBtn, css: tabCssBtn, sync: tabSyncBtn };
-  const modalBody = { scrollTo: (x, y) => scrollCalls.push([x, y]) };
-  const readFilesSection = {}, readFilesNote = {}, linkReadFileBtn = {};
-  const autoSyncCard = { dataset: {} }, autoSyncStatus = {}, autoSyncPath = {}, autoSyncBtn = {};
-  const readFilesDropzone = { classList: { remove() {} } };
-  const readFilesList = { querySelectorAll: () => [] };
-  ${editor.slice(editor.indexOf("function httpsOrigin("), editor.indexOf("function renderReadFiles("))}
-`, controls);
 for (const [url, allowed] of [
-  ["https://neria.lol", true], ["https://NERIA.LOL:443/path", true],
+  ["https://neria.lol", true], ["https://NERIA.LOL:443/path", true], ["neria.lol", true],
   ["https://maxroll.gg", false], ["https://evil.neria.lol", false],
   ["http://neria.lol", false], ["https://neria.lol:444", false],
   ["https://neria.lol.evil.test", false], ["https://neria.lol./", false],
+  ["", false], ["https://", false],
 ]) {
-  vm.runInContext(`urlInput.value = ${JSON.stringify(url)}; activeTab = "edit"; updateReadFilesControls();`, controls);
-  assert.equal(vm.runInContext("!tabSyncBtn.hidden", controls), allowed, url);
-  assert.equal(vm.runInContext("!editorTabs.hidden && titleEl.hidden && !tabCssBtn.hidden && panelCss.hidden", controls), true, url);
-  assert.equal(vm.runInContext("!panelEdit.hidden", controls), true, url);
-  assert.equal(vm.runInContext("readFilesSection.hidden", controls), true, url);
-  assert.equal(vm.runInContext("!linkReadFileBtn.disabled", controls), allowed, url);
+  const expected = allowed ? "app,sync,css,appearance" : "app,css,appearance";
+  assert.equal(httpsOrigin(url) === "https://neria.lol", allowed, url);
+  assert.equal(tabNames("https://neria.lol/", url), expected, `edited URL ${url}`);
+  assert.equal(tabNames(url, "https://neria.lol/"), expected, `saved URL ${url}`);
 }
-vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://neria.lol"; setActiveTab("sync");', controls);
-assert.equal(vm.runInContext("activeTab", controls), "sync");
-assert.equal(vm.runInContext("panelEdit.hidden", controls), true);
-assert.equal(vm.runInContext("readFilesSection.hidden", controls), false);
-assert.equal(vm.runInContext('tabSyncBtn.getAttribute("aria-selected")', controls), "true");
-assert.equal(vm.runInContext('tabEditBtn.getAttribute("aria-selected")', controls), "false");
-assert.equal(scrollCalls.length, 1);
+assert.equal(tabNames(null, "https://neria.lol/"), "app", "no tabs while adding a website");
 
-vm.runInContext('urlInput.value = "https://maxroll.gg"; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("activeTab", controls), "edit");
-assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
-assert.equal(vm.runInContext("panelEdit.hidden", controls), false);
-assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
+const detectedPath = "C:\\Users\\Heitor\\AppData\\Local\\LOA Logs\\encounters.db";
+const legacyLinkPath = "C:\\Users\\Heitor\\NeriaData\\encounters.db";
+const sync = { detectedPath, legacyLinkPath, exists: true };
+assert.equal(linkedDatabase([], sync), undefined);
+assert.equal(linkedDatabase(["C:\\other.db"], sync), undefined);
+assert.equal(linkedDatabase([detectedPath], sync), detectedPath);
+assert.equal(linkedDatabase([legacyLinkPath.toLowerCase()], sync), legacyLinkPath.toLowerCase());
+assert.equal(linkedDatabase([detectedPath], null), undefined);
+assert.equal(linkedDatabase(["C:\\other.db"], { detectedPath: null, legacyLinkPath: null, exists: false }), undefined);
 
-vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = null; setActiveTab("sync");', controls);
-assert.equal(vm.runInContext("activeTab", controls), "edit");
-assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
-assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
+const nine = Array.from({ length: 9 }, (_, index) => `C:\\file${index}.db`);
+assert.equal(MAX_READ_FILES, 8);
+assert.deepEqual(addReadFiles([], nine), nine.slice(0, 8));
+assert.deepEqual(addReadFiles(["C:\\A.db"], ["c:\\a.DB", "C:\\b.db"]), ["C:\\A.db", "C:\\b.db"]);
 
-vm.runInContext('urlInput.value = "https://neria.lol"; readFilesOrigin = "https://maxroll.gg"; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("tabSyncBtn.hidden", controls), true);
-assert.equal(vm.runInContext("readFilesSection.hidden", controls), true);
-vm.runInContext('readFilesOrigin = "https://neria.lol"; readFiles = Array(8); updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("linkReadFileBtn.disabled", controls), true);
-
-// Auto-Sync card states: missing -> detected -> linked (including legacy NeriaData link).
-vm.runInContext('readFiles = []; loaLogsSync = { detectedPath: "C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db", legacyLinkPath: "C:\\\\Users\\\\Heitor\\\\NeriaData\\\\encounters.db", exists: false }; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "missing");
-assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), true);
-
-vm.runInContext('loaLogsSync.exists = true; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "detected");
-assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), false);
-assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Enable Auto-Sync");
-
-vm.runInContext('readFiles = ["C:\\\\Users\\\\Heitor\\\\AppData\\\\Local\\\\LOA Logs\\\\encounters.db"]; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "linked");
-assert.equal(vm.runInContext("autoSyncBtn.disabled", controls), false);
-assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Unlink");
-
-vm.runInContext('readFiles = ["c:\\\\users\\\\heitor\\\\neriadata\\\\encounters.db"]; updateReadFilesControls();', controls);
-assert.equal(vm.runInContext("autoSyncCard.dataset.state", controls), "linked");
-assert.equal(vm.runInContext("autoSyncBtn.textContent", controls), "Unlink");
-vm.runInContext('readFiles = []; loaLogsSync = null;', controls);
-
-// The CSS tab is available for every saved website, and no tabs appear while adding one.
-vm.runInContext('urlInput.value = readFilesOrigin = "https://maxroll.gg"; setActiveTab("css");', controls);
-assert.equal(vm.runInContext("activeTab", controls), "css");
-assert.equal(vm.runInContext("!panelCss.hidden && panelEdit.hidden && readFilesSection.hidden", controls), true);
-vm.runInContext('editingId = null; setActiveTab("css");', controls);
-assert.equal(vm.runInContext("activeTab", controls), "edit");
-assert.equal(vm.runInContext("editorTabs.hidden && !titleEl.hidden && panelCss.hidden", controls), true);
-
-// Exercise native drag-over and drop auto-switching to Sync tab.
-const listeners = new Map();
-const dragClasses = new Set();
-const dropContext = vm.createContext({
-  URL,
-  listen: async (name, fn) => { listeners.set(name, fn); },
-  loadContext: async () => {},
-  editorGeneration: 5,
-  busy: false,
-  activeTab: "edit",
-  readFilesOrigin: "https://neria.lol",
-  readFiles: [],
-  urlInput: { value: "https://neria.lol" },
-  readFilesSection: { hidden: true },
-  readFilesDropzone: { classList: { toggle: (c, on) => (on ? dragClasses.add(c) : dragClasses.delete(c)), remove: (c) => dragClasses.delete(c) } },
-  setActiveTab(tab) { dropContext.activeTab = tab; dropContext.readFilesSection.hidden = tab !== "sync"; },
-  isNeriaSyncAvailable() { return dropContext.urlInput.value === "https://neria.lol" && dropContext.readFilesOrigin === "https://neria.lol"; },
-  renderReadFiles() {},
-  showError() {},
-});
-await vm.runInContext(editor.slice(editor.indexOf("async function init(")), dropContext);
-await listeners.get("editor-drag-state")({ payload: { editorGeneration: 5, hovering: true } });
-assert.equal(dropContext.activeTab, "sync");
-assert.equal(dragClasses.has("is-dragover"), true);
-dropContext.activeTab = "edit";
-dropContext.readFilesSection.hidden = true;
-await listeners.get("editor-read-files-dropped")({ payload: { editorGeneration: 5, files: ["C:\\Users\\Heitor\\NeriaData\\encounters.db"] } });
-assert.equal(dropContext.activeTab, "sync");
-assert.equal(dropContext.readFiles.length, 1);
-assert.equal(dragClasses.has("is-dragover"), false);
-
-let submit, resolveSave, rejectSave;
-const calls = [], errors = [];
-function eventTarget() {
-  const handlers = new Map();
-  return { disabled: false, hidden: true,
-    addEventListener: (type, handler) => handlers.set(type, handler),
-    fire: (type, event = {}) => handlers.get(type)?.(event),
-  };
+function heldSave() {
+  const session = new EditorSession();
+  const closed = [];
+  let settle;
+  const saving = session.save(
+    () => new Promise((resolve, reject) => { settle = { resolve, reject }; }),
+    7,
+    (generation) => { if (session.beginClose(generation)) closed.push(session.takeClose()); },
+  );
+  assert.equal(session.busy, true);
+  assert.equal(session.beginClose(), false, "Cancel, X, Escape and outside clicks wait for the save");
+  assert.deepEqual(closed, []);
+  return { session, closed, saving, settle };
 }
-const closeTarget = eventTarget(), cancelTarget = eventTarget();
-const backdropTarget = eventTarget(), settingsTarget = eventTarget(), windowTarget = eventTarget();
-const submitContext = vm.createContext({
-  form: { addEventListener: (type, callback) => { if (type === "submit") submit = callback; } },
-  busy: false, showError: (error) => errors.push(error), clearTimeout() {}, fetchTimer: null,
-  contextRequest: 0, overlayGeneration: 1, discardOverlayBackdrop() {},
-  urlInput: { value: "https://neria.lol", focus() {} },
-  nameInput: { value: "Neria" }, keepAliveInput: { checked: false },
-  editingId: "neria", currentIconRef: "", iconManuallySet: false,
-  editorGeneration: 7, readFiles: ["C:\\data\\encounters.db"],
-  saveBtn: {}, closeBtn: closeTarget, cancelBtn: cancelTarget,
-  tabEditBtn: eventTarget(), tabCssBtn: eventTarget(), tabSyncBtn: eventTarget(),
-  customCssInput: { value: "a{}" }, savedCustomCss: "a{}", editorTabs: eventTarget(),
-  setActiveTab() {},
-  fetchIconBtn: {}, uploadIconBtn: {}, deleteBtn: {}, resetDefaultsBtn: {},
-  backdrop: backdropTarget, settingsBackdrop: settingsTarget, window: windowTarget,
-  document: { getElementById: () => eventTarget() },
-  updateReadFilesControls() {}, httpsOrigin: () => "https://neria.lol",
-  invoke: (name, args) => {
-    calls.push({ name, args });
-    if (name === "save_app_entry") {
-      return new Promise((resolve, reject) => { resolveSave = resolve; rejectSave = reject; });
-    }
-    return Promise.resolve();
-  },
-});
-vm.runInContext(editor.slice(editor.indexOf("function closeEditor("), editor.indexOf("function showError(")), submitContext);
-vm.runInContext(editor.slice(editor.indexOf("function setBusy("), editor.indexOf("function httpsOrigin(")), submitContext);
-vm.runInContext(editor.slice(editor.indexOf('settingsBackdrop.addEventListener("mousedown"'), editor.indexOf('urlInput.addEventListener("input"')), submitContext);
-vm.runInContext(editor.slice(editor.indexOf('window.addEventListener("keydown"'), editor.indexOf('window.addEventListener("pagehide"')), submitContext);
-vm.runInContext(editor.slice(editor.indexOf('form.addEventListener("submit"'), editor.indexOf('deleteBtn.addEventListener("click"')), submitContext);
-const dismissals = [
-  ["Cancel", () => cancelTarget.fire("click")],
-  ["X", () => closeTarget.fire("click")],
-  ["backdrop", () => backdropTarget.fire("mousedown", { target: backdropTarget })],
-  ["Escape", () => windowTarget.fire("keydown", { key: "Escape", preventDefault() {} })],
-];
-function dismissWhileSaving() {
-  assert.equal(closeTarget.disabled, true);
-  assert.equal(cancelTarget.disabled, true);
-  for (const [name, dismiss] of dismissals) {
-    const before = calls.length;
-    dismiss();
-    assert.equal(calls.length, before, `${name} must not dismiss during held-open Save`);
-  }
+
+{
+  const { session, closed, saving, settle } = heldSave();
+  assert.equal(await session.run(() => assert.fail("a second request must not start")), false);
+  settle.resolve();
+  assert.equal(await saving, true);
+  assert.deepEqual(closed, [{ savedEditorGeneration: 7 }], "closes once, after the save reply");
+  assert.equal(session.error, "");
 }
-function dismissWhenIdle() {
-  assert.equal(closeTarget.disabled, false);
-  assert.equal(cancelTarget.disabled, false);
-  for (const [name, dismiss] of dismissals) {
-    const before = calls.length;
-    dismiss();
-    assert.equal(calls.length, before + 1, `${name} should dismiss when no longer busy`);
-    assert.equal(calls.at(-1).name, "close_app_editor");
-    assert.equal(calls.at(-1).args.savedEditorGeneration, null);
-  }
+{
+  const { session, closed, saving, settle } = heldSave();
+  settle.reject(new Error("synthetic save failure"));
+  assert.equal(await saving, false);
+  assert.deepEqual(closed, [], "a failed save keeps the editor open");
+  assert.match(session.error, /synthetic save failure/);
+  assert.equal(session.beginClose(), true, "dismissal works again after the failure");
+  assert.equal(session.beginClose(), false, "one exit at a time");
+  assert.deepEqual(session.takeClose(), { savedEditorGeneration: null });
+  assert.equal(session.takeClose(), null, "the exit finishes once");
 }
-const saving = submit({ preventDefault() {} });
-assert.equal(calls.length, 1);
-assert.equal(calls[0].name, "save_app_entry");
-dismissWhileSaving();
-assert.equal(vm.runInContext("contextRequest", submitContext), 0);
-resolveSave("neria");
-await saving;
-assert.equal(calls.length, 2);
-assert.equal(calls[1].name, "close_app_editor");
-assert.equal(calls[1].args.savedEditorGeneration, 7);
-assert.equal(errors.at(-1), "");
-dismissWhenIdle();
-calls.length = 0;
-const failedSave = submit({ preventDefault() {} });
-dismissWhileSaving();
-rejectSave(new Error("synthetic save failure"));
-await failedSave;
-assert.equal(calls.length, 1);
-assert.match(errors.at(-1), /synthetic save failure/);
-dismissWhenIdle();
-console.log("Editor checks passed: exact origin visibility, cap, fixed tutorial constants, Save reply/close ordering, save failure leaves editor open, and Cancel/X/backdrop/Escape busy guards with idle recovery.");
+{
+  const session = new EditorSession();
+  session.cssDirty = true;
+  assert.equal(session.canDismiss(), false);
+  assert.match(session.error, /unsaved CSS/);
+  assert.equal(session.beginClose(), true, "Cancel still discards unsaved CSS");
+}
+console.log("Editor checks passed: exact origin gate, link states, file cap, save/close ordering, failed-save recovery and busy guards.");

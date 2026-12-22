@@ -1,0 +1,29 @@
+{
+  "name": "loa-dock-ui",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
+  },
+  "devDependencies": {
+    "@lucide/svelte": "^1.94.0",
+    "@shikijs/langs": "^4.6.1",
+    "@shikijs/themes": "^4.6.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "bits-ui": "^2.24.3",
+    "clsx": "^2.1.1",
+    "mode-watcher": "^1.1.0",
+    "shiki": "^4.6.1",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.1",
+    "svelte-sonner": "^1.2.3",
+    "tailwind-merge": "^3.7.3",
+    "tailwind-variants": "^3.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  }
+}

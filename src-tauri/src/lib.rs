@@ -588,7 +588,7 @@ fn add_chrome_webview(
     let page = if label == TITLEBAR_LABEL {
         "titlebar.html"
     } else {
-        "index.html"
+        "sidebar.html"
     };
     let webview = window.add_child(
         WebviewBuilder::new(label, WebviewUrl::App(page.into()))
@@ -1480,6 +1480,7 @@ struct EditorContext {
     preview_url: Option<String>,
     can_delete: bool,
     loa_logs_sync: Option<config::LoaLogsSyncInfo>,
+    accent_color: String,
 }
 
 #[derive(Serialize)]
@@ -2056,6 +2057,31 @@ fn save_settings(
     Ok(())
 }
 
+// Applied and saved at once, independent of the editor form's Save and Cancel.
+#[tauri::command]
+fn set_accent_color(app: AppHandle, caller: Webview, color: String) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let color = config::validate_accent_color(&color)
+        .ok_or_else(|| "Use a color in #RRGGBB format.".to_owned())?;
+    let accent = (color != config::DEFAULT_ACCENT_COLOR).then_some(color);
+    let shared = app.state::<SharedState>();
+    let (dir, mut config) = {
+        let st = lock_state(&shared);
+        if st.editor_view.is_none() {
+            return Err("Editor is closed.".to_owned());
+        }
+        (st.config_dir.clone(), st.config.clone())
+    };
+    config.accent_color.clone_from(&accent);
+    // Synchronous IPC runs on the UI thread alongside the other config writers.
+    save_config(&dir, &config).map_err(|error| format!("Could not save the color: {error}"))?;
+    lock_state(&shared).config.accent_color = accent;
+    emit_rail_state(&app);
+    Ok(())
+}
+
 #[tauri::command]
 async fn close_app_editor(app: AppHandle, caller: Webview, saved_editor_generation: Option<u64>) {
     if caller.label() != EDITOR_LABEL && caller.label() != SIDEBAR_LABEL {
@@ -2079,7 +2105,7 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     if caller.label() != EDITOR_LABEL {
         return None;
     }
-    let (settings, overlay_generation, editor_generation, mut target, can_delete) = {
+    let (settings, overlay_generation, editor_generation, mut target, can_delete, accent_color) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
         if st.minimized {
@@ -2097,6 +2123,7 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
             st.editor_generation,
             target,
             can_delete,
+            st.config.accent_color().to_owned(),
         )
     };
     let mut loa_logs_sync = None;
@@ -2125,6 +2152,7 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
         preview_url,
         can_delete,
         loa_logs_sync,
+        accent_color,
     })
 }
 
@@ -2732,6 +2760,9 @@ async fn check_for_update(app: AppHandle, caller: Webview) -> Result<UpdateCheck
         "Update check: current=v{}, latest=v{}, available={}, can_self_update={}",
         result.current_version, result.latest_version, result.update_available, result.can_self_update
     ));
+    if result.update_available {
+        let _ = app.emit_to(TITLEBAR_LABEL, "update-available", &result);
+    }
     Ok(result)
 }
 
@@ -3645,6 +3676,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             get_overlay_backdrop,
             get_settings_state,
             save_settings,
+            set_accent_color,
             fetch_website_icon,
             upload_custom_icon,
             save_app_entry,

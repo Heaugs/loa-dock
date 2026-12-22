@@ -14,6 +14,8 @@ pub const DEFAULT_HIBERNATE_AFTER_SECS: u64 = 60;
 pub const DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS: u64 = 60;
 pub const MAX_HIBERNATE_SECS: u64 = 86_400;
 
+pub const DEFAULT_ACCENT_COLOR: &str = "#6366f1";
+
 pub const INITIAL_WIDTH: f64 = 1400.0;
 pub const INITIAL_HEIGHT: f64 = 900.0;
 pub const MIN_WINDOW_WIDTH: u32 = 480;
@@ -528,8 +530,23 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     #[serde(default = "default_global_hotkey")]
     pub global_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
+}
+
+impl AppConfig {
+    pub fn accent_color(&self) -> &str {
+        self.accent_color.as_deref().unwrap_or(DEFAULT_ACCENT_COLOR)
+    }
+}
+
+/// Accepts exactly `#RRGGBB` because the value reaches CSS in every chrome webview.
+pub fn validate_accent_color(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| raw.to_ascii_lowercase())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -719,6 +736,7 @@ pub fn default_config() -> AppConfig {
         minimize_to_tray: true,
         close_to_tray: true,
         global_hotkey: default_global_hotkey(),
+        accent_color: None,
         apps: vec![
             AppConfigEntry {
                 id: "neria".to_string(),
@@ -968,6 +986,10 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
         minimize_to_tray: parsed.minimize_to_tray,
         close_to_tray: parsed.close_to_tray,
         global_hotkey: parsed.global_hotkey,
+        accent_color: parsed
+            .accent_color
+            .as_deref()
+            .and_then(validate_accent_color),
         apps: valid_apps,
     })
 }
@@ -1025,6 +1047,49 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_color_accepts_only_six_digit_hex() {
+        assert_eq!(validate_accent_color("#AbCdEf").as_deref(), Some("#abcdef"));
+        for invalid in [
+            "",
+            "#",
+            "#fff",
+            "6366f1",
+            "#6366f1ff",
+            "#6366g1",
+            " #6366f1",
+            "#6366f1 ",
+            "##6366f",
+            "#6366f1;",
+            "#+12345",
+            "#ééé",
+            "red",
+            "var(--x)",
+        ] {
+            assert_eq!(validate_accent_color(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn accent_color_defaults_round_trips_and_drops_invalid_values() {
+        let mut cfg = default_config();
+        assert_eq!(cfg.accent_color(), DEFAULT_ACCENT_COLOR);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("accentColor"));
+
+        cfg.accent_color = Some("#22C55E".to_owned());
+        let parsed = parse_config_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed.accent_color(), "#22c55e");
+        // Saving other settings must keep the accent.
+        let mut saved = parsed.clone();
+        AppSettings::from_config(&parsed).apply_to(&mut saved);
+        assert_eq!(saved, parsed);
+
+        cfg.accent_color = Some("url(https://evil.test)".to_owned());
+        let parsed = parse_config_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed.accent_color, None);
+        assert_eq!(parsed.apps, cfg.apps);
+    }
 
     #[test]
     fn custom_css_round_trips_and_is_omitted_when_blank() {

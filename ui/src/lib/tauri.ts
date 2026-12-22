@@ -1,0 +1,72 @@
+type Invoke = <T = unknown>(
+  command: string,
+  args?: Record<string, unknown> | ArrayBuffer,
+  options?: { headers: Record<string, string> },
+) => Promise<T>;
+type Listen = <T>(event: string, handler: (event: { payload: T }) => void) => Promise<() => void>;
+
+declare global {
+  interface Window {
+    __TAURI__: { core: { invoke: Invoke }; event: { listen: Listen } };
+    chrome?: { webview?: EventTarget };
+  }
+}
+
+export const invoke = window.__TAURI__.core.invoke;
+export const listen = window.__TAURI__.event.listen;
+
+export interface Tab {
+  id: string;
+  name: string;
+  icon: string;
+  keepAlive: boolean;
+  status: "active" | "awake" | "suspended" | "hibernated";
+  loading: boolean;
+}
+
+export interface RailState {
+  activeId: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  tabs: Tab[];
+  power: { awake: number; sleeping: number };
+  accentColor: string;
+}
+
+export interface UpdateInfo {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  canSelfUpdate: boolean;
+}
+
+export interface EditorContext {
+  settings: boolean;
+  overlayGeneration: number;
+  editorGeneration: number;
+  app: {
+    id: string;
+    name: string;
+    url: string;
+    icon: string;
+    keepAlive: boolean;
+    persistentReadFiles?: string[];
+    customCss?: string;
+  } | null;
+  previewUrl: string | null;
+  canDelete: boolean;
+  loaLogsSync: { detectedPath: string | null; legacyLinkPath: string | null; exists: boolean } | null;
+  accentColor: string;
+}
+
+export interface SettingsState {
+  settings: {
+    hibernateAfterSecs: number;
+    minimizedHibernateAfterSecs: number;
+    minimizeToTray: boolean;
+    closeToTray: boolean;
+    globalHotkey: string | null;
+  };
+  startWithWindows: boolean | null;
+  startupError: string | null;
+}

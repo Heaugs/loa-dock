@@ -28,11 +28,33 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Verify frontend JavaScript
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      # The Rust crates embed dist/ at compile time, so this must run before any cargo step.
+      - name: Check and build frontend
+        shell: pwsh
+        working-directory: ui
+        run: |
+          foreach ($step in @("install --frozen-lockfile", "check", "build")) {
+            Invoke-Expression "pnpm $step"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Verify frontend and scripts
         shell: pwsh
         run: |
-          foreach ($script in Get-ChildItem dist -Filter *.js -File) {
-            node --check $script.FullName
+          foreach ($script in @("check-dist-html", "check-persistent-read-files", "check-custom-css")) {
+            node "scripts/$script.mjs"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           node --check scripts/ed25519-release.mjs
