@@ -10,7 +10,7 @@
   import { Input } from "$lib/components/ui/input/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
-  import { invoke, listen, type EditorContext } from "$lib/tauri";
+  import { invoke, type EditorContext } from "$lib/tauri";
   import { cn } from "$lib/utils.js";
   import FormShell from "./form-shell.svelte";
   import { addReadFiles, httpsOrigin, NERIA_ORIGIN, parseUrl, websiteTabs } from "./read-files";
@@ -56,7 +56,6 @@
   );
   let iconBusy = $state(false);
   let iconDragging = $state(false);
-  let filesDragging = $state(false);
   let armed = $state<"delete" | "reset" | null>(null);
   let urlInput = $state<HTMLInputElement | null>(null);
   let fileInput: HTMLInputElement;
@@ -156,12 +155,12 @@
     iconStatus = "Using initials";
   }
 
-  function linkFile(command: "link_loa_logs_db" | "pick_persistent_read_file") {
+  function linkLoaLogs() {
     session.run(async () => {
-      const path = await invoke<string | null>(command, { editorGeneration });
+      const path = await invoke<string | null>("link_loa_logs_db", { editorGeneration });
       if (!path) return;
       files = addReadFiles(files, [path]);
-      toast.success("File linked. Save to apply.");
+      toast.success("LOA Logs linked. Save to apply.");
     });
   }
 
@@ -210,30 +209,6 @@
   onMount(() => {
     urlInput?.focus();
     urlInput?.select();
-    const listeners = [
-      listen<{ editorGeneration: number; hovering: boolean }>(
-        "editor-drag-state",
-        ({ payload }) => {
-          if (payload.editorGeneration !== editorGeneration || session.busy) return;
-          filesDragging = payload.hovering && syncAvailable;
-          if (filesDragging) tab = "sync";
-        },
-      ),
-      listen<{ editorGeneration: number; files: string[] }>(
-        "editor-read-files-dropped",
-        ({ payload }) => {
-          filesDragging = false;
-          if (payload.editorGeneration !== editorGeneration || !syncAvailable || session.busy) return;
-          tab = "sync";
-          files = addReadFiles(files, payload.files);
-          if (!payload.files.length) {
-            session.error =
-              "Drop a regular file using its full Windows path (up to 8 files). System aliases and folders are not supported.";
-          }
-        },
-      ),
-    ];
-    return () => listeners.forEach((listener) => listener.then((unlisten) => unlisten()));
   });
   onDestroy(() => clearTimeout(fetchTimer));
 </script>
@@ -389,9 +364,8 @@
           <SyncPanel
             bind:files
             sync={loaLogsSync}
-            dragging={filesDragging}
             busy={session.busy}
-            link={linkFile}
+            link={linkLoaLogs}
           />
         </div>
       </Tabs.Content>

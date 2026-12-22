@@ -19,7 +19,7 @@ use tauri::{AppHandle, Url, Webview, Window};
 mod persistent;
 #[cfg(windows)]
 pub use persistent::{
-    clear_file_permission, has_encounters_db, is_regular_read_file, pick_persistent_read_file,
+    clear_file_permission, has_encounters_db, is_regular_read_file,
     start_app_webview,
 };
 
@@ -551,8 +551,11 @@ mod global_hotkey {
                     } else {
                         if ready_tx.send(Ok(GetCurrentThreadId())).is_ok() {
                             let mut message = Message::default();
-                            while GetMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY) > 0 {
-                                if message.window == window && message.wparam == HOTKEY_ID as usize
+                            // No message filter: it would also hold back the WM_QUIT that `stop` posts.
+                            while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                                if message.message == WM_HOTKEY
+                                    && message.window == window
+                                    && message.wparam == HOTKEY_ID as usize
                                 {
                                     // Keep UI dispatch off this thread so it can always be joined.
                                     let app = app.clone();
@@ -1735,6 +1738,9 @@ pub fn attach_shortcut_hook<C, F>(
             }
             let mut vk = 0u32;
             if args.VirtualKey(&mut vk).is_err() {
+                return Ok(());
+            }
+            if label.as_str() == "app-editor" && crate::is_recording_hotkey(&app_handle) {
                 return Ok(());
             }
             let ctrl = GetKeyState(VK_CONTROL) < 0;

@@ -21,7 +21,7 @@ use webview2_com::{
     NavigationStartingEventHandler, PermissionRequestedEventHandler,
     SetPermissionStateCompletedHandler, WebMessageReceivedEventHandler,
 };
-use windows_core::{IUnknown, IUnknown_Vtbl, Interface, BOOL, GUID, HRESULT, HSTRING, PWSTR};
+use windows_core::{IUnknown, Interface, BOOL, HRESULT, HSTRING, PWSTR};
 
 const SHIM: &str = include_str!("../persistent-read-files.js");
 
@@ -30,129 +30,9 @@ thread_local! {
     static LIVE_GRANTS: RefCell<HashMap<String, Weak<Grant>>> = RefCell::default();
 }
 
-#[link(name = "ole32")]
-extern "system" {
-    fn CoInitializeEx(reserved: *mut c_void, mode: u32) -> HRESULT;
-    fn CoUninitialize();
-    fn CoCreateInstance(
-        clsid: *const GUID,
-        outer: *mut c_void,
-        class_context: u32,
-        iid: *const GUID,
-        object: *mut *mut c_void,
-    ) -> HRESULT;
-}
-
 #[link(name = "bcrypt")]
 extern "system" {
     fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
-}
-
-// COM vtable prefixes from the Windows SDK. The pinned direct dependency exposes windows-core.
-windows_core::imp::define_interface!(
-    IFileOpenDialog,
-    FileOpenDialogVtbl,
-    0xd57c7288_d4ad_4768_be02_9d969532d960
-);
-windows_core::imp::define_interface!(
-    IShellItem,
-    ShellItemVtbl,
-    0x43826d1e_e718_42ee_bc55_a1e261c37bfe
-);
-
-#[repr(C)]
-pub struct FileOpenDialogVtbl {
-    unknown: IUnknown_Vtbl,
-    show: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-    before_options: [usize; 5],
-    set_options: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
-    get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    before_result: [usize; 9],
-    get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-}
-
-#[repr(C)]
-pub struct ShellItemVtbl {
-    unknown: IUnknown_Vtbl,
-    before_name: [usize; 2],
-    get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut PWSTR) -> HRESULT,
-}
-
-pub fn pick_persistent_read_file() -> Result<Option<String>, String> {
-    // A fresh helper thread owns both the STA and dialog; no UI-thread wait or disabled parent.
-    unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) }
-        .ok()
-        .map_err(|_| "Could not initialize the file picker apartment.")?;
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-    let _apartment = Apartment;
-    const FILE_OPEN_DIALOG: GUID = GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
-    const CLSCTX_INPROC_SERVER: u32 = 1;
-    const FOS_NOCHANGEDIR: u32 = 0x8;
-    const FOS_FORCEFILESYSTEM: u32 = 0x40;
-    const FOS_PATHMUSTEXIST: u32 = 0x800;
-    const FOS_FILEMUSTEXIST: u32 = 0x1000;
-    const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
-    const CANCELED: HRESULT = HRESULT(0x8007_04c7_u32 as i32);
-
-    let pick = || -> windows_core::Result<Option<String>> {
-        unsafe {
-            let mut raw = std::ptr::null_mut();
-            CoCreateInstance(
-                &FILE_OPEN_DIALOG,
-                std::ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IFileOpenDialog::IID,
-                &mut raw,
-            )
-            .ok()?;
-            let dialog = IFileOpenDialog::from_raw(raw);
-            let vtbl = dialog.vtable();
-            let mut options = 0;
-            (vtbl.get_options)(raw, &mut options).ok()?;
-            (vtbl.set_options)(
-                raw,
-                options
-                    | FOS_FORCEFILESYSTEM
-                    | FOS_FILEMUSTEXIST
-                    | FOS_PATHMUSTEXIST
-                    | FOS_NOCHANGEDIR,
-            )
-            .ok()?;
-            let result = (vtbl.show)(raw, std::ptr::null_mut());
-            if result == CANCELED {
-                return Ok(None);
-            }
-            result.ok()?;
-            let mut item = std::ptr::null_mut();
-            (vtbl.get_result)(raw, &mut item).ok()?;
-            let shell_item = IShellItem::from_raw(item);
-            let vtbl = shell_item.vtable();
-            let mut path = PWSTR::null();
-            let result = (vtbl.get_display_name)(item, SIGDN_FILESYSPATH, &mut path);
-            let _owned = CoTaskMemPWSTR::from(path);
-            result.ok()?;
-            if path.is_null() {
-                return Err(windows_core::Error::from_hresult(HRESULT(
-                    0x8000_4003_u32 as i32,
-                )));
-            }
-            path.to_string()
-                .map(Some)
-                .map_err(|_| windows_core::Error::from_hresult(HRESULT(0x8007_0057_u32 as i32)))
-        }
-    };
-    let Some(raw) = pick().map_err(|_| "Could not open or read the Windows file picker.")? else {
-        return Ok(None);
-    };
-    sanitize_read_file(&raw)
-        .filter(|path| is_regular_read_file(path))
-        .map(Some)
-        .ok_or_else(|| "Select a regular file using its full Windows path.".to_owned())
 }
 
 pub fn is_regular_read_file(path: &str) -> bool {
@@ -796,18 +676,6 @@ mod tests {
         std::fs::write(&file, b"synthetic fixture").unwrap();
         assert!(is_regular_read_file(file.to_str().unwrap()));
         assert!(!is_regular_read_file(fixture.to_str().unwrap()));
-        assert_eq!(
-            crate::config::validate_editor_read_files(
-                &[
-                    fixture.clone(),
-                    file.clone(),
-                    file.clone(),
-                    fixture.join("missing.db")
-                ],
-                is_regular_read_file,
-            ),
-            [file.to_str().unwrap().to_owned()]
-        );
         std::fs::remove_file(&file).unwrap();
         assert!(!is_regular_read_file(file.to_str().unwrap()));
         std::fs::remove_dir(fixture).unwrap();

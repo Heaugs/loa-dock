@@ -16,6 +16,6 @@
 	bind:ref
 	data-slot="context-menu-group-heading"
 	data-inset={inset}
-	class={cn("text-muted-foreground px-2 text-[11px] font-medium data-inset:pl-8", className)}
+	class={cn("text-muted-foreground px-2 py-1 text-[11px] font-medium [@media(max-height:380px)]:py-0 data-inset:pl-8", className)}
 	{...restProps}
 />

@@ -180,25 +180,6 @@ pub fn is_persistent_read_files_eligible_url(url: &Url) -> bool {
     url.scheme() == "https" && url.origin().ascii_serialization() == "https://neria.lol"
 }
 
-pub fn validate_editor_read_files(
-    paths: &[PathBuf],
-    is_regular: impl Fn(&str) -> bool,
-) -> Vec<String> {
-    let mut files = Vec::new();
-    for path in paths {
-        let Some(file) = path.to_str().and_then(sanitize_read_file) else {
-            continue;
-        };
-        if !files.iter().any(|old: &String| same_read_path(old, &file)) && is_regular(&file) {
-            files.push(file);
-            if files.len() == MAX_PERSISTENT_READ_FILES {
-                break;
-            }
-        }
-    }
-    files
-}
-
 pub fn read_files_authorized_for_save(
     files: &[String],
     saved: &[String],
@@ -1228,24 +1209,6 @@ mod tests {
             vec![r"C:\data\file.db".into()]
         )
         .is_empty());
-    }
-
-    #[test]
-    fn drop_validation_filters_invalid_paths_directories_missing_and_duplicates_before_cap() {
-        let mut paths = vec![
-            PathBuf::from(r"relative.db"),
-            PathBuf::from(r"C:\data\folder"),
-            PathBuf::from(r"C:\data\missing.db"),
-            PathBuf::from("C:\\data\\bad\0.db"),
-        ];
-        paths.extend((0..12).map(|i| PathBuf::from(format!(r"C:\data\{i}.db"))));
-        paths.insert(5, PathBuf::from(r"c:\DATA\0.DB"));
-        let files = validate_editor_read_files(&paths, |path| {
-            !path.ends_with("folder") && !path.ends_with("missing.db")
-        });
-        assert_eq!(files.len(), MAX_PERSISTENT_READ_FILES);
-        assert_eq!(files[0], r"C:\data\0.db");
-        assert_eq!(files[7], r"C:\data\7.db");
     }
 
     #[test]

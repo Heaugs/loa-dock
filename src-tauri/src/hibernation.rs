@@ -164,6 +164,8 @@ pub struct AppState {
     pub editor_view: Option<EditorView>,
     pub editor_generation: u64,
     pub editor_picked_read_files: Vec<String>,
+    /// Editor generation whose shortcut field is capturing keys, so closing Settings ends it.
+    pub hotkey_recording: Option<u64>,
     pub pending_app_save: Option<PendingAppSave>,
     pub editor_close: EditorCloseRecovery,
     pub overlay_backdrop: OverlayBackdrop,
@@ -207,6 +209,12 @@ impl AppState {
                     && Url::parse(&entry.url)
                         .is_ok_and(|url| is_persistent_read_files_eligible_url(&url))
             })
+    }
+
+    pub fn is_recording_hotkey(&self) -> bool {
+        !self.minimized
+            && matches!(self.editor_view, Some(EditorView::Settings(_)))
+            && self.hotkey_recording == Some(self.editor_generation)
     }
 
     // Callers validate disk metadata before taking SharedState; only native selections enter here.
@@ -602,6 +610,7 @@ mod tests {
             editor_view: None,
             editor_generation: 0,
             editor_picked_read_files: Vec::new(),
+            hotkey_recording: None,
             pending_app_save: None,
             editor_close: EditorCloseRecovery::default(),
             overlay_backdrop: OverlayBackdrop::default(),
@@ -770,6 +779,21 @@ mod tests {
         state.shutting_down = true;
         assert!(!state.claim_editor_close_retry(generation));
         assert!(state.schedule_editor_close_retry().is_none());
+    }
+
+    #[test]
+    fn hotkey_recording_ends_with_its_settings_view() {
+        let mut state = make_test_state("neria");
+        state.editor_generation = 4;
+        state.hotkey_recording = Some(4);
+        assert!(!state.is_recording_hotkey());
+        state.editor_view = Some(EditorView::Settings(None));
+        assert!(state.is_recording_hotkey());
+        state.minimized = true;
+        assert!(!state.is_recording_hotkey());
+        state.minimized = false;
+        state.editor_generation = 5;
+        assert!(!state.is_recording_hotkey());
     }
 
     #[test]

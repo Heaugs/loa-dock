@@ -2,27 +2,23 @@
 <script lang="ts">
   import DatabaseIcon from "@lucide/svelte/icons/database";
   import FileIcon from "@lucide/svelte/icons/file";
-  import PlusIcon from "@lucide/svelte/icons/plus";
   import * as Accordion from "$lib/components/ui/accordion/index.js";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
-  import type { EditorContext } from "$lib/tauri";
-  import { cn } from "$lib/utils.js";
+  import { invoke, type EditorContext } from "$lib/tauri";
   import { linkedDatabase, MAX_READ_FILES, sameReadPath } from "./read-files";
 
   let {
     files = $bindable(),
     sync,
-    dragging,
     busy,
     link,
   }: {
     files: string[];
     sync: EditorContext["loaLogsSync"];
-    dragging: boolean;
     busy: boolean;
-    link: (command: "link_loa_logs_db" | "pick_persistent_read_file") => void;
+    link: () => void;
   } = $props();
 
   let list = $state<HTMLUListElement | null>(null);
@@ -67,7 +63,7 @@
       {:else if sync?.exists}
         Link <code>encounters.db</code> so Neria can sync your encounters.
       {:else}
-        Launch LOA Logs once, or link a file below.
+        Launch LOA Logs once, then open this window again.
       {/if}
     </Card.Description>
     <Card.Action>
@@ -83,7 +79,8 @@
         <Button
           size="sm"
           disabled={busy || !sync?.exists || full}
-          onclick={() => link("link_loa_logs_db")}>Enable Auto-Sync</Button
+          bind:ref={linkButton}
+          onclick={() => link()}>Enable Auto-Sync</Button
         >
       {/if}
     </Card.Action>
@@ -115,33 +112,21 @@
   </ul>
 {/if}
 
-<div
-  class={cn(
-    "flex items-center justify-between gap-3 rounded-lg border border-dashed px-3 py-2 transition-colors",
-    dragging && "border-dock-accent bg-dock-accent/10",
-  )}
->
-  <p class="text-muted-foreground text-xs">Drop another file here, or choose one.</p>
-  <Button
-    bind:ref={linkButton}
-    variant="outline"
-    size="sm"
-    disabled={busy || full}
-    onclick={() => link("pick_persistent_read_file")}
-  >
-    <PlusIcon data-icon="inline-start" />Link File...
-  </Button>
-</div>
-
 <Accordion.Root type="single">
   <Accordion.Item value="faq">
     <Accordion.Trigger class="py-2">How does read-only auto-sync work?</Accordion.Trigger>
     <Accordion.Content class="text-muted-foreground text-xs">
-      LOA Dock creates a zero-space link at <code>%USERPROFILE%\NeriaData\encounters.db</code>
-      pointing to your <code>LOA Logs\encounters.db</code>. The link sits outside
-      <code>AppData\Local</code> because Chromium blocks files there. Only
-      <code>neria.lol</code> gets access, and it is read-only, so your LOA Logs database is never modified.
-      Permission persists across restarts.
+      LOA Dock applies
+      <button
+        type="button"
+        class="text-foreground hover:text-dock-accent focus-visible:ring-ring rounded-sm font-medium underline underline-offset-3 transition-colors outline-none focus-visible:ring-2"
+        title="Open Niome's message in Discord"
+        onclick={() => invoke("open_niome_discord")}>Niome</button
+      >'s suggestion automatically by creating a link at
+      <code>%USERPROFILE%\NeriaData\encounters.db</code> pointing to your
+      <code>LOA Logs\encounters.db</code>. Keeping it outside <code>AppData\Local</code> gets around
+      Chromium blocking files there. Only <code>neria.lol</code> gets read-only access, so it cannot modify
+      your LOA Logs database, and that permission persists across restarts.
     </Accordion.Content>
   </Accordion.Item>
 </Accordion.Root>

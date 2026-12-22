@@ -479,6 +479,7 @@ console.log("Persistent read-only file shim checks passed.");
 globalThis.$state = (value) => value;
 const { addReadFiles, httpsOrigin, linkedDatabase, MAX_READ_FILES, websiteTabs } =
   await import("../ui/src/editor/read-files.ts");
+const { hotkeyFromKey, isHotkeyKeyIgnored } = await import("../ui/src/editor/hotkey.ts");
 const { EditorSession } = await import("../ui/src/editor/session.svelte.ts");
 const tabNames = (saved, url) => websiteTabs(saved, url).map(({ value }) => value).join();
 
@@ -505,6 +506,27 @@ assert.equal(linkedDatabase([detectedPath], sync), detectedPath);
 assert.equal(linkedDatabase([legacyLinkPath.toLowerCase()], sync), legacyLinkPath.toLowerCase());
 assert.equal(linkedDatabase([detectedPath], null), undefined);
 assert.equal(linkedDatabase(["C:\\other.db"], { detectedPath: null, legacyLinkPath: null, exists: false }), undefined);
+
+const press = (key, keyCode, mods = "", type = "keydown") => ({
+  type, key, keyCode,
+  ctrlKey: mods.includes("C"), altKey: mods.includes("A"), shiftKey: mods.includes("S"), metaKey: mods.includes("W"),
+});
+for (const [event, hotkey, held] of [
+  [press("L", 76, "CS"), "Ctrl+Shift+L", ""], [press("k", 75, "CA"), "Ctrl+Alt+K", ""],
+  [press("!", 49, "CS"), "Ctrl+Shift+1", ""], [press("F12", 123, "CASW"), "Ctrl+Alt+Shift+Win+F12", ""],
+  [press("F9", 120, "S"), "Shift+F9", ""], [press(" ", 32, "A"), "Alt+Space", ""],
+  [press("Tab", 9, "C"), "Ctrl+Tab", ""], [press("Dead", 192, "C"), "Ctrl+`", ""],
+  [press("Shift", 16, "CS"), undefined, "Ctrl+Shift+"], [press("Shift", 16, "C", "keyup"), undefined, "Ctrl+"],
+  [press("l", 76), undefined, ""], [press("F", 70, "S"), undefined, "Shift+"], [press("ArrowUp", 38, "C"), undefined, "Ctrl+"],
+]) {
+  const result = hotkeyFromKey(event);
+  assert.equal(result.hotkey, hotkey, JSON.stringify(event));
+  assert.equal(result.held, held, JSON.stringify(event));
+}
+for (const event of [press("Tab", 9), press("Tab", 9, "S"), press("Enter", 13), press("Escape", 27), press("F4", 115, "A")]) {
+  assert.equal(isHotkeyKeyIgnored(event), true, JSON.stringify(event));
+}
+assert.equal(isHotkeyKeyIgnored(press("Tab", 9, "C")), false);
 
 const nine = Array.from({ length: 9 }, (_, index) => `C:\\file${index}.db`);
 assert.equal(MAX_READ_FILES, 8);
@@ -552,4 +574,4 @@ function heldSave() {
   assert.match(session.error, /unsaved CSS/);
   assert.equal(session.beginClose(), true, "Cancel still discards unsaved CSS");
 }
-console.log("Editor checks passed: exact origin gate, link states, file cap, save/close ordering, failed-save recovery and busy guards.");
+console.log("Editor checks passed: exact origin gate, link states, file cap, shortcut keys, save/close ordering, failed-save recovery and busy guards.");

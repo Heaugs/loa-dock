@@ -62,8 +62,8 @@ use tauri::{
     ipc::{InvokeBody, Request, Response},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
-    AppHandle, DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize,
-    Position, Rect, Size, Url, Webview, WebviewEvent, WebviewUrl, Window, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize,
+    Position, Rect, Size, Url, Webview, WebviewUrl, Window, WindowEvent,
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
@@ -74,6 +74,8 @@ const TITLEBAR_HEIGHT: f64 = 32.0;
 const TITLEBAR_LABEL: &str = "titlebar";
 const SIDEBAR_LABEL: &str = "sidebar";
 const EDITOR_LABEL: &str = "app-editor";
+const NIOME_DISCORD_URL: &str =
+    "https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283";
 const OVERLAY_REVEAL_TIMEOUT: Duration = Duration::from_millis(280);
 const MAX_CHROME_RECOVERY_ATTEMPTS: u8 = 3;
 // Dark background painted by every webview before its page renders (avoids white flashes).
@@ -1831,12 +1833,6 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 return;
             }
         };
-        let drop_app = app.clone();
-        editor.on_webview_event(move |event| {
-            if let WebviewEvent::DragDrop(event) = event {
-                handle_editor_drag_drop(&drop_app, event);
-            }
-        });
         let _ = editor.set_zoom(DEFAULT_ZOOM);
         attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
         attach_process_failed_hook(
@@ -2018,8 +2014,32 @@ fn register_global_hotkey(
     value: Option<&str>,
 ) -> Result<Option<GlobalHotkey>, String> {
     GlobalHotkey::start(app.clone(), value, |handle| {
-        handle_tray_action(handle, TrayAction::ToggleWindow);
+        // Windows keeps the registered combination from the page, so hand it to the recorder.
+        if is_recording_hotkey(handle) {
+            let hotkey = lock_state(&handle.state::<SharedState>())
+                .config
+                .global_hotkey
+                .clone();
+            let _ = handle.emit_to(EDITOR_LABEL, "hotkey-pressed", hotkey);
+        } else {
+            handle_tray_action(handle, TrayAction::ToggleWindow);
+        }
     })
+}
+
+/// True while the shortcut field in Settings is capturing keys.
+pub(crate) fn is_recording_hotkey(app: &AppHandle) -> bool {
+    lock_state(&app.state::<SharedState>()).is_recording_hotkey()
+}
+
+#[tauri::command]
+fn set_hotkey_recording(app: AppHandle, caller: Webview, recording: bool) {
+    if caller.label() != EDITOR_LABEL {
+        return;
+    }
+    let shared = app.state::<SharedState>();
+    let mut st = lock_state(&shared);
+    st.hotkey_recording = recording.then_some(st.editor_generation);
 }
 
 #[cfg(windows)]
@@ -2278,6 +2298,17 @@ fn editor_generation(app: &AppHandle) -> Result<u64, String> {
         .ok_or_else(|| "Editor is closed.".to_string())
 }
 
+/// Takes no URL: the page can only open this one link.
+#[tauri::command]
+fn open_niome_discord(caller: Webview) {
+    if caller.label() != EDITOR_LABEL {
+        return;
+    }
+    if let Ok(url) = Url::parse(NIOME_DISCORD_URL) {
+        open_in_system_browser(&url);
+    }
+}
+
 #[tauri::command]
 async fn link_loa_logs_db(
     app: AppHandle,
@@ -2321,92 +2352,6 @@ async fn link_loa_logs_db(
     {
         let _ = (app, editor_generation);
         Err("Persistent file linking is only supported on Windows.".to_owned())
-    }
-}
-
-fn handle_editor_drag_drop(app: &AppHandle, event: &DragDropEvent) {
-    let generation = {
-        let shared = app.state::<SharedState>();
-        let st = lock_state(&shared);
-        st.can_link_read_files(st.editor_generation)
-            .then_some(st.editor_generation)
-    };
-    let Some(generation) = generation else {
-        return;
-    };
-    let hovering = matches!(
-        event,
-        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. }
-    );
-    let _ = app.emit_to(
-        EDITOR_LABEL,
-        "editor-drag-state",
-        serde_json::json!({
-            "editorGeneration": generation, "hovering": hovering,
-        }),
-    );
-    #[cfg(windows)]
-    if let DragDropEvent::Drop { paths, .. } = event {
-        let paths = paths.clone();
-        let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            // Canonicalization and metadata can block on disk/network; never hold SharedState here.
-            let files = config::validate_editor_read_files(&paths, platform::is_regular_read_file);
-            let accepted = {
-                let shared = app.state::<SharedState>();
-                let mut st = lock_state(&shared);
-                st.register_editor_read_files(generation, files)
-            };
-            let _ = app.emit_to(
-                EDITOR_LABEL,
-                "editor-read-files-dropped",
-                serde_json::json!({
-                    "editorGeneration": generation, "files": accepted,
-                }),
-            );
-        });
-    }
-}
-
-#[tauri::command]
-async fn pick_persistent_read_file(
-    app: AppHandle,
-    caller: Webview,
-    editor_generation: u64,
-) -> Result<Option<String>, String> {
-    if caller.label() != EDITOR_LABEL {
-        return Err("Unauthorized".to_owned());
-    }
-    #[cfg(windows)]
-    {
-        if !lock_state(&app.state::<SharedState>()).can_link_read_files(editor_generation) {
-            return Err("Open https://neria.lol for editing before linking a file.".to_owned());
-        }
-        let (tx, mut rx) = tauri::async_runtime::channel(1);
-        thread::Builder::new()
-            .name("read-file-picker-sta".into())
-            .spawn(move || {
-                let result = platform::pick_persistent_read_file().and_then(|path| {
-                    let shared = app.state::<SharedState>();
-                    let mut st = lock_state(&shared);
-                    if !st.can_link_read_files(editor_generation) {
-                        return Err("Editor context changed.".to_owned());
-                    }
-                    let accepted = st
-                        .register_editor_read_files(editor_generation, path.into_iter().collect());
-                    Ok(accepted.into_iter().next())
-                });
-                let _ = tx.try_send(result);
-            })
-            .map_err(|_| "Could not start the file picker.".to_owned())?;
-        rx.recv()
-            .await
-            .ok_or_else(|| "The file picker was closed.".to_owned())?
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (app, editor_generation);
-        Err("Persistent read-only files require Windows.".to_owned())
     }
 }
 
@@ -3695,11 +3640,12 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             get_settings_state,
             save_settings,
             set_accent_color,
+            set_hotkey_recording,
             fetch_website_icon,
             upload_custom_icon,
             save_app_entry,
-            pick_persistent_read_file,
             link_loa_logs_db,
+            open_niome_discord,
             delete_app_entry,
             reset_default_apps,
             get_app_version,
@@ -3772,6 +3718,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     editor_view: None,
                     editor_generation: 0,
                     editor_picked_read_files: Vec::new(),
+                    hotkey_recording: None,
                     pending_app_save: None,
                     editor_close: Default::default(),
                     overlay_backdrop: Default::default(),

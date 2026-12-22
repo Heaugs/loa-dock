@@ -138,6 +138,9 @@
           Move down
         </ContextMenu.Item>
         <ContextMenu.Item onSelect={() => run("edit-app")}>Edit...</ContextMenu.Item>
+      </ContextMenu.Group>
+      <ContextMenu.Separator />
+      <ContextMenu.Group aria-label="Remove website">
         <ContextMenu.Item
           variant="destructive"
           disabled={!menu.canRemove}

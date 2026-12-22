@@ -6,9 +6,10 @@
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import * as ToggleGroup from "$lib/components/ui/toggle-group/index.js";
-  import { invoke, type SettingsState } from "$lib/tauri";
+  import { invoke, listen, type SettingsState } from "$lib/tauri";
   import AppearancePanel from "./appearance-panel.svelte";
   import FormShell from "./form-shell.svelte";
+  import { hotkeyFromKey, isHotkeyKeyIgnored } from "./hotkey";
   import type { EditorSession } from "./session.svelte";
 
   const DEFAULT_HOTKEY = "Ctrl+Shift+L";
@@ -37,6 +38,9 @@
   let hotkeyEnabled = $state(Boolean(settings?.globalHotkey));
   let hotkey = $state(settings?.globalHotkey ?? DEFAULT_HOTKEY);
   let hotkeyInput = $state<HTMLElement | null>(null);
+  let recording = $state(false);
+  /** Modifiers held so far, shown while waiting for the final key. */
+  let held = $state("");
 
   const disabled = $derived(!initial || session.busy);
   const hotkeyInvalid = $derived(session.error.startsWith("Invalid global hotkey"));
@@ -49,6 +53,14 @@
   onMount(() => {
     // svelte-ignore state_referenced_locally
     if (typeof loaded === "string") session.error = loaded;
+    // The current hotkey never reaches the page as key events; Rust reports it instead.
+    const listener = listen<string | null>("hotkey-pressed", ({ payload }) => {
+      if (!recording || !payload) return;
+      hotkey = payload;
+      held = "";
+      clearHotkeyError();
+    });
+    return () => listener.then((unlisten) => unlisten());
   });
 
   async function save(form: HTMLFormElement) {
@@ -61,6 +73,7 @@
     }
     session.error = "";
     session.busy = true;
+    setRecording(false);
     const startup = initial?.startWithWindows ?? null;
     try {
       // Rust closes this WebView after a successful save.
@@ -84,6 +97,25 @@
         hotkeyInput?.focus();
       }
     }
+  }
+
+  function setRecording(value: boolean) {
+    held = "";
+    if (recording === value) return;
+    recording = value;
+    invoke("set_hotkey_recording", { recording: value });
+  }
+
+  function onHotkeyKey(event: KeyboardEvent) {
+    if (!recording || isHotkeyKeyIgnored(event)) return;
+    event.preventDefault();
+    // Releasing the keys of a finished combination changes nothing.
+    if (event.type === "keyup" && !held) return;
+    const result = hotkeyFromKey(event);
+    held = result.held;
+    if (!result.hotkey) return;
+    hotkey = result.hotkey;
+    clearHotkeyError();
   }
 
   function clearHotkeyError() {
@@ -236,14 +268,22 @@
             <Input
               id="global-hotkey"
               bind:ref={hotkeyInput}
-              bind:value={hotkey}
-              placeholder={DEFAULT_HOTKEY}
-              autocomplete="off"
-              spellcheck={false}
+              value={held || hotkey}
+              readonly
+              class="cursor-pointer font-mono"
+              aria-describedby="hotkey-hint"
               disabled={disabled || !hotkeyEnabled}
               aria-invalid={hotkeyInvalid}
-              oninput={clearHotkeyError}
+              onfocus={() => setRecording(true)}
+              onblur={() => setRecording(false)}
+              onkeydown={onHotkeyKey}
+              onkeyup={onHotkeyKey}
             />
+            <Field.Description id="hotkey-hint">
+              {recording
+                ? "Press Ctrl, Alt or Win with a letter, number, F1–F12, Space, Tab or `."
+                : "Click the field, then press the keys you want."}
+            </Field.Description>
           </Field.Field>
         </Field.Group>
       </Card.Content>
