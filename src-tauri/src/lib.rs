@@ -3904,6 +3904,19 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 titlebar_size(initial_logical),
             )?;
 
+            // GTK gives no webview the keyboard at startup, so shortcuts would need a click first.
+            #[cfg(target_os = "linux")]
+            {
+                let label = {
+                    let shared = app.state::<SharedState>();
+                    let st = lock_state(&shared);
+                    st.live_labels.get(&st.active_id).cloned()
+                };
+                if let Some(active) = label.and_then(|label| app.get_webview(&label)) {
+                    let _ = active.set_focus();
+                }
+            }
+
             // Re-apply decorations(false) at runtime: guarantees the native caption is gone and,
             // in multi-webview windows (where Tauri skips it at creation), attaches Tauri's
             // undecorated resize handler on top of the title bar: a thin top-edge resize strip.

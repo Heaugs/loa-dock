@@ -147,7 +147,7 @@ jobs:
           chmod 755 "$INSTALLER"
           status=0
           xvfb-run -a dbus-run-session -- timeout --kill-after=10 30 "$INSTALLER" || status=$?
-          cat ~/.config/com.local.loadock/logs/session.log
+          cat ~/.config/com.local.dualwebapp/logs/session.log
           if [ "$status" -ne 124 ]; then
             echo "The AppImage stopped early with exit code $status."
             exit 1
