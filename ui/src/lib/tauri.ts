@@ -30,6 +30,7 @@ export interface RailState {
   canGoForward: boolean;
   tabs: Tab[];
   accentColor: string;
+  language: string;
 }
 
 export interface UpdateInfo {
@@ -56,6 +57,7 @@ export interface EditorContext {
   canDelete: boolean;
   loaLogsSync: { detectedPath: string | null; legacyLinkPath: string | null; exists: boolean } | null;
   accentColor: string;
+  language: string;
 }
 
 export interface SettingsState {

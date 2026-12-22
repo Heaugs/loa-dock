@@ -14,7 +14,7 @@ use crate::{
         default_config, files_for_app_save, is_persistent_read_files_eligible_url,
         is_valid_icon_ref, load_or_init_config, load_session_state, move_app_by_offset,
         normalize_user_url, reorder_apps_in_place, same_read_path, save_config, save_session_state,
-        slugify_unique_id, AppConfigEntry, AppSettings, SessionState, WindowBounds, DEFAULT_ZOOM,
+        slugify_unique_id, AppConfigEntry, AppSettings, Language, SessionState, WindowBounds, DEFAULT_ZOOM,
         INITIAL_HEIGHT, INITIAL_WIDTH,
     },
     hibernation::{
@@ -612,17 +612,12 @@ fn current_app_count(app: &AppHandle) -> usize {
 fn sync_tray_menu(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let (branding, apps, minimize, close) = {
+        let (branding, config) = {
             let shared = handle.state::<SharedState>();
             let st = lock_state(&shared);
-            (
-                st.branding,
-                st.config.apps.clone(),
-                st.config.minimize_to_tray,
-                st.config.close_to_tray,
-            )
+            (st.branding, st.config.clone())
         };
-        refresh_tray_menu(&handle, branding, &apps, minimize, close);
+        refresh_tray_menu(&handle, branding, &config);
     });
 }
 
@@ -1529,6 +1524,7 @@ struct EditorContext {
     can_delete: bool,
     loa_logs_sync: Option<config::LoaLogsSyncInfo>,
     accent_color: String,
+    language: Language,
 }
 
 #[derive(Serialize)]
@@ -2111,9 +2107,8 @@ fn save_settings(
             }
         }
         if !warnings.is_empty() {
-            let warning = warnings.join(" ");
-            log_warn(&warning);
-            let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warning);
+            log_warn(warnings.join(" "));
+            let _ = app.emit_to(TITLEBAR_LABEL, "settings-warning", warnings);
         }
     }
     #[cfg(not(windows))]
@@ -2148,6 +2143,31 @@ fn set_accent_color(app: AppHandle, caller: Webview, color: String) -> Result<()
     Ok(())
 }
 
+// Applied and saved at once, like the accent; the rail state carries it to the sidebar and titlebar.
+#[tauri::command]
+fn set_language(app: AppHandle, caller: Webview, language: String) -> Result<(), String> {
+    if caller.label() != EDITOR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let language =
+        Language::parse(&language).ok_or_else(|| "Unsupported language.".to_owned())?;
+    let shared = app.state::<SharedState>();
+    let (dir, mut config) = {
+        let st = lock_state(&shared);
+        if !matches!(st.editor_view, Some(EditorView::Settings(_))) {
+            return Err("Settings are closed.".to_owned());
+        }
+        (st.config_dir.clone(), st.config.clone())
+    };
+    config.language = language;
+    // Synchronous IPC runs on the UI thread alongside the other config writers.
+    save_config(&dir, &config).map_err(|error| format!("Could not save the language: {error}"))?;
+    lock_state(&shared).config.language = language;
+    emit_rail_state(&app);
+    sync_tray_menu(&app);
+    Ok(())
+}
+
 #[tauri::command]
 async fn close_app_editor(app: AppHandle, caller: Webview, saved_editor_generation: Option<u64>) {
     if caller.label() != EDITOR_LABEL && caller.label() != SIDEBAR_LABEL {
@@ -2171,7 +2191,15 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
     if caller.label() != EDITOR_LABEL {
         return None;
     }
-    let (settings, overlay_generation, editor_generation, mut target, can_delete, accent_color) = {
+    let (
+        settings,
+        overlay_generation,
+        editor_generation,
+        mut target,
+        can_delete,
+        accent_color,
+        language,
+    ) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
         if st.minimized {
@@ -2190,6 +2218,7 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
             target,
             can_delete,
             st.config.accent_color().to_owned(),
+            st.config.language,
         )
     };
     let mut loa_logs_sync = None;
@@ -2219,6 +2248,7 @@ fn get_editor_context(app: AppHandle, caller: Webview) -> Option<EditorContext> 
         can_delete,
         loa_logs_sync,
         accent_color,
+        language,
     })
 }
 
@@ -2631,7 +2661,11 @@ fn finish_app_save(app: &AppHandle, pending: PendingAppSave) {
     emit_rail_state(app);
     emit_rail_announcement(
         app,
-        format!("{} {name}", if is_new { "Added" } else { "Updated" }),
+        if is_new {
+            format!("Added {name}")
+        } else {
+            format!("Updated {name}")
+        },
     );
 }
 
@@ -3640,6 +3674,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             get_settings_state,
             save_settings,
             set_accent_color,
+            set_language,
             set_hotkey_recording,
             fetch_website_icon,
             upload_custom_icon,
@@ -3706,9 +3741,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
 
             let startup_plan = plan_startup_tabs(&cfg.apps, session.last_active_app_id.as_deref());
             let keep_alive_ids = keep_alive_ids_from_apps(&cfg.apps);
-            let tray_apps = cfg.apps.clone();
-            let tray_minimize = cfg.minimize_to_tray;
-            let tray_close = cfg.close_to_tray;
+            let tray_config = cfg.clone();
 
             app.manage(SharedState {
                 inner: Mutex::new(AppState {
@@ -3818,9 +3851,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             let _ = setup_tray(
                 app.handle(),
                 branding,
-                &tray_apps,
-                tray_minimize,
-                tray_close,
+                &tray_config,
                 |handle| {
                     let shared = handle.state::<SharedState>();
                     let apps = lock_state(&shared).config.apps.clone();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(
@@ -480,6 +480,10 @@ globalThis.$state = (value) => value;
 const { addReadFiles, httpsOrigin, linkedDatabase, MAX_READ_FILES, websiteTabs } =
   await import("../ui/src/editor/read-files.ts");
 const { hotkeyFromKey, isHotkeyKeyIgnored } = await import("../ui/src/editor/hotkey.ts");
+const { en } = await import("../ui/src/lib/i18n/en.ts");
+const { ptBR } = await import("../ui/src/lib/i18n/pt-br.ts");
+const { rustPtBR } = await import("../ui/src/lib/i18n/rust-pt-br.ts");
+const { translateRust } = await import("../ui/src/lib/i18n/rust.ts");
 const { EditorSession } = await import("../ui/src/editor/session.svelte.ts");
 const tabNames = (saved, url) => websiteTabs(saved, url).map(({ value }) => value).join();
 
@@ -570,8 +574,33 @@ function heldSave() {
 {
   const session = new EditorSession();
   session.cssDirty = true;
-  assert.equal(session.canDismiss(), false);
+  assert.equal(session.canDismiss("unsaved CSS"), false);
   assert.match(session.error, /unsaved CSS/);
   assert.equal(session.beginClose(), true, "Cancel still discards unsaved CSS");
 }
+
+// TypeScript checks that both languages have the same keys; the placeholders are checked here.
+const placeholders = (text) => (text.match(/\{\w*\}/g) ?? []).sort().join();
+for (const key of Object.keys(en)) {
+  assert.ok(ptBR[key].trim(), `${key}: empty translation`);
+  assert.equal(placeholders(ptBR[key]), placeholders(en[key]), `${key}: placeholders differ`);
+}
+const rustSource = readdirSync(new URL("../src-tauri/src/", import.meta.url), { recursive: true })
+  .filter((file) => file.endsWith(".rs"))
+  .map((file) => readFileSync(new URL(`../src-tauri/src/${file.replaceAll("\\", "/")}`, import.meta.url), "utf8"))
+  .join("\n");
+for (const [source, text] of Object.entries(rustPtBR)) {
+  assert.ok(rustSource.includes(JSON.stringify(source)), `no longer in the Rust sources: ${source}`);
+  assert.equal(placeholders(text), placeholders(source), `${source}: placeholders differ`);
+}
+const rust = (message) => translateRust(message, rustPtBR);
+assert.equal(rust("Moved Up {x} to position 2"), "Up {x} movido para a posição 2");
+assert.equal(
+  rust("Invalid global hotkey: unsupported key."),
+  "Atalho global inválido: tecla não compatível.",
+);
+assert.equal(rust("Could not save settings: os error 5"), "Não foi possível salvar as configurações: os error 5");
+assert.equal(rust("Removed Website not found."), "Website not found. removido", "app names stay as they are");
+assert.equal(rust("something new"), "something new");
+console.log(`i18n checks passed: ${Object.keys(en).length} UI strings and ${Object.keys(rustPtBR).length} Rust messages.`);
 console.log("Editor checks passed: exact origin gate, link states, file cap, shortcut keys, save/close ordering, failed-save recovery and busy guards.");

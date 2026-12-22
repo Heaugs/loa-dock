@@ -1,7 +1,7 @@
 use crate::{
     config::{
         is_persistent_read_files_eligible_url, same_read_path, sanitize_read_file, AppConfig,
-        AppConfigEntry, WindowBounds, ZoomStep, MAX_PERSISTENT_READ_FILES,
+        AppConfigEntry, Language, WindowBounds, ZoomStep, MAX_PERSISTENT_READ_FILES,
     },
     AppBranding, ChromeRecovery,
 };
@@ -50,6 +50,7 @@ pub struct RailState {
     pub tabs: Vec<TabStateInfo>,
     pub power: TabPowerSummary,
     pub accent_color: String,
+    pub language: Language,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -520,6 +521,7 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         tabs,
         power,
         accent_color: st.config.accent_color().to_owned(),
+        language: st.config.language,
     }
 }
 

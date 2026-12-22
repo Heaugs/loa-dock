@@ -1,11 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { toast } from "svelte-sonner";
   import * as Card from "$lib/components/ui/card/index.js";
   import * as Field from "$lib/components/ui/field/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
+  import { LanguageSwitcher } from "$lib/components/ui/language-switcher/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import * as ToggleGroup from "$lib/components/ui/toggle-group/index.js";
+  import { applyLanguage, fromRust, i18n, LANGUAGES, t } from "$lib/i18n/index.svelte";
   import { invoke, listen, type SettingsState } from "$lib/tauri";
   import AppearancePanel from "./appearance-panel.svelte";
   import FormShell from "./form-shell.svelte";
@@ -14,10 +17,10 @@
 
   const DEFAULT_HOTKEY = "Ctrl+Shift+L";
   const PRESETS = [
-    { seconds: 15, label: "Aggressive", hint: "15 s" },
-    { seconds: 60, label: "Balanced", hint: "60 s" },
-    { seconds: 300, label: "Relaxed", hint: "5 min" },
-  ];
+    { seconds: 15, label: "settings.aggressive", hint: "15 s" },
+    { seconds: 60, label: "settings.balanced", hint: "60 s" },
+    { seconds: 300, label: "settings.relaxed", hint: "5 min" },
+  ] as const;
 
   let {
     state: loaded,
@@ -65,9 +68,15 @@
 
   async function save(form: HTMLFormElement) {
     if (disabled) return;
+    const timers = [...form.querySelectorAll<HTMLInputElement>("input[type=number]")];
+    for (const input of timers) input.setCustomValidity("");
     if (!form.checkValidity()) {
       tab = "general";
       await tick();
+      // The browser writes its own message in the Windows language.
+      for (const input of timers) {
+        if (!input.validity.valid) input.setCustomValidity(t("settings.timerInvalid"));
+      }
       form.reportValidity();
       return;
     }
@@ -96,6 +105,18 @@
         await tick();
         hotkeyInput?.focus();
       }
+    }
+  }
+
+  /** Shown and saved at once, without waiting for Save. */
+  async function setLanguage(language: string) {
+    const previous = i18n.language;
+    applyLanguage(language);
+    try {
+      await invoke("set_language", { language });
+    } catch (error) {
+      if (i18n.language === language) applyLanguage(previous);
+      toast.error(fromRust(error));
     }
   }
 
@@ -141,15 +162,15 @@
 {/snippet}
 
 <FormShell
-  title="Settings"
-  description="Sleep timers, Windows behavior and appearance"
+  title={t("settings.title")}
+  description={t("settings.description")}
   tabs={[
-    { value: "general", label: "General" },
-    { value: "appearance", label: "Appearance" },
+    { value: "general", label: t("settings.general") },
+    { value: "appearance", label: t("settings.appearance") },
   ]}
   bind:tab
   {session}
-  saveLabel="Save"
+  saveLabel={t("common.save")}
   saveDisabled={!initial}
   {close}
   onsubmit={save}
@@ -158,8 +179,25 @@
     <div class="flex flex-col gap-3">
     <Card.Root size="sm">
       <Card.Header>
-        <Card.Title>Sleep timers</Card.Title>
-        <Card.Description>How long a background tab stays loaded before it frees its memory.</Card.Description>
+        <Card.Title id="language-label">{t("settings.language")}</Card.Title>
+        <Card.Description id="language-hint">{t("settings.languageHint")}</Card.Description>
+        <Card.Action>
+          <LanguageSwitcher
+            id="language-switcher"
+            aria-labelledby="language-label language-switcher"
+            aria-describedby="language-hint"
+            languages={LANGUAGES}
+            disabled={session.busy}
+            bind:value={() => i18n.language, setLanguage}
+          />
+        </Card.Action>
+      </Card.Header>
+    </Card.Root>
+
+    <Card.Root size="sm">
+      <Card.Header>
+        <Card.Title>{t("settings.sleepTimers")}</Card.Title>
+        <Card.Description>{t("settings.sleepTimersHint")}</Card.Description>
       </Card.Header>
       <Card.Content>
         <Field.Group class="gap-4">
@@ -167,7 +205,7 @@
             type="single"
             variant="outline"
             class="w-full"
-            aria-label="Sleep timer presets"
+            aria-label={t("settings.presets")}
             {disabled}
             bind:value={
               () => preset,
@@ -178,13 +216,13 @@
           >
             {#each PRESETS as { seconds, label, hint } (seconds)}
               <ToggleGroup.Item value={String(seconds)} class="flex-1">
-                {label}<span class="text-muted-foreground text-xs font-normal">{hint}</span>
+                {t(label)}<span class="text-muted-foreground text-xs font-normal">{hint}</span>
               </ToggleGroup.Item>
             {/each}
           </ToggleGroup.Root>
           <div class="grid grid-cols-2 gap-3">
             <Field.Field>
-              <Field.Label for="inactive-seconds">Inactive tabs (s)</Field.Label>
+              <Field.Label for="inactive-seconds">{t("settings.inactive")}</Field.Label>
               <Input
                 id="inactive-seconds"
                 type="number"
@@ -198,7 +236,7 @@
               />
             </Field.Field>
             <Field.Field>
-              <Field.Label for="minimized-seconds">Minimized or in tray (s)</Field.Label>
+              <Field.Label for="minimized-seconds">{t("settings.minimized")}</Field.Label>
               <Input
                 id="minimized-seconds"
                 type="number"
@@ -213,34 +251,34 @@
             </Field.Field>
           </div>
           <Field.Description id="timer-hint">
-            Use 0 to sleep immediately. Maximum 86,400 seconds (24 hours).
+            {t("settings.timerHint")}
           </Field.Description>
         </Field.Group>
       </Card.Content>
     </Card.Root>
 
     <Card.Root size="sm">
-      <Card.Header><Card.Title>Windows behavior</Card.Title></Card.Header>
+      <Card.Header><Card.Title>{t("settings.windows")}</Card.Title></Card.Header>
       <Card.Content>
         <Field.Group class="gap-4">
           {@render toggle(
             "minimize-to-tray",
-            "Minimize to system tray",
+            t("settings.minimizeToTray"),
             "",
             () => minimizeToTray,
             (value) => (minimizeToTray = value),
           )}
           {@render toggle(
             "close-to-tray",
-            "Close button hides to system tray",
+            t("settings.closeToTray"),
             "",
             () => closeToTray,
             (value) => (closeToTray = value),
           )}
           {@render toggle(
             "start-with-windows",
-            "Start with Windows",
-            initial?.startupError ?? "",
+            t("settings.startWithWindows"),
+            fromRust(initial?.startupError ?? ""),
             () => startWithWindows,
             (value) => (startWithWindows = value),
             initial?.startWithWindows === null,
@@ -250,12 +288,12 @@
     </Card.Root>
 
     <Card.Root size="sm">
-      <Card.Header><Card.Title>Global hotkey</Card.Title></Card.Header>
+      <Card.Header><Card.Title>{t("settings.hotkey")}</Card.Title></Card.Header>
       <Card.Content>
         <Field.Group class="gap-4">
           {@render toggle(
             "hotkey-enabled",
-            "Show or hide LOA Dock from anywhere",
+            t("settings.hotkeyToggle"),
             "",
             () => hotkeyEnabled,
             (value) => {
@@ -264,7 +302,7 @@
             },
           )}
           <Field.Field data-invalid={hotkeyInvalid || undefined}>
-            <Field.Label for="global-hotkey">Shortcut</Field.Label>
+            <Field.Label for="global-hotkey">{t("settings.shortcut")}</Field.Label>
             <Input
               id="global-hotkey"
               bind:ref={hotkeyInput}
@@ -280,9 +318,7 @@
               onkeyup={onHotkeyKey}
             />
             <Field.Description id="hotkey-hint">
-              {recording
-                ? "Press Ctrl, Alt or Win with a letter, number, F1–F12, Space, Tab or `."
-                : "Click the field, then press the keys you want."}
+              {t(recording ? "settings.shortcutRecording" : "settings.shortcutHint")}
             </Field.Description>
           </Field.Field>
         </Field.Group>

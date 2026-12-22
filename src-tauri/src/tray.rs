@@ -1,4 +1,7 @@
-use crate::{config::AppConfigEntry, AppBranding};
+use crate::{
+    config::{AppConfig, AppConfigEntry, Language},
+    AppBranding,
+};
 use tauri::{
     menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -51,23 +54,25 @@ pub fn parse_tray_menu_id(apps: &[AppConfigEntry], raw: &str) -> Option<TrayActi
 pub fn build_tray_menu(
     app: &AppHandle,
     branding: AppBranding,
-    apps: &[AppConfigEntry],
-    minimize_to_tray: bool,
-    close_to_tray: bool,
+    config: &AppConfig,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let app_name = branding.name;
+    let text = |en: &'static str, pt_br: &'static str| match config.language {
+        Language::En => en,
+        Language::PtBr => pt_br,
+    };
     let mut menu_builder = MenuBuilder::new(app);
 
     let toggle_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::ToggleWindow),
-        format!("Show / Hide {app_name}"),
+        format!("{} {app_name}", text("Show / Hide", "Mostrar / Ocultar")),
     )
     .build(app)?;
     menu_builder = menu_builder.item(&toggle_item).separator();
 
-    for entry in apps {
+    for entry in &config.apps {
         let label = if entry.keep_alive {
-            format!("{}  • Keep-alive", entry.name)
+            format!("{}  • {}", entry.name, text("Keep-alive", "Sempre ativo"))
         } else {
             entry.name.clone()
         };
@@ -81,33 +86,33 @@ pub fn build_tray_menu(
 
     let minimize_item = CheckMenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::ToggleMinimizeToTray),
-        "Minimize to tray",
+        text("Minimize to tray", "Minimizar para a bandeja"),
     )
-    .checked(minimize_to_tray)
+    .checked(config.minimize_to_tray)
     .build(app)?;
 
     let close_item = CheckMenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::ToggleCloseToTray),
-        "Close to tray",
+        text("Close to tray", "Fechar para a bandeja"),
     )
-    .checked(close_to_tray)
+    .checked(config.close_to_tray)
     .build(app)?;
 
     let config_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::OpenConfigFolder),
-        "Open config folder",
+        text("Open config folder", "Abrir pasta de configuração"),
     )
     .build(app)?;
 
     let logs_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::OpenLogsFolder),
-        "Open crash logs",
+        text("Open crash logs", "Abrir registros de falhas"),
     )
     .build(app)?;
 
     let quit_item = MenuItemBuilder::with_id(
         format_tray_menu_id(&TrayAction::Quit),
-        format!("Quit {app_name}"),
+        format!("{} {app_name}", text("Quit", "Sair do")),
     )
     .build(app)?;
 
@@ -120,7 +125,7 @@ pub fn build_tray_menu(
     if branding.updates_enabled {
         let updates_item = MenuItemBuilder::with_id(
             format_tray_menu_id(&TrayAction::CheckForUpdates),
-            "Check for updates",
+            text("Check for updates", "Verificar atualizações"),
         )
         .build(app)?;
         menu_builder = menu_builder.item(&updates_item);
@@ -131,12 +136,10 @@ pub fn build_tray_menu(
 pub fn refresh_tray_menu(
     app: &AppHandle,
     branding: AppBranding,
-    apps: &[AppConfigEntry],
-    minimize_to_tray: bool,
-    close_to_tray: bool,
+    config: &AppConfig,
 ) {
     if let Some(tray) = app.tray_by_id("main-tray") {
-        if let Ok(menu) = build_tray_menu(app, branding, apps, minimize_to_tray, close_to_tray) {
+        if let Ok(menu) = build_tray_menu(app, branding, config) {
             let _ = tray.set_menu(Some(menu));
         }
     }
@@ -145,9 +148,7 @@ pub fn refresh_tray_menu(
 pub fn setup_tray<G, F>(
     app: &AppHandle,
     branding: AppBranding,
-    apps: &[AppConfigEntry],
-    minimize_to_tray: bool,
-    close_to_tray: bool,
+    config: &AppConfig,
     get_apps: G,
     on_action: F,
 ) -> tauri::Result<()>
@@ -155,7 +156,7 @@ where
     G: Fn(&AppHandle) -> Vec<AppConfigEntry> + Send + Sync + 'static,
     F: Fn(&AppHandle, TrayAction) + Send + Sync + 'static,
 {
-    let menu = build_tray_menu(app, branding, apps, minimize_to_tray, close_to_tray)?;
+    let menu = build_tray_menu(app, branding, config)?;
 
     let action_cb = std::sync::Arc::new(on_action);
     let get_apps_cb = std::sync::Arc::new(get_apps);

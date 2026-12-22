@@ -4,17 +4,18 @@
   import CheckIcon from "@lucide/svelte/icons/check";
   import CopyIcon from "@lucide/svelte/icons/copy";
   import XIcon from "@lucide/svelte/icons/x";
+  import { t } from "$lib/i18n/index.svelte";
   import { Button, type ButtonProps } from "$lib/components/ui/button/index.js";
 
   let {
     text,
-    label = "Copy",
+    label = t("common.copy"),
     ...rest
   }: Omit<ButtonProps, "children" | "onclick"> & { text: string; label?: string } = $props();
 
   let status = $state<"idle" | "copied" | "failed">("idle");
   let timer: ReturnType<typeof setTimeout>;
-  const hint = $derived({ idle: label, copied: "Copied", failed: "Copy failed" }[status]);
+  const hint = $derived({ idle: label, copied: t("common.copied"), failed: t("common.copyFailed") }[status]);
 
   async function copy() {
     clearTimeout(timer);

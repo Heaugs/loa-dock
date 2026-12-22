@@ -1,3 +1,4 @@
+import type { MessageKey } from "$lib/i18n/index.svelte";
 import type { EditorContext } from "$lib/tauri";
 
 // Kept free of Svelte and DOM code: scripts/check-persistent-read-files.mjs runs this file directly.
@@ -20,14 +21,20 @@ export function httpsOrigin(raw: string) {
   return url?.protocol === "https:" ? url.origin : null;
 }
 
+interface WebsiteTab {
+  value: string;
+  label: MessageKey;
+}
+
 /** Tabs for a website; `savedUrl` is null while adding one. Auto-Sync needs both URLs on the exact origin. */
-export function websiteTabs(savedUrl: string | null, url: string) {
-  if (savedUrl === null) return [{ value: "app", label: "App" }];
+export function websiteTabs(savedUrl: string | null, url: string): WebsiteTab[] {
+  if (savedUrl === null) return [{ value: "app", label: "website.tabApp" }];
   const sync = httpsOrigin(url) === NERIA_ORIGIN && httpsOrigin(savedUrl) === NERIA_ORIGIN;
+  const syncTab: WebsiteTab = { value: "sync", label: "website.tabSync" };
   return [
-    { value: "app", label: "App" },
-    ...(sync ? [{ value: "sync", label: "Auto-Sync" }] : []),
-    { value: "css", label: "Custom CSS" },
+    { value: "app", label: "website.tabApp" },
+    ...(sync ? [syncTab] : []),
+    { value: "css", label: "website.tabCss" },
   ];
 }
 

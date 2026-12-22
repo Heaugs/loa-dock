@@ -17,6 +17,7 @@
   import AppIcon from "$lib/app-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
+  import { applyLanguage, fromRust, t } from "$lib/i18n/index.svelte";
   import { invoke, listen, type RailState, type Tab } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
@@ -44,12 +45,12 @@
 
   function describe(tab: Tab, index: number) {
     const details = [
-      tab.loading && "Loading",
+      tab.loading && t("sidebar.loading"),
       tab.keepAlive
-        ? "Keep-alive"
+        ? t("sidebar.keepAlive")
         : tab.status === "hibernated"
-          ? "Sleeping"
-          : tab.status === "suspended" && "Suspended",
+          ? t("sidebar.sleeping")
+          : tab.status === "suspended" && t("sidebar.suspended"),
     ].filter(Boolean);
     return (
       tab.name +
@@ -66,6 +67,7 @@
     canGoBack = state.canGoBack;
     canGoForward = state.canGoForward;
     applyAccent(state.accentColor);
+    applyLanguage(state.language);
     // Moving a node while reordering drops its focus.
     await tick();
     if (focusedId && document.activeElement === document.body) focusApp(focusedId);
@@ -135,7 +137,7 @@
         if (typeof payload === "string") activeId = payload;
       }),
       listen<string>("rail-announcement", ({ payload }) => {
-        if (typeof payload === "string") announce(payload);
+        if (typeof payload === "string") announce(fromRust(payload));
       }),
     ]);
     const initial = await invoke<RailState | null>("get_rail_state");
@@ -147,15 +149,15 @@
 
 <nav
   class="bg-rail flex h-full w-16 flex-col items-center gap-2 border-r py-3"
-  aria-label="App navigation"
+  aria-label={t("sidebar.navigation")}
 >
-  <div class="flex gap-1" role="group" aria-label="History navigation">
+  <div class="flex gap-1" role="group" aria-label={t("sidebar.history")}>
     <Button
       variant="ghost"
       size="icon-xs"
       class="text-muted-foreground"
-      title="Go back (Alt+Left)"
-      aria-label="Go back"
+      title={t("sidebar.backHint")}
+      aria-label={t("sidebar.back")}
       disabled={!canGoBack}
       onclick={() => activeId && invoke("go_back", { id: activeId })}
     >
@@ -165,8 +167,8 @@
       variant="ghost"
       size="icon-xs"
       class="text-muted-foreground"
-      title="Go forward (Alt+Right)"
-      aria-label="Go forward"
+      title={t("sidebar.forwardHint")}
+      aria-label={t("sidebar.forward")}
       disabled={!canGoForward}
       onclick={() => activeId && invoke("go_forward", { id: activeId })}
     >
@@ -185,7 +187,7 @@
       style:transform="translateY({Math.max(activeIndex, 0) * ITEM_STRIDE}px)"
       aria-hidden="true"
     ></span>
-    <ul bind:this={list} class="flex flex-col items-center gap-2" aria-label="Apps">
+    <ul bind:this={list} class="flex flex-col items-center gap-2" aria-label={t("sidebar.apps")}>
       {#each tabs as tab, index (tab.id)}
         {const active = $derived(tab.id === activeId)}
         {const label = $derived(describe(tab, index))}
@@ -214,7 +216,7 @@
             )}
             draggable="true"
             data-id={tab.id}
-            title="{label} — Drag to reorder, right-click for options"
+            title={t("sidebar.appHint", { app: label })}
             aria-label={label}
             aria-current={active ? "page" : undefined}
             aria-busy={tab.loading || undefined}
@@ -280,13 +282,13 @@
   <div
     class="text-muted-foreground flex flex-col items-center gap-1"
     role="group"
-    aria-label="App actions"
+    aria-label={t("sidebar.actions")}
   >
     <Button
       variant="ghost"
       size="icon"
-      title="Add website"
-      aria-label="Add website"
+      title={t("sidebar.add")}
+      aria-label={t("sidebar.add")}
       onclick={() => invoke("open_app_editor", { editId: null })}
     >
       <PlusIcon class="size-4.5" />
@@ -294,8 +296,8 @@
     <Button
       variant="ghost"
       size="icon"
-      title="Reload active app (F5 or Ctrl+R)"
-      aria-label="Reload active app"
+      title={t("sidebar.reloadHint")}
+      aria-label={t("sidebar.reload")}
       aria-busy={activeLoading}
       onclick={() => activeId && invoke("reload_app", { id: activeId })}
     >
@@ -304,9 +306,9 @@
     <Button
       variant="ghost"
       size="icon"
-      title="Settings"
-      aria-label="Settings"
-      onclick={() => invoke("open_settings_overlay").catch((error) => announce(String(error)))}
+      title={t("sidebar.settings")}
+      aria-label={t("sidebar.settings")}
+      onclick={() => invoke("open_settings_overlay").catch((error) => announce(fromRust(error)))}
     >
       <SettingsIcon
         class="size-4.5 transition-transform duration-200 group-hover/button:rotate-45"

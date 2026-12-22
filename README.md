@@ -28,6 +28,7 @@ Configured in `config.json` on first launch:
 - **Per-app zoom persistence:** Zoom individual sites between `50%` and `200%` (`0.50`–`2.00`) using `Ctrl+`, `Ctrl-`, `Ctrl+0`, or `Ctrl+Scroll` while keeping the app chrome locked at 100%. Saved per app via `zoomFactor` in `config.json`.
 - **Custom CSS per website:** Right-click an app, choose edit, and open the **Custom CSS** tab to restyle that site. It applies on save and every time the site opens, on the configured domain only (with or without `www.`). Saved per app via `customCss` in `config.json` (up to 64 KB).
 - **Light, dark and system theme:** Toggle light and dark from the titlebar, or pick any of the three in **Settings → Appearance**. Dark is the default.
+- **English and Brazilian Portuguese:** Choose the interface language under **Settings → General**. Saved as `language` (`en` or `pt-BR`) in `config.json`.
 - **Highlight color:** Pick the color that marks the active app under **Settings → Appearance**. Saved as `accentColor` (`#RRGGBB`) in `config.json`.
 - **Customizable sidebar:**
   - Click **+** to add any custom website (automatically fetches the site's icon directly, or lets you upload a custom PNG/JPEG).

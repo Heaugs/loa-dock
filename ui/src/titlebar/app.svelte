@@ -13,6 +13,7 @@
   import AppIcon from "$lib/app-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
+  import { applyLanguage, fromRust, t } from "$lib/i18n/index.svelte";
   import { invoke, listen, type RailState } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
@@ -26,14 +27,19 @@
   let maximized = $state(false);
   let pinned = $state(false);
   let feedback = $state("");
-  let copyLabel = $state("Copy URL");
-  let warning = $state("");
+  let copyStatus = $state<"titlebar.copyUrl" | "common.copied" | "common.copyFailed">("titlebar.copyUrl");
+  let warnings = $state.raw<string[]>([]);
   const update = new UpdateController((message) => (feedback = message));
   let copyTimer: ReturnType<typeof setTimeout>;
   let warningTimer: ReturnType<typeof setTimeout>;
 
   const tab = $derived(rail?.tabs.find((tab) => tab.id === rail?.activeId));
   const tabId = $derived(tab?.id);
+  const warning = $derived(
+    warnings.length
+      ? t("titlebar.settingsSaved", { warning: warnings.map(fromRust).join(" ") })
+      : "",
+  );
 
   $effect(() => {
     document.title = tab ? `${tab.name} — ${appName}` : appName;
@@ -41,13 +47,14 @@
   $effect(() => {
     void tabId;
     clearTimeout(copyTimer);
-    copyLabel = "Copy URL";
+    copyStatus = "titlebar.copyUrl";
   });
 
   function applyRail(state: RailState | null) {
     if (!state) return;
     rail = state;
     applyAccent(state.accentColor);
+    applyLanguage(state.language);
   }
 
   function action(name: "drag" | "minimize" | "toggle-maximize" | "close") {
@@ -60,20 +67,22 @@
     action(event.detail === 2 ? "toggle-maximize" : "drag");
   }
 
-  function showWarning(message: string) {
+  function showWarnings(messages: string[]) {
     clearTimeout(warningTimer);
-    warning = feedback = message;
-    warningTimer = setTimeout(() => (warning = ""), 9000);
+    warnings = messages;
+    feedback = warning;
+    warningTimer = setTimeout(() => (warnings = []), 9000);
   }
 
   async function copyUrl() {
     const id = tabId;
     const copied = await invoke<boolean>("copy_active_app_url").catch(() => false);
-    feedback = copied ? "Copied" : "Copy failed";
+    const status = copied ? "common.copied" : "common.copyFailed";
+    feedback = t(status);
     if (id !== tabId) return;
     clearTimeout(copyTimer);
-    copyLabel = feedback;
-    copyTimer = setTimeout(() => (copyLabel = "Copy URL"), 1600);
+    copyStatus = status;
+    copyTimer = setTimeout(() => (copyStatus = "titlebar.copyUrl"), 1600);
   }
 
   onMount(async () => {
@@ -93,8 +102,8 @@
         pinReceived = true;
         pinned = payload === true;
       }),
-      listen<string>("settings-warning", ({ payload }) => {
-        if (typeof payload === "string") showWarning(`Settings saved. ${payload}`);
+      listen<string[]>("settings-warning", ({ payload }) => {
+        if (Array.isArray(payload)) showWarnings(payload);
       }),
       update.start(),
     ]);
@@ -142,8 +151,8 @@
         variant="outline"
         size="xs"
         class="max-sm:bg-rail pointer-events-none h-5.5 opacity-0 max-sm:absolute max-sm:right-0 group-focus-within/title:pointer-events-auto group-focus-within/title:opacity-100 group-hover/title:pointer-events-auto group-hover/title:opacity-100"
-        aria-label="Copy active app URL"
-        onclick={copyUrl}>{copyLabel}</Button
+        aria-label={t("titlebar.copyUrlLabel")}
+        onclick={copyUrl}>{t(copyStatus)}</Button
       >
     {/if}
   </div>
@@ -159,7 +168,7 @@
   <div
     class={cn("flex h-full shrink-0 items-center transition-opacity", !focused && "opacity-60")}
     role="group"
-    aria-label="Window controls"
+    aria-label={t("titlebar.controls")}
   >
     <div class="flex gap-0.5 px-1">
       <ModeToggle />
@@ -171,8 +180,8 @@
           pinned &&
             "text-foreground bg-[color-mix(in_srgb,var(--dock-accent)_24%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_32%,transparent)] dark:hover:bg-[color-mix(in_srgb,var(--dock-accent)_32%,transparent)]",
         )}
-        title={pinned ? "Unpin from top (Ctrl+Shift+P)" : "Pin on top (Ctrl+Shift+P)"}
-        aria-label="Always on top"
+        title={t(pinned ? "titlebar.unpin" : "titlebar.pin")}
+        aria-label={t("titlebar.alwaysOnTop")}
         aria-pressed={pinned}
         aria-keyshortcuts="Control+Shift+P"
         onclick={() => invoke("toggle_always_on_top").catch(() => {})}
@@ -184,8 +193,8 @@
     <Button
       variant="ghost"
       class="h-full w-11 rounded-none"
-      title="Minimize"
-      aria-label="Minimize"
+      title={t("titlebar.minimize")}
+      aria-label={t("titlebar.minimize")}
       tabindex={-1}
       onclick={() => action("minimize")}
     >
@@ -194,8 +203,8 @@
     <Button
       variant="ghost"
       class="h-full w-11 rounded-none"
-      title={maximized ? "Restore" : "Maximize"}
-      aria-label={maximized ? "Restore" : "Maximize"}
+      title={t(maximized ? "titlebar.restore" : "titlebar.maximize")}
+      aria-label={t(maximized ? "titlebar.restore" : "titlebar.maximize")}
       tabindex={-1}
       onclick={() => action("toggle-maximize")}
     >
@@ -208,8 +217,8 @@
     <Button
       variant="ghost"
       class="h-full w-11 rounded-none hover:bg-[#c42b1c] hover:text-white dark:hover:bg-[#c42b1c]"
-      title="Close"
-      aria-label="Close"
+      title={t("common.close")}
+      aria-label={t("common.close")}
       tabindex={-1}
       onclick={() => action("close")}
     >

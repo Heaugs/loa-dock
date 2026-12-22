@@ -5,6 +5,7 @@ All notable changes to **LOA Dock** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Language:** Switch between English and Português (Brasil) in **Settings → General**. Every LOA Dock view and the tray menu change at once, and the choice is saved as `language` (`en` or `pt-BR`) in `config.json`.
 - **Highlight color:** Pick the sidebar highlight in **Settings → Appearance** with a color picker or presets. It applies to the sidebar, titlebar and settings at once and is saved as `accentColor` (`#RRGGBB`) in `config.json`.
 - **Light, dark and system theme:** Toggle light and dark from the titlebar, or pick any of the three in **Settings → Appearance**; every LOA Dock view follows immediately. Dark stays the default.
 - **CSS editor:** The **Custom CSS** tab now has syntax highlighting, line numbers, a copy button and a live size counter.

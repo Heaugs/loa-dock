@@ -52,9 +52,9 @@ export class EditorSession {
   }
 
   /** Escape and outside clicks are easy to hit by accident, so they keep unsaved CSS. */
-  canDismiss() {
+  canDismiss(unsavedMessage: string) {
     if (this.cssDirty && !this.busy) {
-      this.error = "You have unsaved CSS. Save it, or choose Cancel to discard it.";
+      this.error = unsavedMessage;
     }
     return !this.cssDirty;
   }

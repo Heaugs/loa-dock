@@ -10,6 +10,7 @@
   import { Input } from "$lib/components/ui/input/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
+  import { t } from "$lib/i18n/index.svelte";
   import { invoke, type EditorContext } from "$lib/tauri";
   import { cn } from "$lib/utils.js";
   import FormShell from "./form-shell.svelte";
@@ -52,7 +53,7 @@
   let icon = $state.raw<IconResult>({ icon: app?.icon ?? "", previewUrl: previewUrl ?? "" });
   let iconManual = $state(Boolean(app?.icon));
   let iconStatus = $state(
-    app ? (app.icon ? "Current icon" : "Using initials") : "Fetches icon directly from site",
+    t(app ? (app.icon ? "icon.current" : "icon.initials") : "icon.automatic"),
   );
   let iconBusy = $state(false);
   let iconDragging = $state(false);
@@ -94,22 +95,22 @@
     clearTimeout(fetchTimer);
     const rawUrl = url.trim();
     if (!rawUrl) {
-      if (force) session.error = "Enter a website URL first.";
+      if (force) session.error = t("website.urlFirst");
       return;
     }
     if (!force && (iconManual || rawUrl === lastFetchedUrl || !looksFetchable(rawUrl))) return;
 
     session.error = "";
-    iconStatus = "Fetching icon...";
+    iconStatus = t("icon.fetching");
     iconBusy = true;
     try {
       const result = await fetchIcon(rawUrl);
       if (!force && url.trim() !== rawUrl) return;
       icon = result;
       if (force) iconManual = false;
-      iconStatus = "Icon fetched from site";
+      iconStatus = t("icon.fetched");
     } catch (error) {
-      iconStatus = "No icon found — using initials";
+      iconStatus = t("icon.notFound");
       if (force) session.error = String(error);
     } finally {
       lastFetchedUrl = rawUrl;
@@ -121,14 +122,14 @@
     if (!file) return;
     session.error = "";
     if (!/^image\/(png|jpe?g)$/.test(file.type) && !/\.(png|jpe?g)$/i.test(file.name)) {
-      session.error = "Only PNG and JPEG images are supported.";
+      session.error = t("icon.wrongType");
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
-      session.error = "Image is too large (maximum 2 MB).";
+      session.error = t("icon.tooLarge");
       return;
     }
-    iconStatus = "Saving custom icon...";
+    iconStatus = t("icon.saving");
     iconBusy = true;
     try {
       const hint = (name.trim() || url.trim() || "custom")
@@ -139,10 +140,10 @@
         headers: { "x-icon-name": hint || "site" },
       });
       iconManual = true;
-      iconStatus = "Custom icon uploaded";
+      iconStatus = t("icon.uploaded");
     } catch (error) {
       session.error = String(error);
-      iconStatus = "Upload failed";
+      iconStatus = t("icon.uploadFailed");
     } finally {
       iconBusy = false;
       fileInput.value = "";
@@ -152,7 +153,7 @@
   function useInitials() {
     icon = { icon: "", previewUrl: "" };
     iconManual = true;
-    iconStatus = "Using initials";
+    iconStatus = t("icon.initials");
   }
 
   function linkLoaLogs() {
@@ -160,7 +161,7 @@
       const path = await invoke<string | null>("link_loa_logs_db", { editorGeneration });
       if (!path) return;
       files = addReadFiles(files, [path]);
-      toast.success("LOA Logs linked. Save to apply.");
+      toast.success(t("sync.linkedToast"));
     });
   }
 
@@ -169,14 +170,14 @@
     const rawUrl = url.trim();
     if (!rawUrl) {
       tab = "app";
-      session.error = "Please enter a website URL.";
+      session.error = t("website.urlMissing");
       urlInput?.focus();
       return;
     }
     const persist = async () => {
       // Enter can beat the delayed auto-fetch on a new website.
       if (!app && !icon.icon && !iconManual && looksFetchable(rawUrl)) {
-        iconStatus = "Fetching icon...";
+        iconStatus = t("icon.fetching");
         icon = await fetchIcon(rawUrl).catch(() => icon);
       }
       await invoke("save_app_entry", {
@@ -214,12 +215,12 @@
 </script>
 
 <FormShell
-  title={app ? "Edit website" : "Add website"}
-  description={app ? app.name : "Pin any website to the sidebar"}
-  {tabs}
+  title={t(app ? "website.editTitle" : "website.addTitle")}
+  description={app ? app.name : t("website.addDescription")}
+  tabs={tabs.map(({ value, label }) => ({ value, label: t(label) }))}
   bind:tab
   {session}
-  saveLabel={app ? "Save" : "Add website"}
+  saveLabel={t(app ? "common.save" : "website.addTitle")}
   {close}
   onsubmit={save}
 >
@@ -232,8 +233,8 @@
             "bg-muted group/icon focus-visible:ring-ring/50 relative flex size-15 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-lg font-semibold transition-[transform,border-color] outline-none focus-visible:ring-3 active:scale-95",
             iconDragging && "border-dock-accent",
           )}
-          title="Click or drop a PNG/JPEG to set a custom icon"
-          aria-label="Website icon preview. Click or drop a PNG or JPEG image to upload a custom icon."
+          title={t("icon.hint")}
+          aria-label={t("icon.label")}
           onclick={() => fileInput.click()}
           ondragover={(event) => {
             event.preventDefault();
@@ -268,7 +269,7 @@
           onchange={() => uploadIcon(fileInput.files?.[0])}
         />
         <Field.Field class="gap-2">
-          <Field.Label for="url-input">Website URL</Field.Label>
+          <Field.Label for="url-input">{t("website.url")}</Field.Label>
           <Input
             id="url-input"
             type="url"
@@ -299,36 +300,37 @@
           variant="outline"
           size="xs"
           disabled={session.busy || iconBusy}
-          onclick={() => autoFetchIcon(true)}>Fetch icon</Button
+          onclick={() => autoFetchIcon(true)}>{t("icon.fetch")}</Button
         >
         <Button
           variant="outline"
           size="xs"
           disabled={session.busy || iconBusy}
-          onclick={() => fileInput.click()}>Upload PNG/JPG</Button
+          onclick={() => fileInput.click()}>{t("icon.upload")}</Button
         >
         {#if icon.previewUrl}
-          <Button variant="ghost" size="xs" onclick={useInitials}>Use initials</Button>
+          <Button variant="ghost" size="xs" onclick={useInitials}>{t("icon.useInitials")}</Button>
         {/if}
       </div>
 
       <Field.Field class="gap-2">
         <Field.Label for="name-input">
-          Display name <span class="text-muted-foreground font-normal">(optional)</span>
+          {t("website.name")}
+          <span class="text-muted-foreground font-normal">{t("website.optional")}</span>
         </Field.Label>
         <Input
           id="name-input"
           bind:value={name}
           maxlength={40}
-          placeholder="Auto-filled from URL"
+          placeholder={t("website.namePlaceholder")}
           autocomplete="off"
         />
       </Field.Field>
 
       <Field.Field orientation="horizontal">
         <Field.Content>
-          <Field.Label for="keep-alive-input">Keep alive in background</Field.Label>
-          <Field.Description>Stays loaded instead of going to sleep. Uses more memory.</Field.Description>
+          <Field.Label for="keep-alive-input">{t("website.keepAlive")}</Field.Label>
+          <Field.Description>{t("website.keepAliveHint")}</Field.Description>
         </Field.Content>
         <Switch id="keep-alive-input" bind:checked={keepAlive} />
       </Field.Field>
@@ -339,9 +341,9 @@
             variant={armed === "reset" ? "destructive" : "ghost"}
             size="sm"
             disabled={session.busy}
-            title="Replace every website in the sidebar with the default list"
+            title={t("website.resetHint")}
             onclick={() => confirm("reset")}
-            >{armed === "reset" ? "Confirm reset" : "Reset all to defaults"}</Button
+            >{t(armed === "reset" ? "website.resetConfirm" : "website.reset")}</Button
           >
           {#if canDelete}
             <Button
@@ -349,7 +351,7 @@
               size="sm"
               disabled={session.busy}
               onclick={() => confirm("delete")}
-              >{armed === "delete" ? "Confirm remove" : "Remove website"}</Button
+              >{t(armed === "delete" ? "website.removeConfirm" : "website.remove")}</Button
             >
           {/if}
         </Card.Content>
@@ -373,7 +375,7 @@
 
     <Tabs.Content value="css" class="data-active:animate-reveal min-h-48">
       <div class="flex h-full flex-col gap-2">
-        <Field.Label for="custom-css-input">Custom CSS for this website</Field.Label>
+        <Field.Label for="custom-css-input">{t("css.label")}</Field.Label>
         {#if cssOpened}
           <!-- Shiki is the largest chunk, so it loads only when this tab opens. -->
           {#await import("$lib/components/ui/code-editor/css-editor.svelte") then { default: CssEditor }}
@@ -389,8 +391,7 @@
           {/await}
         {/if}
         <p id="custom-css-hint" class="text-muted-foreground text-xs">
-          Applied every time this website opens. Use !important if a style does not take effect;
-          @import is not supported. Only paste CSS you trust.
+          {t("css.hint")}
         </p>
       </div>
     </Tabs.Content>

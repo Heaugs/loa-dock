@@ -5,6 +5,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import * as ContextMenu from "$lib/components/ui/context-menu/index.js";
+  import { t } from "$lib/i18n/index.svelte";
   import { invoke } from "$lib/tauri";
 
   type Action =
@@ -100,7 +101,7 @@
     class="w-48"
     collisionPadding={4}
     preventScroll={false}
-    aria-label="Website options"
+    aria-label={t("menu.label")}
     onCloseAutoFocus={(event) => {
       event.preventDefault();
       onclose(appId);
@@ -108,45 +109,45 @@
   >
     {#if menu}
       <ContextMenu.Group>
-        <ContextMenu.GroupHeading>Page</ContextMenu.GroupHeading>
-        <ContextMenu.Item onSelect={() => run("reload")}>Reload</ContextMenu.Item>
-        <ContextMenu.Item onSelect={() => run("reset-home")}>Go to home page</ContextMenu.Item>
-        <ContextMenu.Item onSelect={() => run("copy-url")}>Copy URL</ContextMenu.Item>
-        <ContextMenu.Item onSelect={() => run("open-browser")}>Open in browser</ContextMenu.Item>
+        <ContextMenu.GroupHeading>{t("menu.page")}</ContextMenu.GroupHeading>
+        <ContextMenu.Item onSelect={() => run("reload")}>{t("menu.reload")}</ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("reset-home")}>{t("menu.home")}</ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("copy-url")}>{t("menu.copyUrl")}</ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("open-browser")}>{t("menu.openBrowser")}</ContextMenu.Item>
       </ContextMenu.Group>
       <ContextMenu.Separator />
       <ContextMenu.Group>
-        <ContextMenu.GroupHeading>Sleep</ContextMenu.GroupHeading>
+        <ContextMenu.GroupHeading>{t("menu.sleep")}</ContextMenu.GroupHeading>
         <ContextMenu.Item disabled={!menu.canSleep} onSelect={() => run("hibernate-now")}>
-          Sleep tab now
+          {t("menu.sleepNow")}
         </ContextMenu.Item>
         <ContextMenu.CheckboxItem
           checked={menu.keepAlive}
           closeOnSelect
           onSelect={() => run("toggle-keep-alive")}
         >
-          Keep alive
+          {t("menu.keepAlive")}
         </ContextMenu.CheckboxItem>
       </ContextMenu.Group>
       <ContextMenu.Separator />
       <ContextMenu.Group>
-        <ContextMenu.GroupHeading>Website</ContextMenu.GroupHeading>
+        <ContextMenu.GroupHeading>{t("menu.website")}</ContextMenu.GroupHeading>
         <ContextMenu.Item disabled={!menu.canMoveUp} onSelect={() => run("move-up")}>
-          Move up
+          {t("menu.moveUp")}
         </ContextMenu.Item>
         <ContextMenu.Item disabled={!menu.canMoveDown} onSelect={() => run("move-down")}>
-          Move down
+          {t("menu.moveDown")}
         </ContextMenu.Item>
-        <ContextMenu.Item onSelect={() => run("edit-app")}>Edit...</ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("edit-app")}>{t("menu.edit")}</ContextMenu.Item>
       </ContextMenu.Group>
       <ContextMenu.Separator />
-      <ContextMenu.Group aria-label="Remove website">
+      <ContextMenu.Group aria-label={t("menu.removeGroup")}>
         <ContextMenu.Item
           variant="destructive"
           disabled={!menu.canRemove}
           onSelect={() => run("remove-app")}
         >
-          Remove
+          {t("menu.remove")}
         </ContextMenu.Item>
       </ContextMenu.Group>
     {/if}

@@ -26,7 +26,12 @@ live in `src-tauri/src/*.js`, not here.
 - **App menu:** `open_app_menu` widens the sidebar WebView, `reveal_app_menu` clips it to the rail plus the menu,
   and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 64px is cut off.
 - **Theme:** `mode-watcher` keeps the mode in localStorage and syncs the WebViews through `storage` events.
-- **First paint:** `public/theme-init.js` applies both before rendering. Its keys must match `src/lib/theme.ts`.
+- **Language:** `config.json` `language` (`en` or `pt-BR`, default `en`) is the source of truth. `set_language` saves it
+  and pushes it with `rail-state-changed`, like the accent; localStorage only seeds first paint.
+- **Strings:** add UI text to `src/lib/i18n/en.ts` and `pt-br.ts` (same keys, checked by TypeScript) and show it with
+  `t("key")`. Rust writes messages in English; translate them in `rust-pt-br.ts` and show them with `fromRust(message)`.
+- **First paint:** `public/theme-init.js` applies all three before rendering. Its keys must match `src/lib/theme.ts` and
+  `src/lib/i18n/index.svelte.ts`.
 
 ## CSP (`script-src 'self'; style-src 'self'`)
 

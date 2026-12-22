@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -513,6 +513,12 @@ pub struct AppConfig {
     pub global_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_color: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "language_or_default",
+        skip_serializing_if = "Language::is_default"
+    )]
+    pub language: Language,
     #[serde(default)]
     pub apps: Vec<AppConfigEntry>,
 }
@@ -521,6 +527,36 @@ impl AppConfig {
     pub fn accent_color(&self) -> &str {
         self.accent_color.as_deref().unwrap_or(DEFAULT_ACCENT_COLOR)
     }
+}
+
+/// Interface language. The serialized names are the only accepted values.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+}
+
+impl Language {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "en" => Some(Self::En),
+            "pt-BR" => Some(Self::PtBr),
+            _ => None,
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A bad `language`, even of the wrong JSON type, must not discard the rest of the config.
+fn language_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(Language::parse).unwrap_or_default())
 }
 
 /// Accepts exactly `#RRGGBB` because the value reaches CSS in every chrome webview.
@@ -718,6 +754,7 @@ pub fn default_config() -> AppConfig {
         close_to_tray: true,
         global_hotkey: default_global_hotkey(),
         accent_color: None,
+        language: Language::default(),
         apps: vec![
             AppConfigEntry {
                 id: "neria".to_string(),
@@ -971,6 +1008,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
             .accent_color
             .as_deref()
             .and_then(validate_accent_color),
+        language: parsed.language,
         apps: valid_apps,
     })
 }
@@ -1028,6 +1066,52 @@ pub fn save_session_state(dir: &Path, state: &SessionState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_accepts_only_the_supported_codes() {
+        assert_eq!(Language::parse("en"), Some(Language::En));
+        assert_eq!(Language::parse("pt-BR"), Some(Language::PtBr));
+        for invalid in ["", "EN", "pt", "pt-br", "pt_BR", " en", "en ", "es", "pt-BR\0"] {
+            assert_eq!(Language::parse(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn language_defaults_round_trips_and_falls_back_to_english() {
+        let mut cfg = default_config();
+        assert_eq!(cfg.language, Language::En);
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert!(json.get("language").is_none());
+        assert_eq!(parse_config_str(&json.to_string()).unwrap(), cfg);
+
+        cfg.language = Language::PtBr;
+        let mut json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["language"], "pt-BR");
+        let parsed = parse_config_str(&json.to_string()).unwrap();
+        assert_eq!(parsed, cfg);
+        // Saving other settings must keep the language.
+        let mut saved = parsed.clone();
+        AppSettings::from_config(&parsed).apply_to(&mut saved);
+        assert_eq!(saved, parsed);
+
+        cfg.language = Language::En;
+        cfg.apps.truncate(1);
+        for invalid in [
+            serde_json::json!("pt-br"),
+            serde_json::json!("<script>"),
+            serde_json::json!(5),
+            serde_json::json!(null),
+            serde_json::json!({ "code": "pt-BR" }),
+        ] {
+            json["language"] = invalid.clone();
+            json["apps"] = serde_json::to_value(&cfg.apps).unwrap();
+            assert_eq!(
+                parse_config_str(&json.to_string()).as_ref(),
+                Some(&cfg),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn accent_color_accepts_only_six_digit_hex() {

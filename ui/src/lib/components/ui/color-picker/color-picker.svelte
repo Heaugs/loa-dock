@@ -6,6 +6,7 @@
   import { Slider } from "bits-ui";
   import CheckIcon from "@lucide/svelte/icons/check";
   import { Input } from "$lib/components/ui/input/index.js";
+  import { t } from "$lib/i18n/index.svelte";
   import { cn } from "$lib/utils.js";
   import { hexToHsv, hsvToHex, normalizeHex, type Hsv } from "./color.js";
 
@@ -75,9 +76,12 @@
     class="focus-visible:ring-ring/50 relative h-32 w-full cursor-crosshair touch-none rounded-md outline-none focus-visible:ring-3"
     role="slider"
     tabindex="0"
-    aria-label="Saturation and brightness"
+    aria-label={t("color.area")}
     aria-valuenow={Math.round(hsv.s)}
-    aria-valuetext="Saturation {Math.round(hsv.s)}%, brightness {Math.round(hsv.v)}%"
+    aria-valuetext={t("color.areaValue", {
+      saturation: Math.round(hsv.s),
+      brightness: Math.round(hsv.v),
+    })}
     style:background="linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff,
     transparent), {hueColor}"
     onpointerdown={(event) => {
@@ -111,7 +115,7 @@
   >
     <Slider.Thumb
       index={0}
-      aria-label="Hue"
+      aria-label={t("color.hue")}
       class="focus-visible:ring-ring/50 block size-4 rounded-full border-2 border-white shadow-md ring-1 ring-black/20 outline-none focus-visible:ring-3"
       style="background-color: {hueColor}"
     />
@@ -123,7 +127,7 @@
     maxlength={7}
     spellcheck={false}
     autocomplete="off"
-    aria-label="Hex color"
+    aria-label={t("color.hex")}
     aria-invalid={invalid}
     onblur={() => setHex(draft)}
     onkeydown={(event) => {
@@ -134,7 +138,7 @@
   />
 
   {#if presets.length}
-    <div class="grid grid-cols-8 gap-1.5" role="group" aria-label="Preset colors">
+    <div class="grid grid-cols-8 gap-1.5" role="group" aria-label={t("color.presets")}>
       {#each presets as preset (preset.value)}
         <button
           type="button"

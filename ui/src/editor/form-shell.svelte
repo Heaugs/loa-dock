@@ -7,6 +7,7 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Sheet from "$lib/components/ui/sheet/index.js";
   import * as Tabs from "$lib/components/ui/tabs/index.js";
+  import { fromRust, t } from "$lib/i18n/index.svelte";
   import type { EditorSession } from "./session.svelte";
 
   let {
@@ -56,8 +57,8 @@
         variant="ghost"
         size="icon-sm"
         class="absolute top-3 right-3"
-        title="Close"
-        aria-label="Close"
+        title={t("common.close")}
+        aria-label={t("common.close")}
         disabled={session.busy}
         onclick={() => close()}
       >
@@ -81,13 +82,13 @@
     <div class="animate-reveal px-4 pt-3">
       <Alert.Root variant="destructive">
         <CircleAlertIcon />
-        <Alert.Description class="select-text">{session.error}</Alert.Description>
+        <Alert.Description class="select-text">{fromRust(session.error)}</Alert.Description>
       </Alert.Root>
     </div>
   {/if}
 
   <Sheet.Footer class="mt-3 flex-row justify-end border-t">
-    <Button variant="outline" disabled={session.busy} onclick={() => close()}>Cancel</Button>
+    <Button variant="outline" disabled={session.busy} onclick={() => close()}>{t("common.cancel")}</Button>
     <Button type="submit" disabled={session.busy || saveDisabled}>{saveLabel}</Button>
   </Sheet.Footer>
 </form>

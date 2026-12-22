@@ -7,6 +7,7 @@
   import { mode } from "mode-watcher";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { CopyButton } from "$lib/components/ui/copy-button/index.js";
+  import { i18n, t } from "$lib/i18n/index.svelte";
   import { cn } from "$lib/utils.js";
   import { highlightCss, type Line } from "./highlight.js";
 
@@ -53,11 +54,17 @@
     <Badge
       variant={tooLarge ? "destructive" : "secondary"}
       class="tabular-nums"
-      title="{bytes.toLocaleString('en-US')} bytes"
+      title={t("css.bytes", { bytes: bytes.toLocaleString(i18n.language) })}
     >
-      {(bytes / 1024).toFixed(1)} KB / {maxBytes / 1024} KB
+      {t("css.size", {
+        kb: (bytes / 1024).toLocaleString(i18n.language, {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        }),
+        max: maxBytes / 1024,
+      })}
     </Badge>
-    <CopyButton text={value} label="Copy CSS" disabled={!value} />
+    <CopyButton text={value} label={t("css.copy")} disabled={!value} />
   </div>
   <div class="flex min-h-0 flex-1 overflow-auto font-mono text-xs leading-5 [tab-size:2]">
     <pre

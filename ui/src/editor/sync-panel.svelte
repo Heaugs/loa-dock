@@ -6,6 +6,7 @@
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
+  import { t } from "$lib/i18n/index.svelte";
   import { invoke, type EditorContext } from "$lib/tauri";
   import { linkedDatabase, MAX_READ_FILES, sameReadPath } from "./read-files";
 
@@ -39,8 +40,19 @@
   }
 </script>
 
+{#snippet rich(text: string)}
+  {#each text.split(/(`[^`]+`|\{niome\})/) as part, index (index)}
+    {#if part === "{niome}"}<button
+        type="button"
+        class="text-foreground hover:text-dock-accent focus-visible:ring-ring rounded-sm font-medium underline underline-offset-3 transition-colors outline-none focus-visible:ring-2"
+        title={t("sync.niomeHint")}
+        onclick={() => invoke("open_niome_discord")}>Niome</button
+      >{:else if part.startsWith("`")}<code>{part.slice(1, -1)}</code>{:else}{part}{/if}
+  {/each}
+{/snippet}
+
 <p class="text-muted-foreground text-xs">
-  This website can read linked files each time it opens. Changes take effect when you save.
+  {t("sync.intro")}
 </p>
 
 <Card.Root size="sm">
@@ -49,21 +61,21 @@
       <DatabaseIcon class="size-4" />LOA Logs
       {#if linked}
         <Badge variant="secondary">
-          <span class="bg-success size-1.5 rounded-full"></span>Linked (read-only)
+          <span class="bg-success size-1.5 rounded-full"></span>{t("sync.linked")}
         </Badge>
       {:else if sync?.exists}
-        <Badge variant="outline">Detected</Badge>
+        <Badge variant="outline">{t("sync.detected")}</Badge>
       {:else}
-        <Badge variant="outline">Not found</Badge>
+        <Badge variant="outline">{t("sync.notFound")}</Badge>
       {/if}
     </Card.Title>
     <Card.Description>
       {#if linked}
-        Neria can read your encounters database.
+        {t("sync.linkedHint")}
       {:else if sync?.exists}
-        Link <code>encounters.db</code> so Neria can sync your encounters.
+        {@render rich(t("sync.detectedHint"))}
       {:else}
-        Launch LOA Logs once, then open this window again.
+        {t("sync.notFoundHint")}
       {/if}
     </Card.Description>
     <Card.Action>
@@ -73,14 +85,14 @@
           size="sm"
           disabled={busy}
           onclick={() => (files = files.filter((file) => !sameReadPath(file, linked)))}
-          >Unlink</Button
+          >{t("sync.unlink")}</Button
         >
       {:else}
         <Button
           size="sm"
           disabled={busy || !sync?.exists || full}
           bind:ref={linkButton}
-          onclick={() => link()}>Enable Auto-Sync</Button
+          onclick={() => link()}>{t("sync.enable")}</Button
         >
       {/if}
     </Card.Action>
@@ -91,7 +103,7 @@
 </Card.Root>
 
 {#if files.length}
-  <ul bind:this={list} class="flex flex-col gap-1" aria-label="Linked files">
+  <ul bind:this={list} class="flex flex-col gap-1" aria-label={t("sync.files")}>
     {#each files as file, index (file)}
       {const name = $derived(file.split("\\").at(-1))}
       <li class="animate-reveal flex items-center gap-3 rounded-lg border px-3 py-1.5">
@@ -104,8 +116,8 @@
           variant="destructive"
           size="xs"
           disabled={busy}
-          aria-label="Revoke {name}"
-          onclick={() => revoke(index)}>Revoke</Button
+          aria-label={t("sync.revokeFile", { name: name ?? file })}
+          onclick={() => revoke(index)}>{t("sync.revoke")}</Button
         >
       </li>
     {/each}
@@ -114,19 +126,9 @@
 
 <Accordion.Root type="single">
   <Accordion.Item value="faq">
-    <Accordion.Trigger class="py-2">How does read-only auto-sync work?</Accordion.Trigger>
+    <Accordion.Trigger class="py-2">{t("sync.faqQuestion")}</Accordion.Trigger>
     <Accordion.Content class="text-muted-foreground text-xs">
-      LOA Dock applies
-      <button
-        type="button"
-        class="text-foreground hover:text-dock-accent focus-visible:ring-ring rounded-sm font-medium underline underline-offset-3 transition-colors outline-none focus-visible:ring-2"
-        title="Open Niome's message in Discord"
-        onclick={() => invoke("open_niome_discord")}>Niome</button
-      >'s suggestion automatically by creating a link at
-      <code>%USERPROFILE%\NeriaData\encounters.db</code> pointing to your
-      <code>LOA Logs\encounters.db</code>. Keeping it outside <code>AppData\Local</code> gets around
-      Chromium blocking files there. Only <code>neria.lol</code> gets read-only access, so it cannot modify
-      your LOA Logs database, and that permission persists across restarts.
+      {@render rich(t("sync.faqAnswer"))}
     </Accordion.Content>
   </Accordion.Item>
 </Accordion.Root>

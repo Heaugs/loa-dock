@@ -1,4 +1,5 @@
 import { toast } from "svelte-sonner";
+import { fromRust } from "$lib/i18n/index.svelte";
 import { invoke } from "$lib/tauri";
 import { applyAccent, DEFAULT_ACCENT } from "$lib/theme";
 
@@ -38,7 +39,7 @@ class Accent {
       if (this.current !== color) return;
       this.current = this.#saved;
       applyAccent(this.#saved);
-      toast.error(String(error));
+      toast.error(fromRust(error));
     }
   }
 }

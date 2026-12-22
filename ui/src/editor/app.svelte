@@ -8,6 +8,7 @@
   import { ModeWatcher } from "mode-watcher";
   import * as Sheet from "$lib/components/ui/sheet/index.js";
   import { Toaster } from "$lib/components/ui/sonner/index.js";
+  import { applyLanguage, t } from "$lib/i18n/index.svelte";
   import { invoke, listen, type EditorContext, type SettingsState } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
@@ -103,6 +104,7 @@
       loadBackdrop(overlayGeneration);
     }
     applyAccent(context.accentColor);
+    applyLanguage(context.language);
     accent.reset(context.accentColor);
     const settings = context.settings
       ? await invoke<SettingsState>("get_settings_state").catch(String)
@@ -148,7 +150,7 @@
   function dismiss(event: Event) {
     event.preventDefault();
     if ((event.target as Element | null)?.closest?.("[data-sonner-toaster]")) return;
-    if (session.canDismiss()) close();
+    if (session.canDismiss(t("css.unsaved"))) close();
   }
 
   onMount(async () => {
@@ -167,7 +169,7 @@
 </script>
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
-<Toaster position="bottom-right" />
+<Toaster position="bottom-right" containerAriaLabel={t("common.notifications")} />
 
 <!-- Same snapshot twice: fading only the blurred copy dissolves to and from the real page. -->
 {#if backdropUrl && backdropReady}

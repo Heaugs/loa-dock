@@ -1,3 +1,4 @@
+import { fromRust, t } from "$lib/i18n/index.svelte";
 import { invoke, listen, type UpdateInfo } from "$lib/tauri";
 
 interface InstallResult {
@@ -11,14 +12,19 @@ export class UpdateController {
   /** Empty while loading and in builds without the updater; the button stays hidden. */
   version = $state("");
   status = $state<"idle" | "current" | "error">("idle");
-  title = $state("Check for updates");
   busy = $state(false);
   pending = $state.raw<UpdateInfo | null>(null);
+  /** Builds the title on read, so it follows the language. */
+  #title = $state.raw(() => t("update.check"));
   #resetTimer: ReturnType<typeof setTimeout> | undefined;
   #announce: (message: string) => void;
 
   constructor(announce: (message: string) => void) {
     this.#announce = announce;
+  }
+
+  get title() {
+    return this.#title();
   }
 
   async start() {
@@ -36,15 +42,16 @@ export class UpdateController {
     return this.pending ? this.#install(this.pending) : this.#check();
   }
 
-  #show(status: typeof this.status, title: string, announcement = title) {
+  #show(status: typeof this.status, title: () => string) {
     this.status = status;
-    this.title = title;
-    this.#announce(announcement);
+    this.#title = title;
+    this.#announce(title());
   }
 
   #rest() {
     this.status = "idle";
-    this.title = this.version ? `Check for updates (v${this.version})` : "Check for updates";
+    this.#title = () =>
+      this.version ? t("update.checkVersion", { version: this.version }) : t("update.check");
   }
 
   #offer(info: UpdateInfo | null) {
@@ -53,11 +60,11 @@ export class UpdateController {
     this.pending = info;
     clearTimeout(this.#resetTimer);
     this.status = "idle";
-    this.title = `Update available: v${info.latestVersion} — Click to ${
-      info.canSelfUpdate ? "install & restart" : "open download page"
-    }`;
+    const version = info.latestVersion;
+    this.#title = () =>
+      t(info.canSelfUpdate ? "update.availableInstall" : "update.availableDownload", { version });
     // The background check and a manual one can report the same release.
-    if (!known) this.#announce(`Update v${info.latestVersion} available`);
+    if (!known) this.#announce(t("update.available", { version }));
   }
 
   async #check() {
@@ -65,18 +72,19 @@ export class UpdateController {
     this.busy = true;
     clearTimeout(this.#resetTimer);
     this.status = "idle";
-    this.title = "Checking GitHub for updates...";
+    this.#title = () => t("update.checking");
     try {
       const info = await invoke<UpdateInfo>("check_for_update");
       if (info?.updateAvailable) {
         this.#offer(info);
       } else {
         this.pending = null;
-        this.#show("current", `Up to date (v${info?.currentVersion || this.version || "latest"})`);
+        const version = info?.currentVersion || this.version;
+        this.#show("current", () => t("update.current", { version }));
         this.#resetTimer = setTimeout(() => this.#rest(), 3000);
       }
     } catch (error) {
-      this.#show("error", `Update check failed: ${error}`);
+      this.#show("error", () => t("update.checkFailed", { error: fromRust(error) }));
       this.#resetTimer = setTimeout(() => this.#rest(), 4500);
     } finally {
       this.busy = false;
@@ -87,20 +95,24 @@ export class UpdateController {
     if (this.busy) return;
     this.busy = true;
     clearTimeout(this.#resetTimer);
-    const target = `v${info.latestVersion}`;
+    const version = info.latestVersion;
     this.status = "idle";
-    this.title = `Downloading & verifying ${target}...`;
-    this.#announce(`Downloading update ${target}`);
+    this.#title = () => t("update.verifying", { version });
+    this.#announce(t("update.downloading", { version }));
     try {
       const result = await invoke<InstallResult>("install_update");
       if (result?.restarting) {
-        this.#show("idle", result.message || `Restarting to ${target}...`);
+        this.#show("idle", () =>
+          result.message ? fromRust(result.message) : t("update.restarting", { version }),
+        );
         return; // Stay busy until the process exits.
       }
       if (!result?.openedBrowser) this.pending = null;
-      this.#show(result?.openedBrowser ? "idle" : "current", result?.message || "Update ready");
+      this.#show(result?.openedBrowser ? "idle" : "current", () =>
+        result?.message ? fromRust(result.message) : t("update.ready"),
+      );
     } catch (error) {
-      this.#show("error", `Update failed: ${error}`);
+      this.#show("error", () => t("update.failed", { error: fromRust(error) }));
       this.#resetTimer = setTimeout(() => this.#offer(info), 5000);
     }
     this.busy = false;
