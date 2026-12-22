@@ -489,7 +489,7 @@ for (const [url, allowed] of [
   ["https://neria.lol.evil.test", false], ["https://neria.lol./", false],
   ["", false], ["https://", false],
 ]) {
-  const expected = allowed ? "app,sync,css,appearance" : "app,css,appearance";
+  const expected = allowed ? "app,sync,css" : "app,css";
   assert.equal(httpsOrigin(url) === "https://neria.lol", allowed, url);
   assert.equal(tabNames("https://neria.lol/", url), expected, `edited URL ${url}`);
   assert.equal(tabNames(url, "https://neria.lol/"), expected, `saved URL ${url}`);

@@ -70,7 +70,8 @@ pub enum ShortcutAction {
     Zoom(ZoomStep),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ContextMenuAction {
     Reload,
     ResetHome,
@@ -418,8 +419,11 @@ pub fn is_suspended_background_tab(st: &AppState, id: &str, label: &str) -> bool
         && st.power_low.contains(label)
 }
 
-pub fn take_post_restore_actions(st: &mut AppState, sidebar_ready: bool) -> Vec<PostRestoreAction> {
-    if sidebar_ready && !st.minimized && !st.power_low.contains("sidebar") {
+pub fn take_post_restore_actions(st: &mut AppState, chrome_ready: bool) -> Vec<PostRestoreAction> {
+    let asleep = ["sidebar", crate::TITLEBAR_LABEL]
+        .iter()
+        .any(|label| st.power_low.contains(*label));
+    if chrome_ready && !st.minimized && !asleep {
         std::mem::take(&mut st.pending_restore_actions)
     } else {
         Vec::new()
@@ -580,49 +584,6 @@ pub fn next_tab_id(apps: &[AppConfigEntry], active_id: &str, forward: bool) -> O
         (idx + apps.len() - 1) % apps.len()
     };
     Some(apps[next].id.clone())
-}
-
-pub fn format_context_menu_id(action: ContextMenuAction, app_id: &str) -> String {
-    let verb = match action {
-        ContextMenuAction::Reload => "reload",
-        ContextMenuAction::ResetHome => "home",
-        ContextMenuAction::CopyUrl => "copy-url",
-        ContextMenuAction::OpenBrowser => "open-browser",
-        ContextMenuAction::HibernateNow => "hibernate",
-        ContextMenuAction::ToggleKeepAlive => "toggle-keep-alive",
-        ContextMenuAction::MoveUp => "move-up",
-        ContextMenuAction::MoveDown => "move-down",
-        ContextMenuAction::EditApp => "edit",
-        ContextMenuAction::RemoveApp => "remove",
-    };
-    format!("ctx:{verb}:{app_id}")
-}
-
-pub fn parse_context_menu_id(
-    apps: &[AppConfigEntry],
-    raw: &str,
-) -> Option<(ContextMenuAction, String)> {
-    let mut parts = raw.splitn(3, ':');
-    if parts.next()? != "ctx" {
-        return None;
-    }
-    let verb = parts.next()?;
-    let app_id = parts.next()?;
-    let entry = apps.iter().find(|a| a.id == app_id)?;
-    let action = match verb {
-        "reload" => ContextMenuAction::Reload,
-        "home" => ContextMenuAction::ResetHome,
-        "copy-url" => ContextMenuAction::CopyUrl,
-        "open-browser" => ContextMenuAction::OpenBrowser,
-        "hibernate" => ContextMenuAction::HibernateNow,
-        "toggle-keep-alive" => ContextMenuAction::ToggleKeepAlive,
-        "move-up" => ContextMenuAction::MoveUp,
-        "move-down" => ContextMenuAction::MoveDown,
-        "edit" => ContextMenuAction::EditApp,
-        "remove" => ContextMenuAction::RemoveApp,
-        _ => return None,
-    };
-    Some((action, entry.id.clone()))
 }
 
 #[cfg(test)]
@@ -1056,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_actions_wait_for_sidebar_and_drain_in_order() {
+    fn tray_actions_wait_for_chrome_and_drain_in_order() {
         let mut st = make_test_state("lostark-bible");
         st.minimized = true;
         st.power_low.insert("sidebar".into());
@@ -1069,6 +1030,9 @@ mod tests {
         st.minimized = false;
         assert!(take_post_restore_actions(&mut st, true).is_empty());
         st.power_low.remove("sidebar");
+        st.power_low.insert(crate::TITLEBAR_LABEL.into());
+        assert!(take_post_restore_actions(&mut st, true).is_empty());
+        st.power_low.remove(crate::TITLEBAR_LABEL);
         assert!(take_post_restore_actions(&mut st, false).is_empty());
         let actions = take_post_restore_actions(&mut st, true);
         assert!(matches!(
@@ -1317,36 +1281,25 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_id_roundtrips_and_rejects_invalid_ids() {
-        let apps = default_config().apps;
-        let reload = format_context_menu_id(ContextMenuAction::Reload, "neria");
-        assert_eq!(
-            parse_context_menu_id(&apps, &reload),
-            Some((ContextMenuAction::Reload, "neria".to_string()))
-        );
-
-        let toggle = format_context_menu_id(ContextMenuAction::ToggleKeepAlive, "maxroll");
-        assert_eq!(
-            parse_context_menu_id(&apps, &toggle),
-            Some((ContextMenuAction::ToggleKeepAlive, "maxroll".to_string()))
-        );
-
-        for action in [
-            ContextMenuAction::MoveUp,
-            ContextMenuAction::MoveDown,
-            ContextMenuAction::EditApp,
-            ContextMenuAction::RemoveApp,
+    fn context_menu_actions_accept_only_known_names() {
+        for (name, action) in [
+            ("reload", ContextMenuAction::Reload),
+            ("reset-home", ContextMenuAction::ResetHome),
+            ("copy-url", ContextMenuAction::CopyUrl),
+            ("open-browser", ContextMenuAction::OpenBrowser),
+            ("hibernate-now", ContextMenuAction::HibernateNow),
+            ("toggle-keep-alive", ContextMenuAction::ToggleKeepAlive),
+            ("move-up", ContextMenuAction::MoveUp),
+            ("move-down", ContextMenuAction::MoveDown),
+            ("edit-app", ContextMenuAction::EditApp),
+            ("remove-app", ContextMenuAction::RemoveApp),
         ] {
-            let encoded = format_context_menu_id(action, "maxroll");
             assert_eq!(
-                parse_context_menu_id(&apps, &encoded),
-                Some((action, "maxroll".to_string()))
+                serde_json::from_value::<ContextMenuAction>(name.into()).unwrap(),
+                action
             );
         }
-
-        assert_eq!(parse_context_menu_id(&apps, "ctx:reload:evil-app"), None);
-        assert_eq!(parse_context_menu_id(&apps, "ctx:unknown:neria"), None);
-        assert_eq!(parse_context_menu_id(&apps, "garbage"), None);
+        assert!(serde_json::from_value::<ContextMenuAction>("unknown".into()).is_err());
     }
 
     #[test]

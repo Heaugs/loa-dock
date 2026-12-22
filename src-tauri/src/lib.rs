@@ -19,9 +19,9 @@ use crate::{
     },
     hibernation::{
         build_rail_state, can_hibernate_tab, classify_window_resize, collect_due_hibernations,
-        format_context_menu_id, is_hibernation_due, is_keep_alive_state,
+        is_hibernation_due, is_keep_alive_state,
         is_suspended_background_tab, keep_alive_ids_from_apps, lock_state,
-        mark_minimized_active_tab, next_hibernate_wait, next_tab_id, parse_context_menu_id,
+        mark_minimized_active_tab, next_hibernate_wait, next_tab_id,
         plan_startup_tabs, set_keep_alive_state, sleep_all_inactive_ids, take_post_restore_actions,
         AppState, ContextMenuAction, EditorView, PendingAppSave, PostRestoreAction, RailState,
         ResizeAction, SharedState, ShortcutAction,
@@ -36,11 +36,11 @@ use crate::{
     },
     platform::{
         acquire_single_instance, attach_history_hook, attach_process_failed_hook,
-        attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, copy_text_to_clipboard,
+        attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, clip_webview, copy_text_to_clipboard,
         focus_visible_webview, hide_window_reliable, is_window_really_visible,
         open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
         post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
-        suspend_webview, trim_process_working_set, NavAction, ProcessFailedReport,
+        suspend_webview, trim_process_working_set, ClipRect, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
@@ -60,7 +60,6 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     window::WindowBuilder,
     AppHandle, DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalSize,
@@ -68,6 +67,8 @@ use tauri::{
 };
 
 const SIDEBAR_WIDTH: f64 = 64.0;
+/// Extra sidebar width while the right-click menu is open. Keep in sync with `app-menu.svelte`.
+const APP_MENU_SPACE: f64 = 224.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
 const TITLEBAR_HEIGHT: f64 = 32.0;
 const TITLEBAR_LABEL: &str = "titlebar";
@@ -233,6 +234,30 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_clip_keeps_the_rail_and_scales_the_menu() {
+        assert_eq!(sidebar_clip(1.0, None).len(), 1);
+        let area = MenuArea {
+            x: 40.0,
+            y: 100.0,
+            width: 200.0,
+            height: 300.0,
+            radius: 8.0,
+        };
+        let clip = sidebar_clip(1.5, Some(&area));
+        assert_eq!((clip[0].left, clip[0].right), (0, 96));
+        assert_eq!(
+            clip[1],
+            ClipRect {
+                left: 60,
+                top: 150,
+                right: 360,
+                bottom: 600,
+                radius: 12
+            }
+        );
+    }
+
+    #[test]
     fn chrome_layout_keeps_fractional_logical_space_at_high_dpi() {
         let window = PhysicalSize::new(161_u32, 81_u32).to_logical::<f64>(2.5);
         assert_eq!(
@@ -276,6 +301,26 @@ fn sidebar_origin() -> LogicalPosition<f64> {
 
 fn sidebar_size(window_height: f64) -> LogicalSize<f64> {
     LogicalSize::new(SIDEBAR_WIDTH, (window_height - TITLEBAR_HEIGHT).max(0.0))
+}
+
+/// Visible parts of the widened sidebar: the rail, plus the menu once it is placed.
+fn sidebar_clip(scale: f64, menu: Option<&MenuArea>) -> Vec<ClipRect> {
+    // Taller than any window, so a resize while the menu is open never cuts the rail.
+    let rail = ClipRect {
+        left: 0,
+        top: 0,
+        right: (SIDEBAR_WIDTH * scale).round() as i32,
+        bottom: i32::from(i16::MAX),
+        radius: 0,
+    };
+    let menu = menu.map(|area| ClipRect {
+        left: (area.x * scale).round() as i32,
+        top: (area.y * scale).round() as i32,
+        right: ((area.x + area.width) * scale).round() as i32,
+        bottom: ((area.y + area.height) * scale).round() as i32,
+        radius: (area.radius * scale).round() as i32,
+    });
+    std::iter::once(rail).chain(menu).collect()
 }
 
 fn content_origin() -> LogicalPosition<f64> {
@@ -1344,12 +1389,13 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
     }
 
     // WebView2 resume and tray action dispatch run in order on the UI thread.
-    let actions = take_post_restore_actions(&mut lock_state(&shared), sidebar.is_some());
+    let chrome_ready = sidebar.is_some() && app.get_webview(TITLEBAR_LABEL).is_some();
+    let actions = take_post_restore_actions(&mut lock_state(&shared), chrome_ready);
     for action in actions {
         match action {
             PostRestoreAction::SwitchApp(id) => activate_app(app, &id, None, true),
             PostRestoreAction::CheckForUpdates => {
-                let _ = app.emit_to("sidebar", "trigger-update-check", ());
+                let _ = app.emit_to(TITLEBAR_LABEL, "trigger-update-check", ());
             }
         }
     }
@@ -2736,7 +2782,7 @@ fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), String> {
 
 #[tauri::command]
 fn get_app_version(app: AppHandle, caller: Webview) -> String {
-    if caller.label() != "sidebar"
+    if caller.label() != TITLEBAR_LABEL
         || !lock_state(&app.state::<SharedState>())
             .branding
             .updates_enabled
@@ -2748,7 +2794,7 @@ fn get_app_version(app: AppHandle, caller: Webview) -> String {
 
 #[tauri::command]
 async fn check_for_update(app: AppHandle, caller: Webview) -> Result<UpdateCheckResult, String> {
-    if caller.label() != "sidebar" {
+    if caller.label() != TITLEBAR_LABEL {
         return Err("Unauthorized".to_string());
     }
     let branding = lock_state(&app.state::<SharedState>()).branding;
@@ -2760,15 +2806,12 @@ async fn check_for_update(app: AppHandle, caller: Webview) -> Result<UpdateCheck
         "Update check: current=v{}, latest=v{}, available={}, can_self_update={}",
         result.current_version, result.latest_version, result.update_available, result.can_self_update
     ));
-    if result.update_available {
-        let _ = app.emit_to(TITLEBAR_LABEL, "update-available", &result);
-    }
     Ok(result)
 }
 
 #[tauri::command]
 async fn install_update(app: AppHandle, caller: Webview) -> Result<InstallUpdateResult, String> {
-    if caller.label() != "sidebar" {
+    if caller.label() != TITLEBAR_LABEL {
         return Err("Unauthorized".to_string());
     }
 
@@ -3196,128 +3239,100 @@ fn handle_context_menu_action(app: &AppHandle, action: ContextMenuAction, app_id
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppMenu {
+    can_sleep: bool,
+    keep_alive: bool,
+    can_move_up: bool,
+    can_move_down: bool,
+    can_remove: bool,
+}
+
+/// Menu rectangle in the sidebar's CSS pixels.
+#[derive(serde::Deserialize)]
+struct MenuArea {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+}
+
+/// Makes room for the right-click menu beside the rail. The extra width stays clipped away, so the
+/// page below remains visible and clickable, until `reveal_app_menu` reports where the menu is.
 #[tauri::command]
-fn show_app_context_menu(app: AppHandle, caller: Webview, id: String) {
+fn open_app_menu(app: AppHandle, caller: Webview, id: String) -> Option<AppMenu> {
+    if caller.label() != "sidebar" {
+        return None;
+    }
+    let menu = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        let index = st.config.apps.iter().position(|a| a.id == id)?;
+        let total = st.config.apps.len();
+        let keep_alive = st.keep_alive_ids.contains(&id);
+        AppMenu {
+            can_sleep: st.live_labels.contains_key(&id) && st.active_id != id && !keep_alive,
+            keep_alive,
+            can_move_up: index > 0,
+            can_move_down: index + 1 < total,
+            can_remove: total > 1,
+        }
+    };
+    let window = caller.window();
+    let scale = window.scale_factor().ok()?;
+    let logical = window.inner_size().ok()?.to_logical::<f64>(scale);
+    clip_webview(&caller, Some(sidebar_clip(scale, None)));
+    let mut size = sidebar_size(logical.height);
+    size.width = (SIDEBAR_WIDTH + APP_MENU_SPACE).min(logical.width);
+    if caller.set_size(size).is_err() {
+        clip_webview(&caller, None);
+        return None;
+    }
+    Some(menu)
+}
+
+#[tauri::command]
+fn reveal_app_menu(caller: Webview, area: MenuArea) {
     if caller.label() != "sidebar" {
         return;
     }
-    let Some(entry) = find_config_app(&app, &id) else {
-        return;
-    };
-    let Some(window) = app.get_window("main") else {
-        return;
-    };
+    let scale = caller.window().scale_factor().unwrap_or(1.0);
+    clip_webview(&caller, Some(sidebar_clip(scale, Some(&area))));
+}
 
-    let (is_live, is_active, keep_alive, app_index, app_total) = {
-        let shared = app.state::<SharedState>();
-        let st = lock_state(&shared);
-        let idx = st.config.apps.iter().position(|a| a.id == entry.id).unwrap_or(0);
-        (
-            st.live_labels.contains_key(&entry.id),
-            st.active_id == entry.id,
-            st.keep_alive_ids.contains(&entry.id),
-            idx,
-            st.config.apps.len(),
-        )
-    };
+#[tauri::command]
+fn close_app_menu(caller: Webview) {
+    if caller.label() != "sidebar" {
+        return;
+    }
+    let window = caller.window();
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if let Ok(size) = window.inner_size() {
+        let _ = caller.set_size(sidebar_size(size.to_logical::<f64>(scale).height));
+    }
+    clip_webview(&caller, None);
+}
 
-    let can_sleep = is_live && !is_active && !keep_alive;
-    let can_move_up = app_index > 0;
-    let can_move_down = app_index + 1 < app_total;
-    let can_remove = app_total > 1;
-
-    let Ok(reload_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::Reload, &entry.id),
-        "Reload",
-    )
-    .build(&app) else {
+#[tauri::command]
+async fn run_app_menu_action(
+    app: AppHandle,
+    caller: Webview,
+    id: String,
+    action: ContextMenuAction,
+) {
+    if caller.label() != "sidebar" {
         return;
-    };
-    let Ok(home_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::ResetHome, &entry.id),
-        "Go to home page",
-    )
-    .build(&app) else {
-        return;
-    };
-    let Ok(copy_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::CopyUrl, &entry.id),
-        "Copy URL",
-    )
-    .build(&app) else {
-        return;
-    };
-    let Ok(open_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::OpenBrowser, &entry.id),
-        "Open in browser",
-    )
-    .build(&app) else {
-        return;
-    };
-    let Ok(sleep_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::HibernateNow, &entry.id),
-        "Sleep tab now",
-    )
-    .enabled(can_sleep)
-    .build(&app) else {
-        return;
-    };
-    let Ok(keep_alive_item) = CheckMenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::ToggleKeepAlive, &entry.id),
-        "Keep alive",
-    )
-    .checked(keep_alive)
-    .build(&app) else {
-        return;
-    };
-    let Ok(move_up_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::MoveUp, &entry.id),
-        "Move up",
-    )
-    .enabled(can_move_up)
-    .build(&app) else {
-        return;
-    };
-    let Ok(move_down_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::MoveDown, &entry.id),
-        "Move down",
-    )
-    .enabled(can_move_down)
-    .build(&app) else {
-        return;
-    };
-    let Ok(edit_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::EditApp, &entry.id),
-        "Edit...",
-    )
-    .build(&app) else {
-        return;
-    };
-    let Ok(remove_item) = MenuItemBuilder::with_id(
-        format_context_menu_id(ContextMenuAction::RemoveApp, &entry.id),
-        "Remove",
-    )
-    .enabled(can_remove)
-    .build(&app) else {
-        return;
-    };
-
-    if let Ok(menu) = MenuBuilder::new(&app)
-        .item(&reload_item)
-        .item(&home_item)
-        .item(&copy_item)
-        .item(&open_item)
-        .separator()
-        .item(&sleep_item)
-        .item(&keep_alive_item)
-        .separator()
-        .item(&move_up_item)
-        .item(&move_down_item)
-        .item(&edit_item)
-        .item(&remove_item)
-        .build()
-    {
-        let _ = window.popup_menu(&menu);
+    }
+    if matches!(
+        action,
+        ContextMenuAction::Reload | ContextMenuAction::ToggleKeepAlive | ContextMenuAction::EditApp
+    ) {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || handle_context_menu_action(&handle, action, &id));
+    } else {
+        handle_context_menu_action(&app, action, &id);
     }
 }
 
@@ -3665,7 +3680,10 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             reload_app,
             go_back,
             go_forward,
-            show_app_context_menu,
+            open_app_menu,
+            reveal_app_menu,
+            close_app_menu,
+            run_app_menu_action,
             reorder_apps,
             move_app,
             open_app_editor,
@@ -3844,7 +3862,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                                 "Background update check found v{} (current v{})",
                                 info.latest_version, info.current_version
                             ));
-                            let _ = update_check_handle.emit_to("sidebar", "update-available", info);
+                            let _ = update_check_handle.emit_to(TITLEBAR_LABEL, "update-available", info);
                         }
                     }
                 });
@@ -3870,33 +3888,6 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     show_main_window(handle, None);
                 });
             }
-
-            let menu_app_handle = app.handle().clone();
-            window.on_menu_event(move |_win, event| {
-                let parsed = {
-                    let shared = menu_app_handle.state::<SharedState>();
-                    let st = lock_state(&shared);
-                    parse_context_menu_id(&st.config.apps, event.id().as_ref())
-                };
-                if let Some((action, app_id)) = parsed {
-                    let handle = menu_app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if matches!(
-                            action,
-                            ContextMenuAction::Reload
-                                | ContextMenuAction::ToggleKeepAlive
-                                | ContextMenuAction::EditApp
-                        ) {
-                            let app = handle.clone();
-                            let _ = handle.run_on_main_thread(move || {
-                                handle_context_menu_action(&app, action, &app_id);
-                            });
-                        } else {
-                            handle_context_menu_action(&handle, action, &app_id);
-                        }
-                    });
-                }
-            });
 
             {
                 let bg_app = app.handle().clone();

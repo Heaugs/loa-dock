@@ -56,7 +56,7 @@ export class UpdateController {
     this.title = `Update available: v${info.latestVersion} — Click to ${
       info.canSelfUpdate ? "install & restart" : "open download page"
     }`;
-    // A manual check reports the same release through both its reply and the event.
+    // The background check and a manual one can report the same release.
     if (!known) this.#announce(`Update v${info.latestVersion} available`);
   }
 

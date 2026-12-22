@@ -12,13 +12,14 @@
   import PinIcon from "@lucide/svelte/icons/pin";
   import XIcon from "@lucide/svelte/icons/x";
   import AppIcon from "$lib/app-icon.svelte";
-  import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
-  import { invoke, listen, type RailState, type UpdateInfo } from "$lib/tauri";
+  import { invoke, listen, type RailState } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
+  import GitHubButton from "./github-button.svelte";
   import ModeToggle from "./mode-toggle.svelte";
+  import { UpdateController } from "./update.svelte";
 
   const SLEEP_HINT = "Click to sleep all inactive tabs";
 
@@ -27,11 +28,11 @@
   let focused = $state(true);
   let maximized = $state(false);
   let pinned = $state(false);
-  let updateVersion = $state("");
   let feedback = $state("");
   let copyLabel = $state("Copy URL");
   let power = $state<{ message: string; warning: boolean } | null>(null);
   let powerHint = $state(SLEEP_HINT);
+  const update = new UpdateController((message) => (feedback = message));
   let sleeping = false;
   let copyTimer: ReturnType<typeof setTimeout>;
   let powerTimer: ReturnType<typeof setTimeout>;
@@ -121,9 +122,7 @@
       listen<string>("settings-warning", ({ payload }) => {
         if (typeof payload === "string") showPower(`Settings saved. ${payload}`, 9000, true);
       }),
-      listen<UpdateInfo>("update-available", ({ payload }) => {
-        if (payload?.updateAvailable) updateVersion = payload.latestVersion;
-      }),
+      update.start(),
     ]);
 
     const state = await invoke<{
@@ -175,22 +174,15 @@
     {/if}
   </div>
 
-  {#if updateVersion && !power?.warning}
-    <Badge
-      variant="outline"
-      class="animate-pop-in ml-2"
-      title="Update v{updateVersion} is available. Install it from the download button in the sidebar."
-    >
-      <span class="bg-success size-1.5 rounded-full" aria-hidden="true"></span>
-      v{updateVersion}
-    </Badge>
+  {#if update.version && !power?.warning}
+    <GitHubButton {update} />
   {/if}
   <Button
     variant="ghost"
     size="xs"
     class={cn(
-      "text-muted-foreground mx-1.5 h-5.5 rounded-full tabular-nums",
-      power?.warning && "text-warning max-w-[55%] min-w-0 shrink",
+      "text-muted-foreground mx-1.5 h-5.5 min-w-0 shrink rounded-full tabular-nums",
+      power?.warning && "text-warning max-w-[55%]",
     )}
     title={power?.warning ? power.message : powerHint}
     disabled={!rail}
@@ -200,8 +192,11 @@
   >
     {#if !power}<MoonStarIcon data-icon="inline-start" />{/if}
     <span class="truncate">
-      {power?.message ??
-        (rail ? `${rail.power.awake} awake · ${rail.power.sleeping} sleeping` : "—")}
+      <!-- Near the 480px minimum width only the numbers fit. -->
+      {#if power}{power.message}{:else if rail}{rail.power.awake}<span class="max-[560px]:sr-only"
+          >{" "}awake</span
+        >{" · "}{rail.power.sleeping}<span class="max-[560px]:sr-only">{" "}sleeping</span
+        >{:else}—{/if}
     </span>
   </Button>
   <span class="sr-only" role="status">{feedback}</span>

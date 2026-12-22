@@ -1,6 +1,7 @@
 <!--
   Icon rail. Rust owns the tab list, active tab and accent, and pushes them through `rail-state-changed`.
-  The WebView is only 64px wide, so hints use native `title` tooltips; popovers would be clipped.
+  The WebView is only 64px wide, so hints use native `title` tooltips; only the
+  right-click menu widens it, and only while open.
 -->
 <script lang="ts">
   import { onMount, tick } from "svelte";
@@ -9,7 +10,6 @@
   import { ModeWatcher } from "mode-watcher";
   import ArrowLeftIcon from "@lucide/svelte/icons/chevron-left";
   import ArrowRightIcon from "@lucide/svelte/icons/chevron-right";
-  import DownloadIcon from "@lucide/svelte/icons/download";
   import LoaderIcon from "@lucide/svelte/icons/loader-circle";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import RotateIcon from "@lucide/svelte/icons/rotate-cw";
@@ -20,7 +20,7 @@
   import { invoke, listen, type RailState, type Tab } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
-  import { UpdateController } from "./update.svelte";
+  import AppMenu from "./app-menu.svelte";
 
   const ITEM_STRIDE = 52; // 44px button + 8px gap
 
@@ -32,10 +32,10 @@
   let draggedId = $state<string | null>(null);
   let drop = $state<{ id: string; after: boolean } | null>(null);
   let list: HTMLUListElement;
+  let menu: AppMenu;
 
   const activeIndex = $derived(tabs.findIndex((tab) => tab.id === activeId));
   const activeLoading = $derived(Boolean(tabs[activeIndex]?.loading));
-  const update = new UpdateController(announce);
 
   function announce(message: string) {
     announcement = "";
@@ -106,7 +106,8 @@
   function onAppKeydown(event: KeyboardEvent, id: string, index: number) {
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
       event.preventDefault();
-      invoke("show_app_context_menu", { id });
+      const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+      menu.show(id, rect.right, rect.top);
     } else if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
       invoke("move_app", { id, direction: event.key === "ArrowUp" ? -1 : 1 });
@@ -139,14 +140,13 @@
     ]);
     const initial = await invoke<RailState | null>("get_rail_state");
     if (!received) applyRailState(initial);
-    await update.start();
   });
 </script>
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
 <nav
-  class="bg-rail flex h-full flex-col items-center gap-2 border-r py-3"
+  class="bg-rail flex h-full w-16 flex-col items-center gap-2 border-r py-3"
   aria-label="App navigation"
 >
   <div class="flex gap-1" role="group" aria-label="History navigation">
@@ -219,7 +219,10 @@
             aria-current={active ? "page" : undefined}
             aria-busy={tab.loading || undefined}
             onclick={() => selectApp(tab.id)}
-            oncontextmenu={() => invoke("show_app_context_menu", { id: tab.id })}
+            oncontextmenu={(event) => {
+              event.preventDefault();
+              menu.show(tab.id, event.clientX, event.clientY);
+            }}
             onkeydown={(event) => onAppKeydown(event, tab.id, index)}
             ondragstart={(event) => {
               draggedId = tab.id;
@@ -298,31 +301,6 @@
     >
       <RotateIcon class={cn("size-4.5", activeLoading && "text-dock-accent animate-spin")} />
     </Button>
-    {#if update.version}
-      <Button
-        variant="ghost"
-        size="icon"
-        class={cn(
-          "relative",
-          update.status === "error" && "text-destructive",
-          update.status === "current" && "text-success",
-        )}
-        title={update.title}
-        aria-label={update.title}
-        aria-busy={update.busy}
-        onclick={() => update.run()}
-      >
-        {#if update.busy}
-          <LoaderIcon class="text-dock-accent size-4.5 animate-spin" />
-        {:else}
-          <DownloadIcon class="size-4.5" />
-        {/if}
-        {#if update.pending}
-          <span class="bg-success ring-rail absolute top-1.5 right-1.5 size-2 rounded-full ring-2"
-          ></span>
-        {/if}
-      </Button>
-    {/if}
     <Button
       variant="ghost"
       size="icon"
@@ -338,3 +316,5 @@
 
   <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
 </nav>
+
+<AppMenu bind:this={menu} onclose={focusApp} />

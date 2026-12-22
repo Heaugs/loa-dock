@@ -1436,6 +1436,91 @@ pub fn post_webview_message(wv: &Webview, message: String) {
 #[cfg(not(windows))]
 pub fn post_webview_message(_wv: &Webview, _message: String) {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub radius: i32,
+}
+
+/// Limits what a WebView shows, and which clicks it takes, to `rects` (physical pixels) and raises
+/// it above the other WebViews. `None` removes the limit.
+#[cfg(windows)]
+pub fn clip_webview(wv: &Webview, rects: Option<Vec<ClipRect>>) {
+    use std::ffi::c_void;
+
+    const RGN_OR: i32 = 2;
+    const HWND_TOP: *mut c_void = std::ptr::null_mut();
+    const SWP_NOSIZE_NOMOVE_NOACTIVATE: u32 = 0x0001 | 0x0002 | 0x0010;
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
+        fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            ellipse_width: i32,
+            ellipse_height: i32,
+        ) -> *mut c_void;
+        fn CombineRgn(dest: *mut c_void, a: *mut c_void, b: *mut c_void, mode: i32) -> i32;
+        fn DeleteObject(object: *mut c_void) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let _ = wv.with_webview(move |pw| unsafe {
+        let mut parent = Default::default();
+        if pw.controller().ParentWindow(&mut parent).is_err() {
+            return;
+        }
+        let Some(rects) = rects else {
+            SetWindowRgn(parent.0, std::ptr::null_mut(), 1);
+            return;
+        };
+        let region = CreateRectRgn(0, 0, 0, 0);
+        for r in rects {
+            let part = if r.radius > 0 {
+                // Round-rect regions leave out their last row and column.
+                CreateRoundRectRgn(
+                    r.left,
+                    r.top,
+                    r.right + 1,
+                    r.bottom + 1,
+                    r.radius * 2,
+                    r.radius * 2,
+                )
+            } else {
+                CreateRectRgn(r.left, r.top, r.right, r.bottom)
+            };
+            CombineRgn(region, region, part, RGN_OR);
+            DeleteObject(part);
+        }
+        // Windows owns the region once this succeeds.
+        if SetWindowRgn(parent.0, region, 1) == 0 {
+            DeleteObject(region);
+        }
+        SetWindowPos(parent.0, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE);
+    });
+}
+
+#[cfg(not(windows))]
+pub fn clip_webview(_wv: &Webview, _rects: Option<Vec<ClipRect>>) {}
+
 #[cfg(windows)]
 pub fn focus_visible_webview(
     wv: &Webview,

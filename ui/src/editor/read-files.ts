@@ -28,7 +28,6 @@ export function websiteTabs(savedUrl: string | null, url: string) {
     { value: "app", label: "App" },
     ...(sync ? [{ value: "sync", label: "Auto-Sync" }] : []),
     { value: "css", label: "Custom CSS" },
-    { value: "appearance", label: "Appearance" },
   ];
 }
 

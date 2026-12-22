@@ -11,8 +11,8 @@ pnpm --dir ui build
 
 | Page | WebView label | Source |
 |---|---|---|
-| `sidebar.html` | `sidebar` (64px wide, so native `title` tooltips only) | `src/sidebar/` |
-| `titlebar.html` | `titlebar` (32px high) | `src/titlebar/` |
+| `sidebar.html` | `sidebar` (64px wide, so native `title` tooltips; see the menu contract) | `src/sidebar/` |
+| `titlebar.html` | `titlebar` (32px high; owns the version button and update flow) | `src/titlebar/` |
 | `editor.html` | `app-editor` (created on open, destroyed on close) | `src/editor/` |
 
 `src/lib/components/ui/` holds vendored shadcn-svelte components. Scripts injected into external websites
@@ -23,6 +23,8 @@ live in `src-tauri/src/*.js`, not here.
 - **IPC:** pages use `window.__TAURI__` through `src/lib/tauri.ts`. Rust checks the caller label on every command.
 - **Accent:** `config.json` `accentColor` is the source of truth. `set_accent_color` validates `#RRGGBB`, saves,
   then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
+- **App menu:** `open_app_menu` widens the sidebar WebView, `reveal_app_menu` clips it to the rail plus the menu,
+  and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 64px is cut off.
 - **Theme:** `mode-watcher` keeps the mode in localStorage and syncs the WebViews through `storage` events.
 - **First paint:** `public/theme-init.js` applies both before rendering. Its keys must match `src/lib/theme.ts`.
 

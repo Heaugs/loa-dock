@@ -12,7 +12,6 @@
   import * as Tabs from "$lib/components/ui/tabs/index.js";
   import { invoke, listen, type EditorContext } from "$lib/tauri";
   import { cn } from "$lib/utils.js";
-  import AppearancePanel from "./appearance-panel.svelte";
   import FormShell from "./form-shell.svelte";
   import { addReadFiles, httpsOrigin, NERIA_ORIGIN, parseUrl, websiteTabs } from "./read-files";
   import type { EditorSession } from "./session.svelte";
@@ -420,10 +419,6 @@
           @import is not supported. Only paste CSS you trust.
         </p>
       </div>
-    </Tabs.Content>
-
-    <Tabs.Content value="appearance" class="data-active:animate-reveal flex-none">
-      <div class="flex flex-col gap-3"><AppearancePanel /></div>
     </Tabs.Content>
   {/if}
 </FormShell>
