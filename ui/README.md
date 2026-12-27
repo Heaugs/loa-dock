@@ -25,6 +25,7 @@ live in `src-tauri/src/*.js`, not here.
   then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
 - **App menu:** `open_app_menu` widens the sidebar WebView, `reveal_app_menu` clips it to the rail plus the menu,
   and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 64px is cut off.
+  On Linux `clip_webview` does not clip (it only raises the sidebar), so the whole widened sidebar covers the page while the menu is open.
 - **Theme:** `mode-watcher` keeps the mode in localStorage and syncs the WebViews through `storage` events.
 - **Language:** `config.json` `language` (`en` or `pt-BR`, default `en`) is the source of truth. `set_language` saves it
   and pushes it with `rail-state-changed`, like the accent; localStorage only seeds first paint.

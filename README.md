@@ -48,7 +48,7 @@ No output means the signature is valid; on Windows you can then choose **More in
 
 ## Default Sites
 
-Configured in `config.json` on first launch:
+Configured in `config.json` on first launch. If that file cannot be read later, LOA Dock starts with these defaults and keeps your file as `config.json.bad`.
 
 - **Neria** (`https://neria.lol/`) *(kept alive in the background by default)*
 - **Lost Ark Bible** (`https://lostark.bible/`)
@@ -61,9 +61,11 @@ Configured in `config.json` on first launch:
 ## Features
 
 - **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after an idle timeout (60s by default, or 60s when minimized/in tray) to free memory, while tabs marked **Keep alive** stay ready in the background.
-- **Custom dark titlebar:**
+- **Custom titlebar** that follows the light, dark or system theme:
   - **Always-on-Top Pin** button (`Ctrl+Shift+P`) to keep LOA Dock pinned above your game or other windows.
   - **Hover Click-to-Copy URL** chip (`Copy URL`) for the active tab.
+  - **Zoom chip** (for example `110%`) while the active site is not at 100%. Click it to reset.
+- **Auto-Sync (LOA Logs / Neria, Windows):** Edit the Neria website and open the **Auto-Sync** tab to give `neria.lol` read-only access to your LOA Logs `encounters.db`. LOA Dock links it at `%USERPROFILE%\NeriaData\encounters.db`; a different file already there is kept as `encounters.db.bak-<timestamp>`.
 - **Global Quick Summon / Hide Hotkey (Windows):** Press `Ctrl+Shift+L` (default) from anywhere—even while hidden in the system tray—to show or hide LOA Dock. Configurable or disableable via Settings or `globalHotkey` in `config.json`.
 - **Per-app zoom persistence:** Zoom individual sites between `50%` and `200%` (`0.50`–`2.00`) using `Ctrl+`, `Ctrl-`, `Ctrl+0`, or `Ctrl+Scroll` while keeping the app chrome locked at 100%. Saved per app via `zoomFactor` in `config.json`.
 - **Custom CSS per website:** Right-click an app, choose edit, and open the **Custom CSS** tab to restyle that site. It applies on save and every time the site opens, on the configured domain only (with or without `www.`). Saved per app via `customCss` in `config.json` (up to 64 KB).
@@ -73,11 +75,12 @@ Configured in `config.json` on first launch:
 - **Customizable sidebar:**
   - Click **+** to add any custom website (automatically fetches the site's icon directly, or lets you upload a custom PNG/JPEG).
   - Drag and drop apps in the sidebar (or press `Alt+Up` / `Alt+Down`) to reorder them.
-  - Right-click any app to reload, reset to home, toggle **Keep alive**, sleep immediately, edit, or remove.
+  - Right-click any app to reload it, go to its home page, copy its URL, open it in your browser, sleep it immediately, toggle **Keep alive**, move it up or down, edit it, or remove it.
 - **Built-in Settings Drawer (`⚙` in sidebar):**
-  - **Sleep timers:** Quick presets (*Aggressive 15 s*, *Balanced 60 s · Default*, *Relaxed 5 min*) plus custom `0`–`86400`s inputs for inactive tabs and minimized/tray state.
+  - **Sleep timers:** Quick presets (*Aggressive 15 s*, *Balanced 60 s*, the default, *Relaxed 5 min*) plus custom `0`–`86400`s inputs for inactive tabs and minimized/tray state.
   - **Windows behavior** (**System behavior** on Linux): Toggle *Minimize to system tray*, *Close button hides to system tray*, and *Start with Windows* (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) or *Start at login* (XDG autostart).
   - **Global hotkey (Windows):** Enable/disable and reconfigure the show/hide shortcut live.
+  - **Reset default list:** Replace every website in the sidebar with the default list.
   - Shares the blurred live-page backdrop with the Add/Edit Website overlay and unloads the overlay webview on close for 0 MB idle RAM.
 - **System tray support:** Minimizes and closes to the system tray by default so it stays out of your way while in-game.
 
