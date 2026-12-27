@@ -604,6 +604,7 @@ where
                     exit_code: None,
                     is_browser_process: false,
                     is_render_process: true,
+                    is_unresponsive: false,
                 };
                 let (app, target_id, on_failed) =
                     (app.clone(), target_id.clone(), on_failed.clone());
@@ -744,26 +745,34 @@ pub fn restart_after_update(appimage: &Path) -> io::Result<()> {
 }
 
 /// Runs `xdg-open` directly, never through a shell.
-fn xdg_open(target: &std::ffi::OsStr) {
-    match host_command("xdg-open").arg(target).spawn() {
-        Ok(mut child) => {
-            thread::spawn(move || child.wait());
+fn xdg_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    let mut child = host_command("xdg-open")
+        .arg(target)
+        .spawn()
+        .map_err(|error| format!("Could not run xdg-open: {error}"))?;
+    // It can keep running as long as the opened app, so a late failure only reaches the log.
+    thread::spawn(move || {
+        if let Ok(status) = child.wait() {
+            if !status.success() {
+                log_warn(format!("xdg-open failed: {status}"));
+            }
         }
-        Err(error) => log_warn(format!("Could not run xdg-open: {error}")),
-    }
+    });
+    Ok(())
 }
 
-pub fn open_in_system_browser(url: &Url) {
-    if xdg::is_https_url(url) {
-        xdg_open(url.as_str().as_ref());
-    } else {
-        log_warn("Only https:// links can open in the browser.");
+pub fn open_in_system_browser(url: &Url) -> Result<(), String> {
+    if !xdg::is_https_url(url) {
+        return Err("Only https:// links can open in the browser.".to_owned());
     }
+    xdg_open(url.as_str().as_ref())
 }
 
 pub fn open_folder_in_file_manager(dir: &Path) {
     if dir.is_absolute() && dir.is_dir() {
-        xdg_open(dir.as_os_str());
+        if let Err(error) = xdg_open(dir.as_os_str()) {
+            log_warn(error);
+        }
     }
 }
 

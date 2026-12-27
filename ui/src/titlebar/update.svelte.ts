@@ -27,6 +27,13 @@ export class UpdateController {
     return this.#title();
   }
 
+  /** Short text beside the version while something is happening; the title holds the details. */
+  get label() {
+    if (this.busy) return t(this.pending ? "update.labelUpdating" : "update.labelChecking");
+    if (this.status === "current") return t("update.labelCurrent");
+    return this.status === "error" ? t("update.labelError") : "";
+  }
+
   async start() {
     await Promise.all([
       listen<UpdateInfo>("update-available", ({ payload }) => this.#offer(payload)),
@@ -73,6 +80,7 @@ export class UpdateController {
     clearTimeout(this.#resetTimer);
     this.status = "idle";
     this.#title = () => t("update.checking");
+    this.#announce(t("update.checking"));
     try {
       const info = await invoke<UpdateInfo>("check_for_update");
       if (info?.updateAvailable) {
@@ -111,6 +119,7 @@ export class UpdateController {
       this.#show(result?.openedBrowser ? "idle" : "current", () =>
         result?.message ? fromRust(result.message) : t("update.ready"),
       );
+      if (!result?.openedBrowser) this.#resetTimer = setTimeout(() => this.#rest(), 3000);
     } catch (error) {
       this.#show("error", () => t("update.failed", { error: fromRust(error) }));
       this.#resetTimer = setTimeout(() => this.#offer(info), 5000);

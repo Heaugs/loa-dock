@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { toast } from "svelte-sonner";
+  import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
   import * as Field from "$lib/components/ui/field/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -11,7 +12,9 @@
   import { applyLanguage, fromRust, i18n, LANGUAGES, t } from "$lib/i18n/index.svelte";
   import { isLinux } from "$lib/platform";
   import { invoke, listen, type SettingsState } from "$lib/tauri";
+  import { accent } from "./accent.svelte";
   import AppearancePanel from "./appearance-panel.svelte";
+  import { Armed } from "./armed.svelte";
   import FormShell from "./form-shell.svelte";
   import { hotkeyFromKey, isHotkeyKeyIgnored } from "./hotkey";
   import type { EditorSession } from "./session.svelte";
@@ -25,9 +28,15 @@
 
   let {
     state: loaded,
+    editorGeneration,
     session,
     close,
-  }: { state: SettingsState | string | null; session: EditorSession; close: () => void } = $props();
+  }: {
+    state: SettingsState | string | null;
+    editorGeneration: number;
+    session: EditorSession;
+    close: (savedEditorGeneration?: number | null) => void;
+  } = $props();
 
   // The shell remounts this form for every context, so the props only seed it.
   // svelte-ignore state_referenced_locally
@@ -45,6 +54,7 @@
   let recording = $state(false);
   /** Modifiers held so far, shown while waiting for the final key. */
   let held = $state("");
+  const reset = new Armed();
 
   const disabled = $derived(!initial || session.busy);
   const hotkeyInvalid = $derived(session.error.startsWith("Invalid global hotkey"));
@@ -53,6 +63,11 @@
       ? String(inactive)
       : "",
   );
+
+  $effect(() => {
+    void tab;
+    reset.disarm();
+  });
 
   onMount(() => {
     // svelte-ignore state_referenced_locally
@@ -81,12 +96,11 @@
       form.reportValidity();
       return;
     }
-    session.error = "";
-    session.busy = true;
     setRecording(false);
     const startup = initial?.startWithWindows ?? null;
-    try {
-      // Rust closes this WebView after a successful save.
+    const persist = async () => {
+      // A color picked just now may still be waiting for its delayed save.
+      await accent.flush();
       await invoke("save_settings", {
         settings: {
           hibernateAfterSecs: inactive,
@@ -98,15 +112,22 @@
         startWithWindows:
           startup !== null && startWithWindows !== startup ? startWithWindows : null,
       });
-    } catch (error) {
-      session.busy = false;
-      session.error = String(error);
-      if (session.error.startsWith("Invalid global hotkey")) {
-        tab = "general";
-        await tick();
-        hotkeyInput?.focus();
-      }
+    };
+    if (await session.save(persist, editorGeneration, close)) return;
+    if (hotkeyInvalid) {
+      tab = "general";
+      await tick();
+      hotkeyInput?.focus();
     }
+  }
+
+  /** Rust closes this WebView when it opens the first default website. */
+  function resetWebsites() {
+    if (!reset.confirm()) return;
+    session.run(async () => {
+      await accent.flush();
+      await invoke("reset_default_apps");
+    });
   }
 
   /** Shown and saved at once, without waiting for Save. */
@@ -331,6 +352,28 @@
         </Field.Group>
       </Card.Content>
       {/if}
+    </Card.Root>
+
+    <Card.Root size="sm">
+      <Card.Header>
+        <Card.Title>{t("settings.websites")}</Card.Title>
+        <Card.Description id="reset-hint">{t("settings.resetHint")}</Card.Description>
+      </Card.Header>
+      <Card.Content>
+        <Button
+          variant={reset.active ? "destructive" : "outline"}
+          size="sm"
+          class="self-start"
+          {disabled}
+          aria-describedby="reset-hint"
+          onclick={resetWebsites}
+          onblur={() => reset.disarm()}
+          >{t(reset.active ? "settings.resetConfirm" : "settings.reset")}</Button
+        >
+        <span class="sr-only" role="status">
+          {reset.active ? t("common.confirmAgain", { action: t("settings.resetConfirm") }) : ""}
+        </span>
+      </Card.Content>
     </Card.Root>
     </div>
   </Tabs.Content>

@@ -31,6 +31,8 @@ export interface RailState {
   tabs: Tab[];
   accentColor: string;
   language: string;
+  /** Zoom of the active app. */
+  zoomPercent: number;
 }
 
 export interface UpdateInfo {

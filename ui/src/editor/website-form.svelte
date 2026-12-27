@@ -14,6 +14,7 @@
   import { isLinux } from "$lib/platform";
   import { invoke, type EditorContext } from "$lib/tauri";
   import { cn } from "$lib/utils.js";
+  import { Armed } from "./armed.svelte";
   import FormShell from "./form-shell.svelte";
   import { addReadFiles, httpsOrigin, NERIA_ORIGIN, parseUrl, websiteTabs } from "./read-files";
   import type { EditorSession } from "./session.svelte";
@@ -58,13 +59,14 @@
   );
   let iconBusy = $state(false);
   let iconDragging = $state(false);
-  let armed = $state<"delete" | "reset" | null>(null);
+  const removal = new Armed();
   let urlInput = $state<HTMLInputElement | null>(null);
   let fileInput: HTMLInputElement;
   let lastFetchedUrl = app?.url.trim() ?? "";
   let fetchTimer: ReturnType<typeof setTimeout>;
 
   const tabs = $derived(websiteTabs(app?.url ?? null, url, !isLinux));
+  const iconLocked = $derived(session.busy || iconBusy);
   const syncAvailable = $derived(tabs.some(({ value }) => value === "sync"));
   const initials = $derived.by(() => {
     if (name.trim()) return name.trim().slice(0, 2).toUpperCase();
@@ -74,6 +76,10 @@
 
   $effect(() => {
     if (!tabs.some(({ value }) => value === tab)) tab = "app";
+  });
+  $effect(() => {
+    void tab;
+    removal.disarm();
   });
   $effect(() => {
     if (tab === "css") cssOpened = true;
@@ -195,17 +201,8 @@
     session.save(persist, editorGeneration, close);
   }
 
-  async function confirm(action: "delete" | "reset") {
-    if (armed !== action) {
-      armed = action;
-      return;
-    }
-    const done = await session.run(() =>
-      action === "delete"
-        ? invoke("delete_app_entry", { id: app?.id })
-        : invoke("reset_default_apps"),
-    );
-    if (!done) armed = null;
+  function remove() {
+    if (removal.confirm()) session.run(() => invoke("delete_app_entry", { id: app?.id }));
   }
 
   onMount(() => {
@@ -231,21 +228,22 @@
         <button
           type="button"
           class={cn(
-            "bg-muted group/icon focus-visible:ring-ring/50 relative flex size-15 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-lg font-semibold transition-[transform,border-color] outline-none focus-visible:ring-3 active:scale-95",
+            "bg-muted group/icon focus-visible:ring-ring/50 relative flex size-15 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-lg font-semibold transition-[transform,border-color] outline-none focus-visible:ring-3 active:scale-95 disabled:opacity-50",
             iconDragging && "border-dock-accent",
           )}
           title={t("icon.hint")}
           aria-label={t("icon.label")}
+          disabled={iconLocked}
           onclick={() => fileInput.click()}
           ondragover={(event) => {
             event.preventDefault();
-            iconDragging = true;
+            iconDragging = !iconLocked;
           }}
           ondragleave={() => (iconDragging = false)}
           ondrop={(event) => {
             event.preventDefault();
             iconDragging = false;
-            uploadIcon(event.dataTransfer?.files[0]);
+            if (!iconLocked) uploadIcon(event.dataTransfer?.files[0]);
           }}
         >
           {#if icon.previewUrl}
@@ -300,17 +298,19 @@
         <Button
           variant="outline"
           size="xs"
-          disabled={session.busy || iconBusy}
+          disabled={iconLocked}
           onclick={() => autoFetchIcon(true)}>{t("icon.fetch")}</Button
         >
         <Button
           variant="outline"
           size="xs"
-          disabled={session.busy || iconBusy}
+          disabled={iconLocked}
           onclick={() => fileInput.click()}>{t("icon.upload")}</Button
         >
         {#if icon.previewUrl}
-          <Button variant="ghost" size="xs" onclick={useInitials}>{t("icon.useInitials")}</Button>
+          <Button variant="ghost" size="xs" disabled={iconLocked} onclick={useInitials}
+            >{t("icon.useInitials")}</Button
+          >
         {/if}
       </div>
 
@@ -322,7 +322,7 @@
         <Input
           id="name-input"
           bind:value={name}
-          maxlength={40}
+          maxlength={80}
           placeholder={t("website.namePlaceholder")}
           autocomplete="off"
         />
@@ -336,27 +336,23 @@
         <Switch id="keep-alive-input" bind:checked={keepAlive} />
       </Field.Field>
 
-      <Card.Root size="sm">
-        <Card.Content class="flex-row flex-wrap justify-end gap-2">
-          <Button
-            variant={armed === "reset" ? "destructive" : "ghost"}
-            size="sm"
-            disabled={session.busy}
-            title={t("website.resetHint")}
-            onclick={() => confirm("reset")}
-            >{t(armed === "reset" ? "website.resetConfirm" : "website.reset")}</Button
-          >
-          {#if canDelete}
+      {#if canDelete}
+        <Card.Root size="sm">
+          <Card.Content class="flex-row flex-wrap justify-end gap-2">
             <Button
               variant="destructive"
               size="sm"
               disabled={session.busy}
-              onclick={() => confirm("delete")}
-              >{t(armed === "delete" ? "website.removeConfirm" : "website.remove")}</Button
+              onclick={remove}
+              onblur={() => removal.disarm()}
+              >{t(removal.active ? "website.removeConfirm" : "website.remove")}</Button
             >
-          {/if}
-        </Card.Content>
-      </Card.Root>
+            <span class="sr-only" role="status">
+              {removal.active ? t("common.confirmAgain", { action: t("website.removeConfirm") }) : ""}
+            </span>
+          </Card.Content>
+        </Card.Root>
+      {/if}
     </Field.Group>
   </Tabs.Content>
 
@@ -379,7 +375,14 @@
         <Field.Label for="custom-css-input">{t("css.label")}</Field.Label>
         {#if cssOpened}
           <!-- Shiki is the largest chunk, so it loads only when this tab opens. -->
-          {#await import("$lib/components/ui/code-editor/css-editor.svelte") then { default: CssEditor }}
+          {#await import("$lib/components/ui/code-editor/css-editor.svelte")}
+            <div
+              class="bg-muted/50 text-muted-foreground flex min-h-32 flex-1 animate-pulse items-center justify-center rounded-lg border text-xs"
+              role="status"
+            >
+              {t("css.loading")}
+            </div>
+          {:then { default: CssEditor }}
             <CssEditor
               id="custom-css-input"
               bind:value={css}
@@ -389,6 +392,17 @@
               placeholder={".ad-banner { display: none !important; }"}
               aria-describedby="custom-css-hint"
             />
+          {:catch}
+            <!-- Highlighting failed to load; the CSS can still be edited. -->
+            <textarea
+              id="custom-css-input"
+              bind:value={css}
+              disabled={session.busy}
+              class="bg-card focus-visible:border-ring focus-visible:ring-ring/50 min-h-32 flex-1 resize-none rounded-lg border px-3 py-2 font-mono text-xs leading-5 outline-none focus-visible:ring-3"
+              aria-describedby="custom-css-hint"
+              autocomplete="off"
+              spellcheck="false"
+              wrap="off"></textarea>
           {/await}
         {/if}
         <p id="custom-css-hint" class="text-muted-foreground text-xs">

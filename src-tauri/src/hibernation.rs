@@ -1,5 +1,5 @@
 use crate::{
-    config::{AppConfig, AppConfigEntry, Language, WindowBounds, ZoomStep},
+    config::{AppConfig, AppConfigEntry, Language, WindowBounds, ZoomStep, DEFAULT_ZOOM},
     AppBranding, ChromeRecovery,
 };
 #[cfg(any(windows, test))]
@@ -53,6 +53,8 @@ pub struct RailState {
     pub power: TabPowerSummary,
     pub accent_color: String,
     pub language: Language,
+    /// Zoom of the active app, in percent.
+    pub zoom_percent: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -195,9 +197,51 @@ pub struct AppState {
     pub loading_tabs: HashSet<String>,
     // app_id -> (can_go_back, can_go_forward) reported by WebView2
     pub nav_history: HashMap<String, (bool, bool)>,
+    // app_id -> recent crash recoveries, oldest first
+    pub tab_recoveries: HashMap<String, Vec<Instant>>,
+}
+
+pub const MAX_TAB_RECOVERIES: usize = 3;
+pub const TAB_RECOVERY_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Where a tab belongs once its webview exists. Creating one takes long enough for the user to switch away.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpawnedTab {
+    Active,
+    /// Must be powered down: a new webview starts visible, above the active tab.
+    Background,
+    /// Closed or replaced while it was being created, so nothing else will ever close it.
+    Retired,
 }
 
 impl AppState {
+    /// Call right after creating the webview `label` for `id`.
+    pub fn settle_spawned_tab(&mut self, id: &str, label: &str) -> SpawnedTab {
+        if self.live_labels.get(id).map(String::as_str) != Some(label) {
+            self.power_low.remove(label);
+            return SpawnedTab::Retired;
+        }
+        // A switch during creation may already have marked this label, when there was no webview to power down.
+        if !self.minimized && self.active_id == id {
+            self.power_low.remove(label);
+            SpawnedTab::Active
+        } else {
+            self.power_low.insert(label.to_owned());
+            SpawnedTab::Background
+        }
+    }
+
+    /// Records one crash recovery, or returns false when the page keeps crashing and should stay closed.
+    pub fn allow_tab_recovery(&mut self, id: &str, now: Instant) -> bool {
+        let recent = self.tab_recoveries.entry(id.to_owned()).or_default();
+        recent.retain(|at| now.saturating_duration_since(*at) < TAB_RECOVERY_WINDOW);
+        if recent.len() >= MAX_TAB_RECOVERIES {
+            return false;
+        }
+        recent.push(now);
+        true
+    }
+
     #[cfg(any(windows, test))]
     pub fn can_link_read_files(&self, generation: u64) -> bool {
         let Some(EditorView::App(Some(id))) = &self.editor_view else {
@@ -527,6 +571,15 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         power,
         accent_color: st.config.accent_color().to_owned(),
         language: st.config.language,
+        zoom_percent: (st
+            .config
+            .apps
+            .iter()
+            .find(|app| app.id == st.active_id)
+            .and_then(|app| app.zoom_factor)
+            .unwrap_or(DEFAULT_ZOOM)
+            * 100.0)
+            .round() as u32,
     }
 }
 
@@ -637,7 +690,66 @@ mod tests {
             keep_alive_ids,
             loading_tabs: HashSet::new(),
             nav_history: HashMap::new(),
+            tab_recoveries: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn a_tab_created_after_the_user_switched_away_goes_to_the_background() {
+        let mut st = make_test_state("loa-sim");
+        st.live_labels.insert("loa-sim".into(), "loa-sim-4".into());
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Active);
+
+        // The switch marks the label as powered down before its webview exists.
+        st.active_id = "loseii".into();
+        st.live_labels.insert("loseii".into(), "loseii-5".into());
+        st.power_low.insert("loa-sim-4".into());
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Background);
+        assert!(st.power_low.contains("loa-sim-4"));
+        assert_eq!(st.settle_spawned_tab("loseii", "loseii-5"), SpawnedTab::Active);
+
+        // Switching back before it settles shows it again.
+        st.active_id = "loa-sim".into();
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Active);
+        assert!(!st.power_low.contains("loa-sim-4"));
+
+        st.minimized = true;
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Background);
+    }
+
+    #[test]
+    fn a_tab_removed_or_replaced_during_creation_is_retired() {
+        let mut st = make_test_state("loa-sim");
+        st.power_low.insert("loa-sim-4".into());
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Retired);
+        assert!(st.power_low.is_empty());
+        st.live_labels.insert("loa-sim".into(), "loa-sim-5".into());
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-4"), SpawnedTab::Retired);
+        assert_eq!(st.settle_spawned_tab("loa-sim", "loa-sim-5"), SpawnedTab::Active);
+    }
+
+    #[test]
+    fn tab_recovery_is_capped_per_app_within_a_rolling_window() {
+        let mut st = make_test_state("loa-sim");
+        let start = Instant::now();
+        for second in 0..MAX_TAB_RECOVERIES as u64 {
+            assert!(st.allow_tab_recovery("loa-sim", start + Duration::from_secs(second)));
+        }
+        assert!(!st.allow_tab_recovery("loa-sim", start + Duration::from_secs(10)));
+        assert!(st.allow_tab_recovery("loseii", start + Duration::from_secs(10)));
+        // Only the oldest recovery has left the window.
+        assert!(st.allow_tab_recovery("loa-sim", start + TAB_RECOVERY_WINDOW));
+        assert!(!st.allow_tab_recovery("loa-sim", start + TAB_RECOVERY_WINDOW));
+    }
+
+    #[test]
+    fn rail_state_reports_the_active_app_zoom_in_percent() {
+        let mut st = make_test_state("neria");
+        assert_eq!(build_rail_state(&st).zoom_percent, 100);
+        st.config.apps[0].zoom_factor = Some(1.1);
+        assert_eq!(build_rail_state(&st).zoom_percent, 110);
+        st.active_id = "loa-sim".into();
+        assert_eq!(build_rail_state(&st).zoom_percent, 100);
     }
 
     fn queued_save(generation: u64) -> PendingAppSave {

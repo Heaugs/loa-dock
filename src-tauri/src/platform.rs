@@ -1066,9 +1066,9 @@ pub fn show_window_reliable(window: &Window) {
 }
 
 #[cfg(windows)]
-pub fn open_in_system_browser(url: &Url) {
+pub fn open_in_system_browser(url: &Url) -> Result<(), String> {
     if !is_safe_external_browser_url(url) {
-        return;
+        return Err("Only http:// and https:// links can open in the browser.".to_owned());
     }
 
     const SW_SHOW: i32 = 5;
@@ -1087,15 +1087,21 @@ pub fn open_in_system_browser(url: &Url) {
 
     let op = to_wide_null("open");
     let target = to_wide_null(url.as_str());
-    unsafe {
-        let _ = ShellExecuteW(
+    let code = unsafe {
+        ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
             target.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOW,
-        );
+        )
+    };
+    // ShellExecuteW reports success with any value above 32.
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("Windows could not open the link (code {code})."))
     }
 }
 
@@ -1472,6 +1478,27 @@ pub fn focus_visible_webview(
 mod webview_preview_tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_hung_renderer_is_not_reported_as_exited() {
+        for (kind, browser, render) in [
+            (COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, true, false),
+            (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, false, true),
+            (COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, false, false),
+        ] {
+            let (name, is_browser, is_render) = describe_process_failed_kind(kind);
+            assert_eq!((is_browser, is_render), (browser, render), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsafe_links_are_refused_before_reaching_the_shell() {
+        for raw in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-settings:about"] {
+            assert!(open_in_system_browser(&Url::parse(raw).unwrap()).is_err(), "{raw}");
+        }
+    }
+
     #[test]
     fn preview_length_respects_stream_size_and_allocation() {
         let limit = MAX_PREVIEW_BYTES as u64;
@@ -1765,6 +1792,8 @@ pub struct ProcessFailedReport {
     pub exit_code: Option<i32>,
     pub is_browser_process: bool,
     pub is_render_process: bool,
+    /// The renderer is hung but alive. It may recover, and closing it would lose unsaved input.
+    pub is_unresponsive: bool,
 }
 
 #[cfg(windows)]
@@ -1777,7 +1806,7 @@ fn describe_process_failed_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> (&'st
             ("RenderProcessExited", false, true)
         }
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
-            ("RenderProcessUnresponsive", false, true)
+            ("RenderProcessUnresponsive", false, false)
         }
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
             ("FrameRenderProcessExited", false, false)
@@ -1837,6 +1866,8 @@ where
                     exit_code,
                     is_browser_process,
                     is_render_process,
+                    is_unresponsive: kind
+                        == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
                 };
                 let handle = app_handle.clone();
                 let id = target_id.clone();

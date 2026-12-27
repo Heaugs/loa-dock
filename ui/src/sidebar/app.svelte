@@ -14,6 +14,7 @@
   import PlusIcon from "@lucide/svelte/icons/plus";
   import RotateIcon from "@lucide/svelte/icons/rotate-cw";
   import SettingsIcon from "@lucide/svelte/icons/settings";
+  import { Announcer } from "$lib/announcer.svelte";
   import AppIcon from "$lib/app-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
@@ -29,19 +30,16 @@
   let activeId = $state<string | null>(null);
   let canGoBack = $state(false);
   let canGoForward = $state(false);
-  let announcement = $state("");
   let draggedId = $state<string | null>(null);
   let drop = $state<{ id: string; after: boolean } | null>(null);
-  let list: HTMLUListElement;
+  let list = $state<HTMLUListElement | null>(null);
   let menu: AppMenu;
 
   const activeIndex = $derived(tabs.findIndex((tab) => tab.id === activeId));
   const activeLoading = $derived(Boolean(tabs[activeIndex]?.loading));
 
-  function announce(message: string) {
-    announcement = "";
-    requestAnimationFrame(() => (announcement = message));
-  }
+  const announcer = new Announcer();
+  const announce = (message: string) => announcer.say(message);
 
   function describe(tab: Tab, index: number) {
     const details = [
@@ -73,9 +71,18 @@
     if (focusedId && document.activeElement === document.body) focusApp(focusedId);
   }
 
-  function focusApp(id: string) {
-    list.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`)?.focus();
+  function appButton(id: string) {
+    return list?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
   }
+
+  function focusApp(id: string) {
+    appButton(id)?.focus();
+  }
+
+  $effect(() => {
+    const id = activeId;
+    if (id) tick().then(() => appButton(id)?.scrollIntoView({ block: "nearest" }));
+  });
 
   function selectApp(id: string) {
     activeId = id;
@@ -114,6 +121,8 @@
       event.preventDefault();
       invoke("move_app", { id, direction: event.key === "ArrowUp" ? -1 : 1 });
     } else {
+      // Leaves combinations such as Alt+Home to the app shortcuts.
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const next = {
         ArrowDown: (index + 1) % tabs.length,
         ArrowUp: (index - 1 + tabs.length) % tabs.length,
@@ -316,7 +325,11 @@
     </Button>
   </div>
 
-  <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
+  <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcer.message}</div>
 </nav>
 
-<AppMenu bind:this={menu} onclose={focusApp} />
+<AppMenu
+  bind:this={menu}
+  onclose={focusApp}
+  onerror={(error) => announce(fromRust(error))}
+/>

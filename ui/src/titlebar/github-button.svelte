@@ -32,6 +32,9 @@
     </svg>
   {/if}
   <span class="tabular-nums">v{update.version}</span>
+  {#if update.label}
+    <span class="animate-pop-in font-sans" aria-hidden="true">{update.label}</span>
+  {/if}
   {#if update.pending}
     <span class="bg-success animate-pop-in size-1.5 rounded-full"></span>
   {/if}

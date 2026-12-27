@@ -5,6 +5,7 @@ import Group from "./context-menu-group.svelte";
 import Item from "./context-menu-item.svelte";
 import Portal from "./context-menu-portal.svelte";
 import Separator from "./context-menu-separator.svelte";
+import Shortcut from "./context-menu-shortcut.svelte";
 import Trigger from "./context-menu-trigger.svelte";
 import Root from "./context-menu.svelte";
 
@@ -17,6 +18,7 @@ export {
 	Trigger,
 	Content,
 	Separator,
+	Shortcut,
 	CheckboxItem,
 	//
 	Root as ContextMenu,
@@ -27,5 +29,6 @@ export {
 	Content as ContextMenuContent,
 	Trigger as ContextMenuTrigger,
 	Separator as ContextMenuSeparator,
+	Shortcut as ContextMenuShortcut,
 	CheckboxItem as ContextMenuCheckboxItem,
 };

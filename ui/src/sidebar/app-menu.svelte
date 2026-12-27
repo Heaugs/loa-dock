@@ -31,11 +31,16 @@
   const RAIL_WIDTH = 64;
   const MENU_RADIUS = 8;
 
-  let { onclose }: { onclose: (id: string) => void } = $props();
+  let {
+    onclose,
+    onerror,
+  }: { onclose: (id: string) => void; onerror: (error: unknown) => void } = $props();
 
   let appId = $state("");
   let menu = $state.raw<AppMenu | null>(null);
   let open = $state(false);
+  /** True from `show` until the menu is placed, while `open` alone does not cover it. */
+  let opening = false;
   let trigger = $state<HTMLElement | null>(null);
   let content = $state<HTMLElement | null>(null);
   /** Identifies the latest `show` or `hide`, so an older `show` stops at its next step. */
@@ -46,11 +51,14 @@
   export async function show(id: string, clientX: number, clientY: number) {
     const current = ++request;
     open = false;
-    const next = await invoke<AppMenu | null>("open_app_menu", { id });
-    if (current !== request || !next) return;
+    opening = true;
+    const next = await invoke<AppMenu | null>("open_app_menu", { id }).catch(() => null);
+    if (current !== request) return;
+    if (!next) return hide();
     // The menu is positioned against the viewport, so wait until the wider one is in place.
     for (let frame = 0; window.innerWidth <= RAIL_WIDTH && frame < 60; frame++) await nextFrame();
     if (current !== request) return;
+    if (window.innerWidth <= RAIL_WIDTH) return hide();
     appId = id;
     menu = next;
     await tick();
@@ -69,6 +77,7 @@
       const { x, y, width, height } = rect;
       const area = { x, y, width, height, radius: MENU_RADIUS };
       if (JSON.stringify(area) === last) {
+        opening = false;
         await invoke("reveal_app_menu", { area });
         return;
       }
@@ -79,18 +88,19 @@
 
   function hide() {
     request++;
+    opening = false;
     open = false;
     invoke("close_app_menu");
   }
 
   function run(action: Action) {
-    invoke("run_app_menu_action", { id: appId, action });
+    invoke("run_app_menu_action", { id: appId, action }).catch(onerror);
   }
 </script>
 
 <!-- A window resize puts the sidebar back to the rail width. -->
 <svelte:window
-  onblur={() => open && hide()}
+  onblur={() => (open || opening) && hide()}
   onresize={() => open && window.innerWidth <= RAIL_WIDTH && hide()}
 />
 
@@ -98,7 +108,7 @@
   <ContextMenu.Trigger bind:ref={trigger} class="hidden" />
   <ContextMenu.Content
     bind:ref={content}
-    class="w-48"
+    class="w-52"
     collisionPadding={4}
     preventScroll={false}
     aria-label={t("menu.label")}
@@ -110,8 +120,12 @@
     {#if menu}
       <ContextMenu.Group>
         <ContextMenu.GroupHeading>{t("menu.page")}</ContextMenu.GroupHeading>
-        <ContextMenu.Item onSelect={() => run("reload")}>{t("menu.reload")}</ContextMenu.Item>
-        <ContextMenu.Item onSelect={() => run("reset-home")}>{t("menu.home")}</ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("reload")}>
+          {t("menu.reload")}<ContextMenu.Shortcut>Ctrl+R</ContextMenu.Shortcut>
+        </ContextMenu.Item>
+        <ContextMenu.Item onSelect={() => run("reset-home")}>
+          {t("menu.home")}<ContextMenu.Shortcut>Alt+Home</ContextMenu.Shortcut>
+        </ContextMenu.Item>
         <ContextMenu.Item onSelect={() => run("copy-url")}>{t("menu.copyUrl")}</ContextMenu.Item>
         <ContextMenu.Item onSelect={() => run("open-browser")}>{t("menu.openBrowser")}</ContextMenu.Item>
       </ContextMenu.Group>
@@ -133,10 +147,10 @@
       <ContextMenu.Group>
         <ContextMenu.GroupHeading>{t("menu.website")}</ContextMenu.GroupHeading>
         <ContextMenu.Item disabled={!menu.canMoveUp} onSelect={() => run("move-up")}>
-          {t("menu.moveUp")}
+          {t("menu.moveUp")}<ContextMenu.Shortcut>Alt+↑</ContextMenu.Shortcut>
         </ContextMenu.Item>
         <ContextMenu.Item disabled={!menu.canMoveDown} onSelect={() => run("move-down")}>
-          {t("menu.moveDown")}
+          {t("menu.moveDown")}<ContextMenu.Shortcut>Alt+↓</ContextMenu.Shortcut>
         </ContextMenu.Item>
         <ContextMenu.Item onSelect={() => run("edit-app")}>{t("menu.edit")}</ContextMenu.Item>
       </ContextMenu.Group>

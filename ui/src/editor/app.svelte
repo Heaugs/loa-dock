@@ -29,6 +29,16 @@
   let backdropUrl = $state<string | null>(null);
   let backdropReady = $state(false);
 
+  $effect(() => {
+    document.title = t(
+      !view || view.context.settings
+        ? "settings.title"
+        : view.context.app
+          ? "website.editTitle"
+          : "website.addTitle",
+    );
+  });
+
   let contextRequest = 0;
   let overlayGeneration = 0;
   let clearedGeneration = 0;
@@ -129,7 +139,10 @@
     if (current()) open = true;
   }
 
-  /** Pass the generation after a save; Rust finishes the pending save once the WebView is gone. */
+  /**
+   * Pass the generation after a save, while the session is still busy; Rust finishes a pending website save
+   * once the WebView is gone.
+   */
   function close(savedEditorGeneration: number | null = null) {
     if (!session.beginClose(savedEditorGeneration)) return;
     ++contextRequest;
@@ -205,7 +218,12 @@
     >
       {#key view}
         {#if view.context.settings}
-          <SettingsForm state={view.settings} {session} {close} />
+          <SettingsForm
+            state={view.settings}
+            editorGeneration={view.context.editorGeneration}
+            {session}
+            {close}
+          />
         {:else}
           <WebsiteForm context={view.context} {session} {close} />
         {/if}

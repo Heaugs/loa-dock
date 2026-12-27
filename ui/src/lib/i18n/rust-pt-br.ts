@@ -18,9 +18,17 @@ export const rustPtBR: Record<string, string> = {
   "Keep-alive disabled for {name}": "Sempre ativo desligado para {name}",
   "Copied URL for {}": "URL de {} copiada",
   "Opened {} in browser": "{} aberto no navegador",
+  "Could not open {} in browser: {error}": "Não foi possível abrir {} no navegador: {error}",
+  "Only http:// and https:// links can open in the browser.":
+    "Só links http:// e https:// podem ser abertos no navegador.",
+  "Only https:// links can open in the browser.": "Só links https:// podem ser abertos no navegador.",
+  "Windows could not open the link (code {code}).": "O Windows não conseguiu abrir o link (código {code}).",
+  "Could not run xdg-open: {error}": "Não foi possível executar o xdg-open: {error}",
   "Put {} to sleep": "{} está hibernando",
   "Recovered {} after WebView crash (log saved)":
     "{} recuperado após uma falha do WebView (registro salvo)",
+  "{} keeps crashing and was closed. Reload it to try again.":
+    "{} continua falhando e foi fechado. Recarregue para tentar de novo.",
 
   // Settings
   Unauthorized: "Não autorizado",
@@ -114,7 +122,7 @@ export const rustPtBR: Record<string, string> = {
   // LOA Logs
   "Open https://neria.lol for editing before linking a file.":
     "Abra https://neria.lol para edição antes de vincular um arquivo.",
-  "Failed to link LOA Logs database.": "Falha ao vincular o banco de dados do LOA Logs.",
+  "Failed to link LOA Logs database.": "Falha ao vincular os logs do LOA Logs.",
   "Maximum of 8 persistent read-only files reached.":
     "O limite de 8 arquivos somente leitura foi atingido.",
   "Persistent file linking is only supported on Windows.": "Vincular arquivos só funciona no Windows.",
@@ -154,6 +162,9 @@ export const rustPtBR: Record<string, string> = {
     "Não foi possível acessar NeriaData\\encounters.db: {err}",
   "Could not create NeriaData\\encounters.db link: {err}":
     "Não foi possível criar o link NeriaData\\encounters.db: {err}",
+  "Could not back up NeriaData\\encounters.db: {err}":
+    "Não foi possível fazer backup de NeriaData\\encounters.db: {err}",
+  "the file changed during the backup": "o arquivo mudou durante o backup",
   "Could not replace stale NeriaData\\encounters.db: {err}":
     "Não foi possível substituir o NeriaData\\encounters.db antigo: {err}",
 

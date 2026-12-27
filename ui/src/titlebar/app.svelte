@@ -10,6 +10,7 @@
   import MinusIcon from "@lucide/svelte/icons/minus";
   import PinIcon from "@lucide/svelte/icons/pin";
   import XIcon from "@lucide/svelte/icons/x";
+  import { Announcer } from "$lib/announcer.svelte";
   import AppIcon from "$lib/app-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
@@ -26,15 +27,16 @@
   let focused = $state(true);
   let maximized = $state(false);
   let pinned = $state(false);
-  let feedback = $state("");
+  const announcer = new Announcer();
   let copyStatus = $state<"titlebar.copyUrl" | "common.copied" | "common.copyFailed">("titlebar.copyUrl");
   let warnings = $state.raw<string[]>([]);
-  const update = new UpdateController((message) => (feedback = message));
+  const update = new UpdateController((message) => announcer.say(message));
   let copyTimer: ReturnType<typeof setTimeout>;
   let warningTimer: ReturnType<typeof setTimeout>;
 
   const tab = $derived(rail?.tabs.find((tab) => tab.id === rail?.activeId));
   const tabId = $derived(tab?.id);
+  const zoom = $derived(rail?.zoomPercent ?? 100);
   const warning = $derived(
     warnings.length
       ? t("titlebar.settingsSaved", { warning: warnings.map(fromRust).join(" ") })
@@ -70,7 +72,7 @@
   function showWarnings(messages: string[]) {
     clearTimeout(warningTimer);
     warnings = messages;
-    feedback = warning;
+    announcer.say(warning);
     warningTimer = setTimeout(() => (warnings = []), 9000);
   }
 
@@ -78,7 +80,7 @@
     const id = tabId;
     const copied = await invoke<boolean>("copy_active_app_url").catch(() => false);
     const status = copied ? "common.copied" : "common.copyFailed";
-    feedback = t(status);
+    announcer.say(t(status));
     if (id !== tabId) return;
     clearTimeout(copyTimer);
     copyStatus = status;
@@ -150,19 +152,34 @@
       <Button
         variant="outline"
         size="xs"
-        class="max-sm:bg-rail pointer-events-none h-5.5 opacity-0 max-sm:absolute max-sm:right-0 group-focus-within/title:pointer-events-auto group-focus-within/title:opacity-100 group-hover/title:pointer-events-auto group-hover/title:opacity-100"
+        class={cn(
+          "max-sm:bg-rail h-5.5 max-sm:absolute max-sm:right-0",
+          copyStatus === "titlebar.copyUrl"
+            ? "pointer-events-none opacity-0 group-focus-within/title:pointer-events-auto group-focus-within/title:opacity-100 group-hover/title:pointer-events-auto group-hover/title:opacity-100"
+            : "pointer-events-auto opacity-100",
+        )}
         aria-label={t("titlebar.copyUrlLabel")}
         onclick={copyUrl}>{t(copyStatus)}</Button
       >
     {/if}
   </div>
 
+  {#if tab && zoom !== 100}
+    <Button
+      variant="ghost"
+      size="xs"
+      class="text-muted-foreground h-5.5 shrink-0 px-1.5 tabular-nums"
+      title={t("titlebar.resetZoom", { zoom })}
+      aria-label={t("titlebar.resetZoom", { zoom })}
+      onclick={() => invoke("reset_active_zoom").catch(() => {})}>{zoom}%</Button
+    >
+  {/if}
   {#if warning}
     <span class="text-warning mx-3 max-w-[55%] truncate" title={warning}>{warning}</span>
   {:else if update.version}
     <GitHubButton {update} />
   {/if}
-  <span class="sr-only" role="status">{feedback}</span>
+  <span class="sr-only" role="status">{announcer.message}</span>
 
   <Separator orientation="vertical" class="my-2" />
   <div

@@ -2,6 +2,7 @@
 export const en = {
   "common.cancel": "Cancel",
   "common.close": "Close",
+  "common.confirmAgain": "Press again to confirm: {action}",
   "common.copied": "Copied",
   "common.copy": "Copy",
   "common.copyFailed": "Copy failed",
@@ -47,6 +48,7 @@ export const en = {
   "titlebar.copyUrlLabel": "Copy active app URL",
   "titlebar.settingsSaved": "Settings saved. {warning}",
   "titlebar.controls": "Window controls",
+  "titlebar.resetZoom": "Zoom {zoom}% — Click to reset to 100% (Ctrl+0)",
   "titlebar.pin": "Pin on top (Ctrl+Shift+P)",
   "titlebar.unpin": "Unpin from top (Ctrl+Shift+P)",
   "titlebar.alwaysOnTop": "Always on top",
@@ -69,6 +71,10 @@ export const en = {
   "update.restarting": "Restarting to v{version}...",
   "update.ready": "Update ready",
   "update.failed": "Update failed: {error}",
+  "update.labelChecking": "Checking...",
+  "update.labelCurrent": "Up to date",
+  "update.labelError": "Failed",
+  "update.labelUpdating": "Updating...",
 
   "settings.title": "Settings",
   "settings.description": "Sleep timers, Windows behavior and appearance",
@@ -95,6 +101,11 @@ export const en = {
   "settings.startAtLogin": "Start at login",
   "settings.hotkey": "Global hotkey",
   "settings.hotkeyWindowsOnly": "Only available on Windows.",
+  "settings.websites": "Websites",
+  "settings.reset": "Reset default list",
+  "settings.resetHint":
+    "Replaces every website in the sidebar with the default list. Websites you added are removed, and this cannot be undone.",
+  "settings.resetConfirm": "Confirm reset",
   "settings.hotkeyToggle": "Show or hide LOA Dock from anywhere",
   "settings.shortcut": "Shortcut",
   "settings.shortcutHint": "Click the field, then press the keys you want.",
@@ -138,9 +149,6 @@ export const en = {
   "website.namePlaceholder": "Auto-filled from URL",
   "website.keepAlive": "Keep alive in background",
   "website.keepAliveHint": "Stays loaded instead of going to sleep. Uses more memory.",
-  "website.reset": "Reset all to defaults",
-  "website.resetHint": "Replace every website in the sidebar with the default list",
-  "website.resetConfirm": "Confirm reset",
   "website.remove": "Remove website",
   "website.removeConfirm": "Confirm remove",
 
@@ -163,8 +171,9 @@ export const en = {
   "icon.tooLarge": "Image is too large (maximum 2 MB).",
 
   "css.label": "Custom CSS for this website",
+  "css.loading": "Loading editor...",
   "css.hint":
-    "Applied every time this website opens. Use !important if a style does not take effect; @import is not supported. Only paste CSS you trust.",
+    "Applied every time this website opens. Tab indents and Shift+Tab leaves the editor. Use !important if a style does not take effect; @import is not supported. Only paste CSS you trust.",
   "css.copy": "Copy CSS",
   "css.size": "{kb} KB / {max} KB",
   "css.bytes": "{bytes} bytes",

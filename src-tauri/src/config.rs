@@ -1,10 +1,14 @@
+use crate::logging::log_warn;
 use serde::{Deserialize, Deserializer, Serialize};
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::Url;
 
@@ -269,7 +273,7 @@ mod win_hardlink {
             fs::{MetadataExt, OpenOptionsExt},
             io::AsRawHandle,
         },
-        path::Path,
+        path::{Path, PathBuf},
     };
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -344,6 +348,42 @@ mod win_hardlink {
         })
     }
 
+    /// Keeps the data of a database that is about to be replaced. The backup is a second link to the same
+    /// file, so it takes no copy and stays valid when `dst` is renamed over.
+    fn back_up(neria_dir: &Path, dst: &Path) -> Result<PathBuf, String> {
+        let failed =
+            |err: io::Error| format!("Could not back up NeriaData\\encounters.db: {err}");
+        let id = file_identity(dst).map_err(failed)?;
+        let stamp = super::unix_timestamp();
+        let mut attempt = 0;
+        loop {
+            let backup = neria_dir.join(if attempt == 0 {
+                format!("encounters.db.bak-{stamp}")
+            } else {
+                format!("encounters.db.bak-{stamp}-{attempt}")
+            });
+            match fs::hard_link(dst, &backup) {
+                Ok(()) => {
+                    // Also rejects a link that was swapped in after the caller checked `dst`.
+                    return match file_identity(&backup) {
+                        Ok(linked) if linked == id => Ok(backup),
+                        result => {
+                            let _ = fs::remove_file(&backup);
+                            Err(failed(result.err().unwrap_or_else(|| {
+                                io::Error::other("the file changed during the backup")
+                            })))
+                        }
+                    };
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
+                    attempt += 1;
+                }
+                Err(err) => return Err(failed(err)),
+            }
+        }
+    }
+
+    /// Points `dst` at `src`, keeping the replaced file as `encounters.db.bak-<unix_ts>`.
     pub(super) fn replace_hardlink(src: &Path, neria_dir: &Path, dst: &Path) -> Result<(), String> {
         replace_hardlink_with(src, neria_dir, dst, |a, b| fs::rename(a, b))
     }
@@ -360,8 +400,19 @@ mod win_hardlink {
         let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = neria_dir.join(format!("encounters.db.tmp-{}-{seq}", std::process::id()));
         create_hardlink(src, &tmp)?;
+        let backup = match back_up(neria_dir, dst) {
+            Ok(backup) => backup,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         if let Err(err) = rename_fn(&tmp, dst) {
             let _ = fs::remove_file(&tmp);
+            // The backup is redundant only while `dst` still holds the same file.
+            if matches!((file_identity(dst), file_identity(&backup)), (Ok(a), Ok(b)) if a == b) {
+                let _ = fs::remove_file(&backup);
+            }
             return Err(format!(
                 "Could not replace stale NeriaData\\encounters.db: {err}"
             ));
@@ -857,17 +908,32 @@ pub fn is_valid_icon_ref(icon: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Host of a bare `host[:port][/path]` address. Requiring a dot or `localhost` keeps `javascript:1` and
+/// other schemes out: those are parsed as they are and then rejected.
+fn bare_host(address: &str) -> Option<&str> {
+    let authority = address.split(['/', '?', '#']).next()?;
+    let (host, port) = authority.split_once(':').unwrap_or((authority, "0"));
+    let valid_host = (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    (valid_host && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(host)
+}
+
 pub fn normalize_user_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Website URL is required.".to_string());
     }
-    let with_scheme =
-        if trimmed.contains("://") || (trimmed.contains(':') && !trimmed.contains('/')) {
-            trimmed.to_string()
-        } else {
-            format!("https://{trimmed}")
-        };
+    let with_scheme = if let Some(host) = bare_host(trimmed) {
+        // Local development servers rarely have a certificate.
+        let local = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+        format!("{}://{trimmed}", if local { "http" } else { "https" })
+    } else if trimmed.contains("://") || (trimmed.contains(':') && !trimmed.contains('/')) {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
 
     let url = Url::parse(&with_scheme).map_err(|_| "Enter a valid website URL.".to_string())?;
     if url.scheme() != "http" && url.scheme() != "https" {
@@ -923,6 +989,12 @@ pub fn slugify_unique_id(name: &str, url: &Url, existing: &[AppConfigEntry]) -> 
     format!("{base}-custom")
 }
 
+pub const MAX_APP_NAME_CHARS: usize = 80;
+
+pub fn is_app_name_too_long(name: &str) -> bool {
+    name.chars().count() > MAX_APP_NAME_CHARS
+}
+
 pub fn reorder_apps_in_place(apps: &mut Vec<AppConfigEntry>, ordered_ids: &[String]) -> bool {
     if apps.len() != ordered_ids.len() {
         return false;
@@ -965,7 +1037,7 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
     for entry in parsed.apps {
         let id = entry.id.trim().to_string();
         let name = entry.name.trim().to_string();
-        if !is_valid_app_id(&id) || name.is_empty() || name.len() > 80 {
+        if !is_valid_app_id(&id) || name.is_empty() || is_app_name_too_long(&name) {
             continue;
         }
         let Ok(url) = entry.url.trim().parse::<Url>() else {
@@ -1017,38 +1089,136 @@ pub fn parse_config_str(raw: &str) -> Option<AppConfig> {
     })
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Replaces `path` in one step. `durable` also waits for the disk, so a power cut cannot leave the
+/// renamed file empty.
+fn atomic_write(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(value)?;
-    let tmp_path: PathBuf = path.with_extension("json.tmp");
-    fs::write(&tmp_path, json)?;
-    let result = fs::rename(&tmp_path, path);
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_path);
+    let write = || {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(&tmp_path, path)
+    };
+    let result = write();
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
     result
 }
 
-pub fn load_saved_config(dir: &Path) -> Option<AppConfig> {
-    parse_config_str(&fs::read_to_string(dir.join(CONFIG_FILE_NAME)).ok()?)
+fn atomic_write_json<T: Serialize>(path: &Path, value: &T, durable: bool) -> io::Result<()> {
+    atomic_write(path, serde_json::to_string_pretty(value)?.as_bytes(), durable)
 }
 
+#[derive(Debug)]
+enum ConfigError {
+    /// The file could not be read; its contents may be fine.
+    Read(io::Error),
+    /// The file was read, but it is not a usable config.
+    Invalid(String),
+}
+
+impl ConfigError {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Read(error) if error.kind() == io::ErrorKind::NotFound)
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => write!(f, "Could not read {CONFIG_FILE_NAME}: {error}"),
+            Self::Invalid(reason) => write!(f, "{CONFIG_FILE_NAME} is not valid: {reason}"),
+        }
+    }
+}
+
+fn read_config(path: &Path) -> Result<AppConfig, ConfigError> {
+    let bytes = fs::read(path).map_err(ConfigError::Read)?;
+    let raw = std::str::from_utf8(&bytes).map_err(|error| ConfigError::Invalid(error.to_string()))?;
+    parse_config_str(raw).ok_or_else(|| {
+        ConfigError::Invalid(match serde_json::from_str::<AppConfig>(raw) {
+            Err(error) => error.to_string(),
+            Ok(_) => "it has no valid websites".to_owned(),
+        })
+    })
+}
+
+/// Config file that was not loaded and has no backup yet. It may become readable again later, so
+/// `save_config` cannot tell from the file alone that overwriting it would lose the user's data.
+static UNPRESERVED_CONFIG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Copies an unusable config to `config.json.bad`, or to `config.json.bad-<unix_ts>` when that name
+/// already holds a different file.
+fn preserve_config(path: &Path) -> io::Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let mut backup = path.with_extension("json.bad");
+    match fs::read(&backup) {
+        Ok(existing) if existing == bytes => return Ok(backup),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => backup = path.with_extension(format!("json.bad-{}", unix_timestamp())),
+    }
+    atomic_write(&backup, &bytes, true)?;
+    Ok(backup)
+}
+
+pub fn load_saved_config(dir: &Path) -> Option<AppConfig> {
+    read_config(&dir.join(CONFIG_FILE_NAME)).ok()
+}
+
+/// Falls back to the defaults, leaving an unusable file in place and backed up.
 pub fn load_or_init_config(dir: &Path) -> AppConfig {
     let path = dir.join(CONFIG_FILE_NAME);
-    if path.exists() {
-        // Keep broken user file untouched so edits aren't lost; run with safe defaults.
-        return load_saved_config(dir).unwrap_or_else(default_config);
-    }
-
+    let error = match read_config(&path) {
+        Ok(config) => return config,
+        Err(error) => error,
+    };
     let defaults = default_config();
-    let _ = atomic_write_json(&path, &defaults);
+    if error.is_missing() {
+        let _ = atomic_write_json(&path, &defaults, true);
+        return defaults;
+    }
+    log_warn(format!("{error}. Using the default settings."));
+    match preserve_config(&path) {
+        Ok(backup) => log_warn(format!("Kept the previous config as {}", backup.display())),
+        Err(error) => {
+            log_warn(format!("Could not back up {CONFIG_FILE_NAME}: {error}"));
+            *UNPRESERVED_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        }
+    }
     defaults
 }
 
+/// Fails instead of overwriting a config that could be neither loaded nor backed up.
 pub fn save_config(dir: &Path, cfg: &AppConfig) -> io::Result<()> {
-    atomic_write_json(&dir.join(CONFIG_FILE_NAME), cfg)
+    let path = dir.join(CONFIG_FILE_NAME);
+    let mut unpreserved = UNPRESERVED_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = unpreserved.as_deref() == Some(path.as_path());
+    match read_config(&path) {
+        Ok(_) if !pending => {}
+        Err(error) if error.is_missing() => {}
+        _ => {
+            preserve_config(&path)?;
+        }
+    }
+    if pending {
+        *unpreserved = None;
+    }
+    atomic_write_json(&path, cfg, true)
 }
 
 pub fn load_session_state(dir: &Path) -> SessionState {
@@ -1064,7 +1234,7 @@ pub fn load_session_state(dir: &Path) -> SessionState {
 }
 
 pub fn save_session_state(dir: &Path, state: &SessionState) {
-    let _ = atomic_write_json(&dir.join(STATE_FILE_NAME), state);
+    let _ = atomic_write_json(&dir.join(STATE_FILE_NAME), state, false);
 }
 
 #[cfg(test)]
@@ -1466,6 +1636,33 @@ mod tests {
         );
         assert_eq!(fs::read(&src_db).unwrap(), b"encounter-v1");
         assert_eq!(fs::read(&dst_db).unwrap(), b"encounter-v1");
+        let backups = || {
+            let mut found: Vec<_> = fs::read_dir(&neria_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path != &dst_db)
+                .collect();
+            found.sort();
+            found
+        };
+        // The replaced file survives, and nothing was backed up while the link was fresh or reused.
+        let first = backups();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let name = first[0].file_name().unwrap().to_str().unwrap();
+        let stamp = name.strip_prefix("encounters.db.bak-").unwrap();
+        assert!(stamp.parse::<u64>().unwrap() > 0, "{name}");
+        assert_eq!(fs::read(&first[0]).unwrap(), b"stale-copy");
+
+        // A second replacement, even within the same second, keeps both backups.
+        fs::remove_file(&dst_db).unwrap();
+        fs::write(&dst_db, b"second-copy").unwrap();
+        ensure_loa_logs_hardlink(
+            Some(local_app_data.as_os_str()),
+            Some(user_profile.as_os_str()),
+        )
+        .expect("second stale file should be replaced");
+        let contents: Vec<_> = backups().iter().map(|path| fs::read(path).unwrap()).collect();
+        assert_eq!(contents, [b"stale-copy".to_vec(), b"second-copy".to_vec()]);
 
         // 4. Reject symlink/reparse point target file (if OS allows symlink creation, or junction).
         fs::remove_file(&dst_db).unwrap();
@@ -2030,14 +2227,129 @@ mod tests {
             normalize_user_url("youtube.com/watch?v=1").unwrap().as_str(),
             "https://youtube.com/watch?v=1"
         );
-        assert!(normalize_user_url("javascript:alert(1)").is_err());
-        assert!(normalize_user_url("file:///C:/Windows/win.ini").is_err());
+        for (raw, expected) in [
+            ("localhost:3000", "http://localhost:3000/"),
+            ("LOCALHOST:3000/app?q=1", "http://localhost:3000/app?q=1"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080/"),
+            ("example.com:8080", "https://example.com:8080/"),
+            ("example.com:8080/a:b", "https://example.com:8080/a:b"),
+            (" http://example.com:8080 ", "http://example.com:8080/"),
+            ("https://localhost:3000", "https://localhost:3000/"),
+        ] {
+            assert_eq!(normalize_user_url(raw).unwrap().as_str(), expected, "{raw}");
+        }
+        for rejected in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)//",
+            "javascript:1",
+            "javascript://example.com/%0aalert(1)",
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>alert(1)</script>",
+            "data:text/html;base64,PHA+",
+            "about:blank",
+            "blob:https://example.com/id",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/",
+            "example.com:",
+            "example.com:99999",
+            "example.com:80a",
+            ":3000",
+            "intranet:3000",
+        ] {
+            assert!(normalize_user_url(rejected).is_err(), "{rejected}");
+        }
 
         let existing = default_config().apps;
         let url = normalize_user_url("https://neria.lol/custom").unwrap();
         let slug = slugify_unique_id("Neria", &url, &existing);
         assert_ne!(slug, "neria");
         assert!(slug.starts_with("neria-"));
+    }
+
+    #[test]
+    fn app_name_limit_counts_characters_and_survives_a_reload() {
+        let name = "ã".repeat(MAX_APP_NAME_CHARS);
+        assert!(!is_app_name_too_long(&name));
+        assert!(is_app_name_too_long(&format!("{name}a")));
+        let mut cfg = default_config();
+        cfg.apps[0].name = name;
+        assert_eq!(parse_config_str(&serde_json::to_string(&cfg).unwrap()), Some(cfg));
+    }
+
+    fn config_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "loa-dock-config-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unusable_config_is_backed_up_before_a_save_replaces_it() {
+        let dir = config_test_dir("bad");
+        let path = dir.join(CONFIG_FILE_NAME);
+        let bad = dir.join("config.json.bad");
+        fs::write(&path, b"{ \"apps\": [ broken").unwrap();
+
+        assert_eq!(load_or_init_config(&dir), default_config());
+        assert_eq!(fs::read(&path).unwrap(), b"{ \"apps\": [ broken", "left for the user to fix");
+        assert_eq!(fs::read(&bad).unwrap(), b"{ \"apps\": [ broken");
+
+        // Loading the same file again adds no copies.
+        load_or_init_config(&dir);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let cfg = default_config();
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(load_saved_config(&dir), Some(cfg.clone()));
+        assert_eq!(fs::read(&bad).unwrap(), b"{ \"apps\": [ broken");
+
+        // A file broken while the app runs is kept too, without replacing the first backup.
+        fs::write(&path, b"\xff\xfe").unwrap();
+        save_config(&dir, &cfg).unwrap();
+        assert_eq!(fs::read(&bad).unwrap(), b"{ \"apps\": [ broken");
+        let contents: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(contents.len(), 3);
+        assert!(contents.contains(&b"\xff\xfe".to_vec()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_errors_tell_read_failures_from_invalid_contents() {
+        let dir = config_test_dir("errors");
+        let path = dir.join(CONFIG_FILE_NAME);
+        assert!(read_config(&path).unwrap_err().is_missing());
+        for invalid in [&b"nope"[..], b"\xff", br#"{"apps":[]}"#] {
+            fs::write(&path, invalid).unwrap();
+            let error = read_config(&path).unwrap_err();
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            assert!(!error.is_missing());
+        }
+        fs::remove_file(&path).unwrap();
+
+        // A folder in its place cannot be read or backed up, so saving must fail and leave it alone.
+        fs::create_dir(&path).unwrap();
+        let error = read_config(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Read(_)) && !error.is_missing(), "{error}");
+        assert_eq!(load_or_init_config(&dir), default_config());
+        assert!(save_config(&dir, &default_config()).is_err());
+        assert!(path.is_dir());
+
+        // Once readable again, the file that was never loaded is still backed up before the save.
+        fs::remove_dir(&path).unwrap();
+        let mut user = default_config();
+        user.apps.truncate(2);
+        let user = serde_json::to_vec(&user).unwrap();
+        fs::write(&path, &user).unwrap();
+        save_config(&dir, &default_config()).unwrap();
+        assert_eq!(fs::read(dir.join("config.json.bad")).unwrap(), user);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

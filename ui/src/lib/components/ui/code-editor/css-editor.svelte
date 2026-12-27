@@ -38,6 +38,35 @@
     previous = { theme, lines };
     return lines;
   });
+  /** Deprecated, but the only way to change the text that keeps the native undo history. */
+  function insert(textarea: HTMLTextAreaElement, text: string) {
+    if (document.execCommand("insertText", false, text)) return;
+    textarea.setRangeText(text, textarea.selectionStart, textarea.selectionEnd, "end");
+    value = textarea.value;
+  }
+
+  /** Shift+Tab keeps moving focus, so the keyboard is never trapped here. */
+  function onkeydown(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
+    const { currentTarget: textarea, key, altKey, shiftKey } = event;
+    const command = event.ctrlKey || event.metaKey;
+    if (altKey || shiftKey || event.isComposing) return;
+    if (command && key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!event.repeat) textarea.form?.requestSubmit();
+    } else if (!command && key === "Tab") {
+      event.preventDefault();
+      const { selectionStart: start, selectionEnd: end } = textarea;
+      const selected = textarea.value.slice(start, end);
+      if (!selected.includes("\n")) return insert(textarea, "  ");
+      // Indent the selected lines instead of replacing them.
+      const from = textarea.value.lastIndexOf("\n", start - 1) + 1;
+      const block = textarea.value.slice(from, end).replace(/^(?=.)/gm, "  ");
+      textarea.setSelectionRange(from, end);
+      insert(textarea, block);
+      textarea.setSelectionRange(from, from + block.length);
+    }
+  }
+
   const numbers = $derived(Array.from(lines, (_, index) => index + 1).join("\n"));
 </script>
 
@@ -79,6 +108,7 @@
         {...rest}
         bind:value
         {disabled}
+        {onkeydown}
         class="caret-foreground placeholder:text-muted-foreground selection:bg-dock-accent/35 absolute inset-0 size-full resize-none overflow-hidden bg-transparent px-3 py-2 whitespace-pre text-transparent outline-none selection:text-transparent"
         aria-invalid={tooLarge}
         autocomplete="off"
