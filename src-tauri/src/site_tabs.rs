@@ -145,44 +145,30 @@ fn clean_title(raw: &str) -> Option<String> {
     (!title.is_empty() && title != "about:blank").then_some(title)
 }
 
-/// Drops the website's name from the end of a page title: whatever follows the last ` | `, ` • `, ` · ` or
-/// ` — `, or what follows a hyphen or en dash when it names the site or its address. Never leaves the tab
-/// without a label.
-fn tab_label<'a>(title: &'a str, site: &AppConfigEntry, page: &Url) -> &'a str {
-    if title == site.name {
-        return title;
-    }
-    let before_last = |separator: &str| {
-        let (label, brand) = title.rsplit_once(separator)?;
-        (!label.trim().is_empty()).then_some((label, brand))
+/// Characters that split a page title from the website's name when they stand alone between spaces.
+const TITLE_SEPARATORS: [&str; 10] = [
+    "|", "\u{ff5c}", // vertical bars
+    "\u{2022}", "\u{b7}", "\u{22c5}", "\u{2027}", "\u{2219}", // bullet and middle dots
+    "\u{2014}", "\u{2013}", "-", // dashes
+];
+
+/// Page title without its last part, which normally names the website: `Market · LOADEX` becomes `Market`.
+/// Never leaves the tab without a label, and keeps a title that is just the website's configured name.
+fn tab_label(title: &str, site: &AppConfigEntry) -> String {
+    // Invisible marks next to a separator are not whitespace, but would hide it.
+    let visible = |text: &str| {
+        text.replace(['\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}', '\u{feff}'], "")
     };
-    // The longest label is the one before the last of these separators.
-    let shortened = [" | ", " • ", " · ", " — "]
-        .into_iter()
-        .filter_map(before_last)
-        .max_by_key(|(label, _)| label.len());
-    if let Some((label, _)) = shortened {
-        return label;
-    }
-    let configured = site.url.parse::<Url>().ok();
-    let is_brand = |text: &str| {
-        let text = text.to_lowercase();
-        text == site.name.trim().to_lowercase()
-            || [Some(page), configured.as_ref()]
-                .into_iter()
-                .flatten()
-                .filter_map(Url::domain)
-                .any(|host| {
-                    let host = host.strip_prefix("www.").unwrap_or(host);
-                    // `maxroll` in both `maxroll.gg` and `www.maxroll.gg`.
-                    text == host || host.rsplit('.').nth(1) == Some(text.as_str())
-                })
-    };
-    [" - ", " – "]
-        .into_iter()
-        .filter_map(before_last)
-        .find(|(_, brand)| is_brand(brand))
-        .map_or(title, |(label, _)| label)
+    let (title, name) = (visible(title), visible(&site.name));
+    let words: Vec<_> = title.split_whitespace().collect();
+    let is_separator = |word: &&str| TITLE_SEPARATORS.contains(word);
+    let end = words
+        .iter()
+        .rposition(is_separator)
+        .filter(|end| !words[..*end].iter().all(is_separator))
+        .filter(|_| !words.iter().copied().eq(name.split_whitespace()))
+        .unwrap_or(words.len());
+    words[..end].join(" ")
 }
 
 fn title_from_url(site: &AppConfigEntry, url: &Url) -> String {
@@ -484,13 +470,9 @@ pub fn build_site_tabs(st: &AppState) -> SiteTabsState {
                 .map(|title| title.text.clone())
                 .or_else(|| url.as_ref().map(|url| title_from_url(site, url)))
                 .unwrap_or_else(|| site.name.clone());
-            let label = url
-                .as_ref()
-                .map_or(title.as_str(), |url| tab_label(&title, site, url))
-                .to_owned();
             SiteTabInfo {
+                label: tab_label(&title, site),
                 title,
-                label,
                 url: url.map(Into::into).unwrap_or_default(),
                 loading: st.loading_tabs.contains(&id),
                 id,
@@ -954,69 +936,60 @@ mod tests {
     }
 
     #[test]
-    fn tab_labels_drop_the_website_name_and_titles_keep_it() {
-        let st = state();
-        let mut site = st.config.apps[0].clone();
-        let mut check = |name: &str, address: &str, cases: &[(&str, &str)]| {
-            site.name = name.to_owned();
-            site.url = address.to_owned();
-            for (title, label) in cases {
-                assert_eq!(tab_label(title, &site, &url(address)), *label, "{title}");
-            }
-        };
-        check("Neria", "https://neria.lol/", &[
+    fn tab_labels_drop_the_last_part_of_the_title() {
+        let mut site = state().config.apps[0].clone();
+        site.name = "Neria".to_owned();
+        for (title, label) in [
+            ("loa-sim · Lost Ark Combat Power Simulator", "loa-sim"),
+            ("Market · LOADEX", "Market"),
+            ("Bid Calculator - Lost Ark Station", "Bid Calculator"),
             ("Dashboard | Neria", "Dashboard"),
-            ("Aegir HM | Logs | Neria", "Aegir HM | Logs"),
-            ("| Neria", "| Neria"),
-            ("- Neria", "- Neria"),
-            ("Neria", "Neria"),
-            ("A|B", "A|B"),
-        ]);
-        check("Bible", "https://lostark.bible/", &[
             ("Statistics | lostark.bible", "Statistics"),
             ("Raid Leaderboards | lostark.bible", "Raid Leaderboards"),
-            ("Classes · LostArk.Bible", "Classes"),
-            ("Classes • BIBLE", "Classes"),
-        ]);
-        check("Guides", "https://www.maxroll.gg/lost-ark", &[
             ("Honing Calculator - Maxroll", "Honing Calculator"),
-            ("Honing - Tier 4 – maxroll.gg", "Honing - Tier 4"),
-            ("Honing — guides", "Honing"),
-            ("Character - Something Unrelated", "Character - Something Unrelated"),
-            ("Maxroll - Lost Ark builds", "Maxroll - Lost Ark builds"),
-        ]);
-        check("Neria", "https://neria.lol/", &[
-            // These separators need no matching name.
-            ("Raids • Anything", "Raids"),
-            ("Raids · Anything", "Raids"),
-            ("Raids — Anything", "Raids"),
-            // Only the last one counts, whichever it is.
-            ("Aegir • Logs • Neria", "Aegir • Logs"),
-            ("Aegir | Logs · Neria", "Aegir | Logs"),
-            ("Aegir · Logs | Neria", "Aegir · Logs"),
-            ("Aegir • Hard — Logs", "Aegir • Hard"),
-            ("Aegir — Logs - Hard", "Aegir"),
-            ("• Neria", "• Neria"),
+            // Only the last separator counts, whichever it is.
+            ("Aegir HM | Logs | Neria", "Aegir HM | Logs"),
+            ("Aegir - Logs · Neria", "Aegir - Logs"),
+            ("Aegir · Logs - Neria", "Aegir · Logs"),
+            // Unusual spaces and invisible marks.
+            ("Market\u{a0}·\u{a0}LOADEX", "Market"),
+            ("Market \t ·  LOADEX", "Market"),
+            ("Market\u{202f}·\u{2009}LOADEX", "Market"),
+            ("Market \u{200b}·\u{200e} LOADEX", "Market"),
+            // Nothing else to show, or no separator between spaces.
+            ("| Neria", "| Neria"),
             ("· Neria", "· Neria"),
-            ("— Neria", "— Neria"),
-            (" • Neria", " • Neria"),
-            ("Raids•Neria", "Raids•Neria"),
-            ("Raids – Anything", "Raids – Anything"),
-        ]);
-        for name in ["LOA | Tools", "LOA • Tools", "LOA · Tools", "LOA — Tools"] {
-            check(name, "https://tools.example/", &[(name, name)]);
+            ("- | Neria", "- | Neria"),
+            ("Neria", "Neria"),
+            ("loa-sim", "loa-sim"),
+            ("A|B·C", "A|B·C"),
+            ("", ""),
+        ] {
+            assert_eq!(tab_label(title, &site), label, "{title:?}");
         }
-        // The page can be on another host than the configured one; both names count.
-        site.url = "https://www.maxroll.gg/lost-ark".to_owned();
-        assert_eq!(tab_label("Login - Other", &site, &url("https://other.example/")), "Login");
-        assert_eq!(tab_label("Login - Maxroll", &site, &url("https://other.example/")), "Login");
+        for separator in "|｜•·⋅‧∙—–-".chars() {
+            let title = format!("Market {separator} LOADEX");
+            assert_eq!(tab_label(&title, &site), "Market", "{:x}", u32::from(separator));
+            site.name = title.replace(' ', "\u{a0}");
+            assert_eq!(tab_label(&title, &site), title);
+            site.name = "Neria".to_owned();
+        }
+    }
 
+    #[test]
+    fn the_titlebar_gets_the_short_label_and_the_full_title_after_every_change() {
         let mut st = state();
         let page = url("https://maxroll.gg/lost-ark/honing");
         st.record_url(SITE, &page);
-        st.record_title(SITE, &page, "Honing  • Maxroll");
-        let tab = &build_site_tabs(&st).tabs[0];
-        assert_eq!((tab.title.as_str(), tab.label.as_str()), ("Honing • Maxroll", "Honing"));
+        // A page can change its title without navigating.
+        for (raw, title, label) in [
+            ("Market\u{a0}·\u{a0}LOADEX", "Market · LOADEX", "Market"),
+            ("Bid Calculator - Lost Ark Station", "Bid Calculator - Lost Ark Station", "Bid Calculator"),
+        ] {
+            assert!(st.record_title(SITE, &page, raw));
+            let strip = serde_json::to_value(build_site_tabs(&st)).unwrap();
+            assert_eq!((&strip["tabs"][0]["title"], &strip["tabs"][0]["label"]), (&title.into(), &label.into()));
+        }
     }
 
     #[test]
