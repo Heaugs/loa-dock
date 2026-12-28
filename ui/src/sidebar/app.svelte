@@ -1,6 +1,6 @@
 <!--
   Icon rail. Rust owns the tab list, active tab and accent, and pushes them through `rail-state-changed`.
-  The WebView is only 48px wide, so hints use native `title` tooltips; only the
+  The WebView is only 60px wide, so hints use native `title` tooltips; only the
   right-click menu widens it, and only while open. It is as tall as the window, so its empty area drags it.
 -->
 <script lang="ts">
@@ -23,7 +23,7 @@
   import { cn } from "$lib/utils.js";
   import AppMenu from "./app-menu.svelte";
 
-  const ITEM_STRIDE = 40; // 32px button + 8px gap
+  const ITEM_STRIDE = 44; // 36px button + 8px gap
 
   let tabs = $state.raw<Tab[]>([]);
   /** Null while Home is showing. */
@@ -174,14 +174,14 @@
 <!-- Home is centered on the 44px titlebar; the last action is as far from the bottom edge. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail flex h-full w-12 flex-col items-center gap-2 pb-1.5"
+  class="bg-rail flex h-full w-15 flex-col items-center gap-2 pb-1"
   aria-label={t("sidebar.navigation")}
   onmousedown={onMouseDown}
 >
-  <div class="relative flex w-full justify-center pt-1.5">
+  <div class="relative flex w-full justify-center pt-1">
     <span
       class={cn(
-        "bg-dock-accent absolute top-3.5 left-0 h-4 w-[3px] rounded-r-full transition-opacity duration-200 ease-out forced-colors:bg-[Highlight]",
+        "bg-dock-accent absolute top-3 left-0 h-5 w-[3px] rounded-r-full transition-opacity duration-200 ease-out forced-colors:bg-[Highlight]",
         !home && "opacity-0",
       )}
       aria-hidden="true"
@@ -189,7 +189,7 @@
     <button
       type="button"
       class={cn(
-        "focus-visible:ring-ring flex size-8 items-center justify-center rounded-lg border transition-[transform,background-color,border-color,color] outline-none focus-visible:ring-2 active:scale-95",
+        "focus-visible:ring-ring flex size-9 items-center justify-center rounded-lg border transition-[transform,background-color,border-color,color] outline-none focus-visible:ring-2 active:scale-95",
         home
           ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
           : "bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border-transparent",
@@ -199,17 +199,17 @@
       aria-current={home ? "page" : undefined}
       onclick={selectHome}
     >
-      <HomeIcon class="size-4" />
+      <HomeIcon class="size-4.5" />
     </button>
   </div>
 
-  <Separator class="w-5!" />
+  <Separator class="w-7!" />
 
   <!-- The padding leaves room for the first badge; the margin takes it back from the gap. -->
   <div class="relative -mt-1.5 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
-        "bg-dock-accent absolute top-3.5 left-0 h-4 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
+        "bg-dock-accent absolute top-3.5 left-0 h-5 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
         activeIndex < 0 && "opacity-0",
       )}
       style:transform="translateY({Math.max(activeIndex, 0) * ITEM_STRIDE}px)"
@@ -234,7 +234,7 @@
           <button
             type="button"
             class={cn(
-              "focus-visible:ring-ring relative flex size-8 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
+              "focus-visible:ring-ring relative flex size-9 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
               active
                 ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
                 : "bg-secondary/60 hover:bg-secondary border-transparent hover:scale-105",
@@ -273,7 +273,7 @@
                 !active && tab.status === "suspended" && "opacity-80",
               )}
             >
-              <AppIcon icon={tab.icon} name={tab.name} class="size-5 rounded-sm" />
+              <AppIcon icon={tab.icon} name={tab.name} class="size-5.5 rounded-sm" />
             </span>
             {#if tab.tabCount > 1}
               <span
@@ -311,7 +311,7 @@
     </ul>
   </div>
 
-  <Separator class="w-5!" />
+  <Separator class="w-7!" />
 
   <div
     class="text-muted-foreground flex flex-col items-center gap-1"
@@ -320,33 +320,33 @@
   >
     <Button
       variant="ghost"
-      size="icon-sm"
+      size="icon"
       title={t("sidebar.add")}
       aria-label={t("sidebar.add")}
       onclick={() => invoke("open_app_editor", { editId: null })}
     >
-      <PlusIcon class="size-4" />
+      <PlusIcon class="size-4.5" />
     </Button>
     <Button
       variant="ghost"
-      size="icon-sm"
+      size="icon"
       title={t("sidebar.reloadHint")}
       aria-label={t("sidebar.reload")}
       aria-busy={activeLoading}
       disabled={!activeId}
       onclick={() => activeId && invoke("reload_app", { id: activeId })}
     >
-      <RotateIcon class={cn("size-4", activeLoading && "text-dock-accent animate-spin")} />
+      <RotateIcon class={cn("size-4.5", activeLoading && "text-dock-accent animate-spin")} />
     </Button>
     <Button
       variant="ghost"
-      size="icon-sm"
+      size="icon"
       title={t("sidebar.settings")}
       aria-label={t("sidebar.settings")}
       onclick={() => invoke("open_settings_overlay").catch((error) => announce(fromRust(error)))}
     >
       <SettingsIcon
-        class="size-4 transition-transform duration-200 group-hover/button:rotate-45"
+        class="size-4.5 transition-transform duration-200 group-hover/button:rotate-45"
       />
     </Button>
   </div>

@@ -28,7 +28,7 @@
     canRemove: boolean;
   }
 
-  const RAIL_WIDTH = 48;
+  const RAIL_WIDTH = 60;
   const MENU_RADIUS = 8;
 
   let {

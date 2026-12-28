@@ -1648,7 +1648,7 @@ mod webview_preview_tests {
             fn PtInRegion(region: *mut std::ffi::c_void, x: i32, y: i32) -> i32;
         }
         for (scale, outset) in [(1.0, 0), (1.0, 1), (1.25, 0), (1.5, 1), (2.0, 0)] {
-            let (width, height) = ((1232.0 * scale) as i32, (756.0 * scale) as i32);
+            let (width, height) = ((1220.0 * scale) as i32, (756.0 * scale) as i32);
             unsafe {
                 let region = content_region(scale, outset);
                 assert!(!region.is_null());
