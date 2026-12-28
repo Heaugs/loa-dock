@@ -1208,7 +1208,7 @@ fn settle_spawned_tab(app: &AppHandle, id: &str, label: &str) {
         SpawnedTab::Background => power_down_tab(app, id, label),
         SpawnedTab::Retired => {
             if let Some(wv) = app.get_webview(label) {
-                let _ = wv.close();
+                close_app_webview(&wv);
             }
         }
     }

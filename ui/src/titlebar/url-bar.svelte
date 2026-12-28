@@ -52,6 +52,17 @@
     requestAnimationFrame(() => input?.select());
   }
 
+  /** The whole pill acts as the field, icon included. */
+  function onPillMouseDown(event: MouseEvent) {
+    const target = event.target as Element;
+    if (event.button !== 0 || target.closest("button")) return;
+    const editing = document.activeElement === input;
+    // The first click selects everything; later ones place the caret.
+    if (editing && target === input) return;
+    event.preventDefault();
+    if (!editing) focus();
+  }
+
   function reset() {
     draft = null;
     error = null;
@@ -122,6 +133,9 @@
       invalid && "border-destructive! ring-destructive/30!",
     )}
     data-slot="input-group"
+    data-no-drag
+    role="presentation"
+    onmousedown={onPillMouseDown}
   >
     {#if url.startsWith("https://")}
       <LockIcon class="text-muted-foreground size-3 shrink-0" aria-hidden="true" />
@@ -142,12 +156,6 @@
       autocomplete="off"
       autocapitalize="off"
       spellcheck={false}
-      onmousedown={(event) => {
-        // The first click selects everything; later ones place the caret.
-        if (event.button !== 0 || document.activeElement === input) return;
-        event.preventDefault();
-        focus();
-      }}
       onfocus={() => (draft ??= url)}
       oninput={(event) => {
         draft = event.currentTarget.value;

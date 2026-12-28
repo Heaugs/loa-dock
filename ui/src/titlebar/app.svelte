@@ -61,7 +61,7 @@
   }
 
   function onMouseDown(event: MouseEvent) {
-    if (event.button !== 0 || (event.target as Element).closest("button, input")) return;
+    if (event.button !== 0 || (event.target as Element).closest("button, input, [data-no-drag]")) return;
     event.preventDefault();
     (document.activeElement as HTMLElement | null)?.blur();
     action(event.detail === 2 ? "toggle-maximize" : "drag");
