@@ -162,9 +162,6 @@ export const rustPtBR: Record<string, string> = {
     "Não foi possível acessar NeriaData\\encounters.db: {err}",
   "Could not create NeriaData\\encounters.db link: {err}":
     "Não foi possível criar o link NeriaData\\encounters.db: {err}",
-  "Could not back up NeriaData\\encounters.db: {err}":
-    "Não foi possível fazer backup de NeriaData\\encounters.db: {err}",
-  "the file changed during the backup": "o arquivo mudou durante o backup",
   "Could not replace stale NeriaData\\encounters.db: {err}":
     "Não foi possível substituir o NeriaData\\encounters.db antigo: {err}",
 

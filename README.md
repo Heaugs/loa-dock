@@ -65,7 +65,7 @@ Configured in `config.json` on first launch. If that file cannot be read later, 
   - **Always-on-Top Pin** button (`Ctrl+Shift+P`) to keep LOA Dock pinned above your game or other windows.
   - **Hover Click-to-Copy URL** chip (`Copy URL`) for the active tab.
   - **Zoom chip** (for example `110%`) while the active site is not at 100%. Click it to reset.
-- **Auto-Sync (LOA Logs / Neria, Windows):** Edit the Neria website and open the **Auto-Sync** tab to give `neria.lol` read-only access to your LOA Logs `encounters.db`. LOA Dock links it at `%USERPROFILE%\NeriaData\encounters.db`; a different file already there is kept as `encounters.db.bak-<timestamp>`.
+- **Auto-Sync (LOA Logs / Neria, Windows):** Edit the Neria website and open the **Auto-Sync** tab to give `neria.lol` read-only access to your LOA Logs `encounters.db`. LOA Dock links it at `%USERPROFILE%\NeriaData\encounters.db`, replacing any other file already there.
 - **Global Quick Summon / Hide Hotkey (Windows):** Press `Ctrl+Shift+L` (default) from anywhere—even while hidden in the system tray—to show or hide LOA Dock. Configurable or disableable via Settings or `globalHotkey` in `config.json`.
 - **Per-app zoom persistence:** Zoom individual sites between `50%` and `200%` (`0.50`–`2.00`) using `Ctrl+`, `Ctrl-`, `Ctrl+0`, or `Ctrl+Scroll` while keeping the app chrome locked at 100%. Saved per app via `zoomFactor` in `config.json`.
 - **Custom CSS per website:** Right-click an app, choose edit, and open the **Custom CSS** tab to restyle that site. It applies on save and every time the site opens, on the configured domain only (with or without `www.`). Saved per app via `customCss` in `config.json` (up to 64 KB).

@@ -273,7 +273,7 @@ mod win_hardlink {
             fs::{MetadataExt, OpenOptionsExt},
             io::AsRawHandle,
         },
-        path::{Path, PathBuf},
+        path::Path,
     };
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -348,42 +348,6 @@ mod win_hardlink {
         })
     }
 
-    /// Keeps the data of a database that is about to be replaced. The backup is a second link to the same
-    /// file, so it takes no copy and stays valid when `dst` is renamed over.
-    fn back_up(neria_dir: &Path, dst: &Path) -> Result<PathBuf, String> {
-        let failed =
-            |err: io::Error| format!("Could not back up NeriaData\\encounters.db: {err}");
-        let id = file_identity(dst).map_err(failed)?;
-        let stamp = super::unix_timestamp();
-        let mut attempt = 0;
-        loop {
-            let backup = neria_dir.join(if attempt == 0 {
-                format!("encounters.db.bak-{stamp}")
-            } else {
-                format!("encounters.db.bak-{stamp}-{attempt}")
-            });
-            match fs::hard_link(dst, &backup) {
-                Ok(()) => {
-                    // Also rejects a link that was swapped in after the caller checked `dst`.
-                    return match file_identity(&backup) {
-                        Ok(linked) if linked == id => Ok(backup),
-                        result => {
-                            let _ = fs::remove_file(&backup);
-                            Err(failed(result.err().unwrap_or_else(|| {
-                                io::Error::other("the file changed during the backup")
-                            })))
-                        }
-                    };
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 100 => {
-                    attempt += 1;
-                }
-                Err(err) => return Err(failed(err)),
-            }
-        }
-    }
-
-    /// Points `dst` at `src`, keeping the replaced file as `encounters.db.bak-<unix_ts>`.
     pub(super) fn replace_hardlink(src: &Path, neria_dir: &Path, dst: &Path) -> Result<(), String> {
         replace_hardlink_with(src, neria_dir, dst, |a, b| fs::rename(a, b))
     }
@@ -400,19 +364,8 @@ mod win_hardlink {
         let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = neria_dir.join(format!("encounters.db.tmp-{}-{seq}", std::process::id()));
         create_hardlink(src, &tmp)?;
-        let backup = match back_up(neria_dir, dst) {
-            Ok(backup) => backup,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-        };
         if let Err(err) = rename_fn(&tmp, dst) {
             let _ = fs::remove_file(&tmp);
-            // The backup is redundant only while `dst` still holds the same file.
-            if matches!((file_identity(dst), file_identity(&backup)), (Ok(a), Ok(b)) if a == b) {
-                let _ = fs::remove_file(&backup);
-            }
             return Err(format!(
                 "Could not replace stale NeriaData\\encounters.db: {err}"
             ));
@@ -1636,33 +1589,6 @@ mod tests {
         );
         assert_eq!(fs::read(&src_db).unwrap(), b"encounter-v1");
         assert_eq!(fs::read(&dst_db).unwrap(), b"encounter-v1");
-        let backups = || {
-            let mut found: Vec<_> = fs::read_dir(&neria_dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| path != &dst_db)
-                .collect();
-            found.sort();
-            found
-        };
-        // The replaced file survives, and nothing was backed up while the link was fresh or reused.
-        let first = backups();
-        assert_eq!(first.len(), 1, "{first:?}");
-        let name = first[0].file_name().unwrap().to_str().unwrap();
-        let stamp = name.strip_prefix("encounters.db.bak-").unwrap();
-        assert!(stamp.parse::<u64>().unwrap() > 0, "{name}");
-        assert_eq!(fs::read(&first[0]).unwrap(), b"stale-copy");
-
-        // A second replacement, even within the same second, keeps both backups.
-        fs::remove_file(&dst_db).unwrap();
-        fs::write(&dst_db, b"second-copy").unwrap();
-        ensure_loa_logs_hardlink(
-            Some(local_app_data.as_os_str()),
-            Some(user_profile.as_os_str()),
-        )
-        .expect("second stale file should be replaced");
-        let contents: Vec<_> = backups().iter().map(|path| fs::read(path).unwrap()).collect();
-        assert_eq!(contents, [b"stale-copy".to_vec(), b"second-copy".to_vec()]);
 
         // 4. Reject symlink/reparse point target file (if OS allows symlink creation, or junction).
         fs::remove_file(&dst_db).unwrap();
