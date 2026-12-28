@@ -71,11 +71,11 @@ use tauri::{
     Position, Rect, Size, Url, Webview, WebviewUrl, Window, WindowEvent,
 };
 
-const SIDEBAR_WIDTH: f64 = 64.0;
+const SIDEBAR_WIDTH: f64 = 56.0;
 /// Extra sidebar width while the right-click menu is open. Keep in sync with `app-menu.svelte`.
 const APP_MENU_SPACE: f64 = 224.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
-const TITLEBAR_HEIGHT: f64 = 40.0;
+const TITLEBAR_HEIGHT: f64 = 56.0;
 const TITLEBAR_LABEL: &str = "titlebar";
 const SIDEBAR_LABEL: &str = "sidebar";
 const EDITOR_LABEL: &str = "app-editor";
@@ -250,11 +250,11 @@ mod tests {
             content_size(window),
         );
         assert_eq!(sidebar_origin(), LogicalPosition::new(0.0, 0.0));
-        assert_eq!(sidebar, LogicalSize::new(64.0, 800.0));
-        assert_eq!(titlebar_origin(), LogicalPosition::new(64.0, 0.0));
-        assert_eq!(titlebar, LogicalSize::new(1216.0, 40.0));
-        assert_eq!(content_origin(), LogicalPosition::new(64.0, 40.0));
-        assert_eq!(content, LogicalSize::new(1216.0, 760.0));
+        assert_eq!(sidebar, LogicalSize::new(56.0, 800.0));
+        assert_eq!(titlebar_origin(), LogicalPosition::new(56.0, 0.0));
+        assert_eq!(titlebar, LogicalSize::new(1224.0, 56.0));
+        assert_eq!(content_origin(), LogicalPosition::new(56.0, 56.0));
+        assert_eq!(content, LogicalSize::new(1224.0, 744.0));
         let area = |size: LogicalSize<f64>| size.width * size.height;
         assert_eq!(area(sidebar) + area(titlebar) + area(content), area(window));
         let editor = editor_bounds(window, true);
@@ -287,7 +287,7 @@ mod tests {
             radius: 8.0,
         };
         let clip = sidebar_clip(1.5, Some(&area));
-        assert_eq!((clip[0].left, clip[0].right), (0, 96));
+        assert_eq!((clip[0].left, clip[0].right), (0, 84));
         assert_eq!(
             clip[1],
             ClipRect {
@@ -302,14 +302,14 @@ mod tests {
 
     #[test]
     fn chrome_layout_keeps_fractional_logical_space_at_high_dpi() {
-        let window = PhysicalSize::new(161_u32, 101_u32).to_logical::<f64>(2.5);
+        let window = PhysicalSize::new(141_u32, 141_u32).to_logical::<f64>(2.5);
         assert_eq!(
             titlebar_size(window).to_physical::<u32>(2.5),
-            PhysicalSize::new(1, 100)
+            PhysicalSize::new(1, 140)
         );
         assert_eq!(
             sidebar_size(window.height).to_physical::<u32>(2.5),
-            PhysicalSize::new(160, 101)
+            PhysicalSize::new(140, 141)
         );
         assert_eq!(
             content_size(window).to_physical::<u32>(2.5),

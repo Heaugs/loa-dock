@@ -1,6 +1,6 @@
 <!--
   Icon rail. Rust owns the tab list, active tab and accent, and pushes them through `rail-state-changed`.
-  The WebView is only 64px wide, so hints use native `title` tooltips; only the
+  The WebView is only 56px wide, so hints use native `title` tooltips; only the
   right-click menu widens it, and only while open. It is as tall as the window, so its empty area drags it.
 -->
 <script lang="ts">
@@ -22,7 +22,7 @@
   import { cn } from "$lib/utils.js";
   import AppMenu from "./app-menu.svelte";
 
-  const ITEM_STRIDE = 52; // 44px button + 8px gap
+  const ITEM_STRIDE = 48; // 40px button + 8px gap
 
   let tabs = $state.raw<Tab[]>([]);
   let activeId = $state<string | null>(null);
@@ -158,17 +158,17 @@
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
-<!-- The first icon sits 12px from the top, as far as the last action is from the bottom. -->
+<!-- The first icon is centered on the 56px titlebar; the last action is as far from the bottom edge. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail flex h-full w-16 flex-col items-center gap-2 border-r pt-1 pb-3"
+  class="bg-rail flex h-full w-14 flex-col items-center gap-2 border-r pb-2.5"
   aria-label={t("sidebar.navigation")}
   onmousedown={onMouseDown}
 >
   <div class="relative min-h-0 w-full flex-1 overflow-y-auto pt-2 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
-        "bg-dock-accent absolute top-5 left-0 h-5 w-1 rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
+        "bg-dock-accent absolute top-4.5 left-0 h-5 w-1 rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
         activeIndex < 0 && "opacity-0",
       )}
       style:transform="translateY({Math.max(activeIndex, 0) * ITEM_STRIDE}px)"
@@ -193,7 +193,7 @@
           <button
             type="button"
             class={cn(
-              "focus-visible:ring-ring relative flex size-11 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
+              "focus-visible:ring-ring relative flex size-10 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
               active
                 ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
                 : "bg-secondary/60 hover:bg-secondary border-transparent hover:scale-105",
@@ -270,7 +270,7 @@
     </ul>
   </div>
 
-  <Separator class="w-7!" />
+  <Separator class="w-6!" />
 
   <div
     class="text-muted-foreground flex flex-col items-center gap-1"

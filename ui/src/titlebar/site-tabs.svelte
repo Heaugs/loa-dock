@@ -66,7 +66,7 @@
     {#each tabs.tabs as tab (tab.id)}
       <UnderlineTabs.Trigger
         value={tab.id}
-        class={cn("max-w-[180px] text-xs", closable && "pr-7")}
+        class={cn("h-full max-w-[180px] text-xs", closable && "pr-7")}
         title={`${tab.title}\n${tab.url}`}
         aria-busy={tab.loading || undefined}
         aria-keyshortcuts={closable ? "Delete" : undefined}
@@ -100,13 +100,13 @@
 </UnderlineTabs.Root>
 <Button
   variant="ghost"
-  size="icon-xs"
-  class="text-muted-foreground mx-1"
+  size="icon-sm"
+  class="text-muted-foreground mx-1 max-md:size-6"
   title={t(tabs.canCreate ? "titlebar.newTabHint" : "titlebar.tabLimit")}
   aria-label={t("titlebar.newTab")}
   aria-keyshortcuts="Control+T"
   disabled={!tabs.canCreate}
   onclick={() => invoke("create_site_tab").catch(onerror)}
 >
-  <PlusIcon class="size-3.5" />
+  <PlusIcon class="size-4" />
 </Button>

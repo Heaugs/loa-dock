@@ -9,13 +9,13 @@
   // `mode` is the visible theme, so one click also flips correctly from the System setting.
   const dark = $derived(mode.current !== "light");
   const hint = $derived(t(dark ? "titlebar.lightTheme" : "titlebar.darkTheme"));
-  const icon = "absolute size-3.5 transition-[transform,opacity] duration-200 ease-out";
+  const icon = "absolute size-4 transition-[transform,opacity] duration-200 ease-out";
 </script>
 
 <Button
   variant="ghost"
-  size="icon-xs"
-  class="text-muted-foreground relative overflow-hidden"
+  size="icon-sm"
+  class="text-muted-foreground relative overflow-hidden max-md:size-6"
   title={hint}
   aria-label={hint}
   onclick={() => toggleMode()}

@@ -11,7 +11,7 @@ All notable changes to **LOA Dock** are documented in this file.
 ### Changed
 - **Links that open a new window:** Middle-click, `Ctrl+Click` and `target="_blank"` links to one of your websites now open a new tab instead of replacing the current page. At 12 tabs nothing opens and the titlebar says why.
 - **Layout:** The sidebar now fills the full window height and the titlebar starts beside it. Back and forward moved from the sidebar to the titlebar, next to reload and the address. You can also drag the window by the empty area of the sidebar.
-- **Titlebar:** Now 40px high, without the app name and icon. The sidebar already marks the active website and shows a count when it has more than one tab.
+- **Titlebar:** Now 56px high, the same as the width of the sidebar, without the app name and icon. The sidebar already marks the active website and shows a count when it has more than one tab.
 
 ## [1.1.0] - 2026-12-22
 
