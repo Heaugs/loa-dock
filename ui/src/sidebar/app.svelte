@@ -1,6 +1,6 @@
 <!--
   Icon rail. Rust owns the tab list, active tab and accent, and pushes them through `rail-state-changed`.
-  The WebView is only 60px wide, so hints use native `title` tooltips; only the
+  The WebView is only 64px wide, so hints use native `title` tooltips; only the
   right-click menu widens it, and only while open. It is as tall as the window, so its empty area drags it.
 -->
 <script lang="ts">
@@ -23,7 +23,7 @@
   import { cn } from "$lib/utils.js";
   import AppMenu from "./app-menu.svelte";
 
-  const ITEM_STRIDE = 44; // 36px button + 8px gap
+  const ITEM_STRIDE = 48; // 40px button + 8px gap
 
   let tabs = $state.raw<Tab[]>([]);
   /** Null while Home is showing. */
@@ -174,10 +174,12 @@
 <!-- Home is centered on the 44px titlebar; the last action is as far from the bottom edge. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail flex h-full w-15 flex-col items-center gap-2 pb-1"
+  class="bg-rail relative flex h-full w-16 flex-col items-center gap-2 pb-1"
   aria-label={t("sidebar.navigation")}
   onmousedown={onMouseDown}
 >
+  <!-- Only beside the page: above it, sidebar and titlebar are one surface. Outer edge of the 64px rail. -->
+  <div class="pointer-events-none absolute top-[43px] bottom-0 left-0 w-16 border-r" aria-hidden="true"></div>
   <div class="relative flex w-full justify-center pt-1">
     <span
       class={cn(
@@ -203,13 +205,13 @@
     </button>
   </div>
 
-  <Separator class="w-7!" />
+  <Separator class="w-8!" />
 
   <!-- The padding leaves room for the first badge; the margin takes it back from the gap. -->
   <div class="relative -mt-1.5 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
-        "bg-dock-accent absolute top-3.5 left-0 h-5 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
+        "bg-dock-accent absolute top-4 left-0 h-5 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
         activeIndex < 0 && "opacity-0",
       )}
       style:transform="translateY({Math.max(activeIndex, 0) * ITEM_STRIDE}px)"
@@ -234,7 +236,7 @@
           <button
             type="button"
             class={cn(
-              "focus-visible:ring-ring relative flex size-9 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
+              "focus-visible:ring-ring relative flex size-10 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
               active
                 ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
                 : "bg-secondary/60 hover:bg-secondary border-transparent hover:scale-105",
@@ -273,7 +275,7 @@
                 !active && tab.status === "suspended" && "opacity-80",
               )}
             >
-              <AppIcon icon={tab.icon} name={tab.name} class="size-5.5 rounded-sm" />
+              <AppIcon icon={tab.icon} name={tab.name} class="size-6 rounded-sm" />
             </span>
             {#if tab.tabCount > 1}
               <span
@@ -311,7 +313,7 @@
     </ul>
   </div>
 
-  <Separator class="w-7!" />
+  <Separator class="w-8!" />
 
   <div
     class="text-muted-foreground flex flex-col items-center gap-1"

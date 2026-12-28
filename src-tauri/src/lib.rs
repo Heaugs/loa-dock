@@ -42,8 +42,8 @@ use crate::{
         attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, clip_webview, copy_text_to_clipboard,
         focus_visible_webview, hide_window_reliable, is_window_really_visible,
         open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
-        post_webview_message, resume_webview, round_content_corner, set_keep_alive_low_memory, show_window_reliable,
-        suspend_webview, trim_process_working_set, ClipRect, NavAction, ProcessFailedReport,
+        post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
+        suspend_webview, trim_process_working_set, corner_side, hairline, ClipRect, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     site_tabs::{
@@ -71,7 +71,7 @@ use tauri::{
     Position, Rect, Size, Url, Webview, WebviewUrl, Window, WindowEvent,
 };
 
-const SIDEBAR_WIDTH: f64 = 60.0;
+const SIDEBAR_WIDTH: f64 = 64.0;
 /// Extra sidebar width while the right-click menu is open. Keep in sync with `app-menu.svelte`.
 const APP_MENU_SPACE: f64 = 224.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
@@ -252,11 +252,11 @@ mod tests {
             content_size(window),
         );
         assert_eq!(sidebar_origin(), LogicalPosition::new(0.0, 0.0));
-        assert_eq!(sidebar, LogicalSize::new(60.0, 800.0));
-        assert_eq!(titlebar_origin(), LogicalPosition::new(60.0, 0.0));
-        assert_eq!(titlebar, LogicalSize::new(1220.0, 44.0));
-        assert_eq!(content_origin(), LogicalPosition::new(60.0, 44.0));
-        assert_eq!(content, LogicalSize::new(1220.0, 756.0));
+        assert_eq!(sidebar, LogicalSize::new(64.0, 800.0));
+        assert_eq!(titlebar_origin(), LogicalPosition::new(64.0, 0.0));
+        assert_eq!(titlebar, LogicalSize::new(1216.0, 44.0));
+        assert_eq!(content_origin(), LogicalPosition::new(64.0, 44.0));
+        assert_eq!(content, LogicalSize::new(1216.0, 756.0));
         let area = |size: LogicalSize<f64>| size.width * size.height;
         assert_eq!(area(sidebar) + area(titlebar) + area(content), area(window));
         let editor = editor_bounds(window, true);
@@ -281,17 +281,23 @@ mod tests {
     #[test]
     fn chrome_colors_match_the_stylesheet() {
         let css = include_str!("../../ui/src/app.css");
-        let rails: Vec<_> = css
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("--rail: #")?.strip_suffix(';'))
-            .map(|hex| u32::from_str_radix(hex, 16).unwrap())
-            .collect();
+        let values = |name: &str| -> Vec<_> {
+            css.lines()
+                .filter_map(|line| line.trim().strip_prefix(name)?.strip_suffix(';'))
+                .map(|hex| u32::from_str_radix(hex, 16).unwrap())
+                .collect()
+        };
         let value = |light| {
             let tauri::window::Color(r, g, b, a) = chrome_color(light);
             assert_eq!(a, 255);
             u32::from_be_bytes([0, r, g, b])
         };
-        assert_eq!(rails, [value(true), value(false)]);
+        assert_eq!(values("--rail: #"), [value(true), value(false)]);
+        let border = |light| {
+            let [r, g, b] = corner_colors(light).border;
+            u32::from_be_bytes([0, r, g, b])
+        };
+        assert_eq!(values("--border: #"), [border(true), border(false)]);
     }
 
     #[test]
@@ -312,7 +318,18 @@ mod tests {
 
     #[test]
     fn sidebar_clip_keeps_the_rail_and_scales_the_menu() {
-        assert_eq!(sidebar_clip(1.0, None).len(), 1);
+        let rail = sidebar_clip(1.0, None);
+        let shows = |x, y| {
+            let hit = |r: &&ClipRect| r.left <= x && x < r.right && r.top <= y && y < r.bottom;
+            rail.iter().filter(hit).count()
+        };
+        // Everything but the part of the page corner that lies on the border line.
+        for (x, y) in [(0, 0), (62, 50), (63, 0), (63, 42), (63, 60), (63, 2000)] {
+            assert_eq!(shows(x, y), 1, "{x},{y}");
+        }
+        for (x, y) in [(63, 43), (63, 59), (64, 0), (64, 100)] {
+            assert_eq!(shows(x, y), 0, "{x},{y}");
+        }
         let area = MenuArea {
             x: 40.0,
             y: 100.0,
@@ -321,9 +338,9 @@ mod tests {
             radius: 8.0,
         };
         let clip = sidebar_clip(1.5, Some(&area));
-        assert_eq!((clip[0].left, clip[0].right), (0, 90));
+        assert_eq!((clip[0].left, clip[1].right), (0, 96));
         assert_eq!(
-            clip[1],
+            clip[3],
             ClipRect {
                 left: 60,
                 top: 150,
@@ -336,14 +353,14 @@ mod tests {
 
     #[test]
     fn chrome_layout_keeps_fractional_logical_space_at_high_dpi() {
-        let window = PhysicalSize::new(151_u32, 111_u32).to_logical::<f64>(2.5);
+        let window = PhysicalSize::new(161_u32, 111_u32).to_logical::<f64>(2.5);
         assert_eq!(
             titlebar_size(window).to_physical::<u32>(2.5),
             PhysicalSize::new(1, 110)
         );
         assert_eq!(
             sidebar_size(window.height).to_physical::<u32>(2.5),
-            PhysicalSize::new(150, 111)
+            PhysicalSize::new(160, 111)
         );
         assert_eq!(
             content_size(window).to_physical::<u32>(2.5),
@@ -368,13 +385,23 @@ mod tests {
     }
 }
 
-/// `--rail` in `ui/src/app.css`: the surface of the sidebar and titlebar, also painted behind the rounded
+/// `--rail` in `ui/src/app.css`: the surface of the sidebar and titlebar, also painted outside the rounded
 /// corner of the page.
 fn chrome_color(light: bool) -> tauri::window::Color {
     if light {
         tauri::window::Color(241, 241, 244, 255)
     } else {
         tauri::window::Color(20, 20, 24, 255)
+    }
+}
+
+/// Colors of the page corner. `border` is `--border` in `ui/src/app.css`.
+#[cfg(any(windows, test))]
+fn corner_colors(light: bool) -> platform::CornerColors {
+    let tauri::window::Color(r, g, b, _) = chrome_color(light);
+    platform::CornerColors {
+        chrome: [r, g, b],
+        border: if light { [220, 220, 227] } else { [44, 44, 52] },
     }
 }
 
@@ -397,13 +424,23 @@ fn sidebar_size(window_height: f64) -> LogicalSize<f64> {
 /// Visible parts of the widened sidebar: the rail, plus the menu once it is placed.
 fn sidebar_clip(scale: f64, menu: Option<&MenuArea>) -> Vec<ClipRect> {
     // Taller than any window, so a resize while the menu is open never cuts the rail.
-    let rail = ClipRect {
-        left: 0,
-        top: 0,
-        right: (SIDEBAR_WIDTH * scale).round() as i32,
-        bottom: i32::from(i16::MAX),
+    let far = i32::from(i16::MAX);
+    let right = (SIDEBAR_WIDTH * scale).round() as i32;
+    // The page corner starts on the sidebar's border line. It is below the sidebar now, so leave it visible.
+    let line = right - hairline(scale);
+    let corner_top = (TITLEBAR_HEIGHT * scale).round() as i32 - hairline(scale);
+    let rail = [
+        (0, 0, line, far),
+        (line, 0, right, corner_top),
+        (line, corner_top + corner_side(scale), right, far),
+    ]
+    .map(|(left, top, right, bottom)| ClipRect {
+        left,
+        top,
+        right,
+        bottom,
         radius: 0,
-    };
+    });
     let menu = menu.map(|area| ClipRect {
         left: (area.x * scale).round() as i32,
         top: (area.y * scale).round() as i32,
@@ -411,7 +448,7 @@ fn sidebar_clip(scale: f64, menu: Option<&MenuArea>) -> Vec<ClipRect> {
         bottom: ((area.y + area.height) * scale).round() as i32,
         radius: (area.radius * scale).round() as i32,
     });
-    std::iter::once(rail).chain(menu).collect()
+    rail.into_iter().chain(menu).collect()
 }
 
 fn content_origin() -> LogicalPosition<f64> {
@@ -470,7 +507,34 @@ fn place_webview(wv: &Webview, position: LogicalPosition<f64>, size: LogicalSize
 /// Fits a website, Home or the editor to the content area.
 fn place_content(wv: &Webview, logical: LogicalSize<f64>) {
     place_webview(wv, content_origin(), content_size(logical));
-    round_content_corner(wv);
+    sync_content_corner(wv.app_handle());
+}
+
+/// Keeps the rounded page corner in place, in the current theme and above every WebView. Call it after
+/// creating, moving or raising one. Linux only has the border lines of the sidebar and titlebar.
+fn sync_content_corner(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(window) = handle.get_window("main") else {
+                return;
+            };
+            let light = lock_state(&handle.state::<SharedState>()).light_theme;
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let origin = content_origin().to_physical::<i32>(scale);
+            let sidebar = handle.get_webview(SIDEBAR_LABEL);
+            platform::sync_content_corner(
+                &window,
+                (origin.x, origin.y),
+                scale,
+                corner_colors(light),
+                sidebar.as_ref(),
+            );
+        });
+    }
+    #[cfg(target_os = "linux")]
+    let _ = app;
 }
 
 fn resize_sidebar(sidebar: &Webview, size: LogicalSize<f64>) -> tauri::Result<()> {
@@ -676,7 +740,7 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
 
     if let Some((revealed, editor)) = editor_revealed.zip(app.get_webview(EDITOR_LABEL)) {
         let _ = set_webview_bounds(&editor, editor_bounds(logical, revealed));
-        round_content_corner(&editor);
+        sync_content_corner(app);
     }
 }
 
@@ -792,6 +856,7 @@ fn add_chrome_webview(
         size.into(),
     )?;
     let app = window.app_handle();
+    sync_content_corner(app);
     attach_shortcut_hook(app, &webview, false, current_app_count, execute_shortcut);
     attach_process_failed_hook(
         app,
@@ -1204,7 +1269,7 @@ fn add_app_webview(
         content_origin().into(),
         content_size(logical).into(),
     )?;
-    round_content_corner(&wv);
+    sync_content_corner(app);
     attach_app_hooks(app, id.to_owned(), &wv);
     #[cfg(windows)]
     {
@@ -1361,7 +1426,7 @@ fn sync_home(app: &AppHandle) {
     );
     match created {
         Ok(wv) => {
-            round_content_corner(&wv);
+            sync_content_corner(app);
             attach_shortcut_hook(app, &wv, false, current_app_count, execute_shortcut);
             attach_process_failed_hook(app, HOME_LABEL.to_owned(), &wv, |app, _, report| {
                 recover_home(app, report);
@@ -2190,7 +2255,7 @@ fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_genera
             return None;
         }
         set_webview_bounds(&editor, bounds).ok()?;
-        round_content_corner(&editor);
+        sync_content_corner(app);
         editor.show().ok()?;
         // Wry cannot report where a webview is on Linux.
         #[cfg(windows)]
@@ -2332,7 +2397,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 return;
             }
         };
-        round_content_corner(&editor);
+        sync_content_corner(app);
         let _ = editor.set_zoom(DEFAULT_ZOOM);
         attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
         attach_process_failed_hook(
@@ -3833,6 +3898,7 @@ fn close_app_menu(caller: Webview) {
         let _ = resize_sidebar(&caller, sidebar_size(size.to_logical::<f64>(scale).height));
     }
     clip_webview(&caller, None);
+    sync_content_corner(caller.app_handle());
 }
 
 #[tauri::command]
@@ -4094,7 +4160,7 @@ fn toggle_window_pin(app: &AppHandle) {
     }
 }
 
-/// The pages own the theme, so the titlebar reports it: the window itself shows behind the rounded corner.
+/// The pages own the theme, so the titlebar reports it for the window behind them and the page corner.
 #[tauri::command]
 fn set_chrome_theme(app: AppHandle, caller: Webview, light: bool) {
     if caller.label() != TITLEBAR_LABEL {
@@ -4107,6 +4173,7 @@ fn set_chrome_theme(app: AppHandle, caller: Webview, light: bool) {
         std::mem::replace(&mut st.light_theme, light) != light
     };
     if changed {
+        sync_content_corner(&app);
         persist_session_state(&app);
     }
 }
@@ -4682,6 +4749,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     }
                 }
                 WindowEvent::Destroyed => {
+                    #[cfg(windows)]
+                    platform::destroy_content_corner();
                     let shared = app_handle.state::<SharedState>();
                     let mut st = lock_state(&shared);
                     st.invalidate_editor_overlay();

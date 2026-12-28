@@ -10,9 +10,9 @@ All notable changes to **LOA Dock** are documented in this file.
 - **Address bar:** See, edit (`Ctrl+L`) and copy the address of the active tab. Only `http://` and `https://` addresses open.
 
 ### Changed
-- **Rounded page corner:** On Windows the page now has a rounded top-left corner, and the sidebar and titlebar form one surface around it in the light and dark themes.
+- **Rounded page corner:** On Windows the page now has a smooth rounded top-left corner. The sidebar and titlebar form one surface around it, with a thin border line beside the page, in the light and dark themes.
 - **Links that open a new window:** Middle-click, `Ctrl+Click` and `target="_blank"` links to one of your websites now open a new tab instead of replacing the current page. At 12 tabs nothing opens and the titlebar says why.
-- **Layout:** The sidebar is now 60px wide and fills the full window height, with the titlebar beside it. Back and forward moved from the sidebar to the titlebar, next to reload and the address. You can also drag the window by the empty area of the sidebar.
+- **Layout:** The sidebar is now 64px wide and fills the full window height, with the titlebar beside it. Back and forward moved from the sidebar to the titlebar, next to reload and the address. You can also drag the window by the empty area of the sidebar.
 - **Titlebar:** Now 44px high, without the app name and icon. The sidebar already marks the active website and shows a count when it has more than one tab.
 
 ## [1.1.0] - 2026-12-22

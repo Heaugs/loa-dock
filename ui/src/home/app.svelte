@@ -34,9 +34,8 @@
 <svelte:window onstorage={onStorage} />
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
-<!-- Windows also clips the WebView just outside this corner, see `round_content_corner` in platform.rs. -->
 <main
-  class="bg-background relative flex h-full flex-col items-center justify-center gap-6 overflow-hidden rounded-tl-[16px] border-t border-l p-8 text-center"
+  class="bg-background relative flex h-full flex-col items-center justify-center gap-6 overflow-hidden p-8 text-center"
 >
   <div class="relative flex items-center justify-center">
     <div

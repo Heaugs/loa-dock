@@ -129,7 +129,9 @@
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<header class="bg-rail flex h-full items-center text-xs" onmousedown={onMouseDown}>
+<header class="bg-rail relative isolate flex h-full items-center text-xs" onmousedown={onMouseDown}>
+  <!-- Behind the tabs and buttons. On Windows the page corner continues it, see `corner.rs`. -->
+  <div class="absolute inset-x-0 bottom-0 -z-1 border-b" aria-hidden="true"></div>
   <div
     class={cn("flex h-full min-w-0 items-center pl-4 transition-opacity max-md:pl-1", !focused && "opacity-60")}
   >

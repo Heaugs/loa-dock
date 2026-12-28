@@ -16,7 +16,12 @@ fn main() {
     let clean = raw.trim().trim_start_matches(['v', 'V']);
     println!("cargo:rustc-env=APP_BUILD_VERSION={clean}");
 
-    tauri_build::build();
+    let attributes = tauri_build::Attributes::new();
+    #[cfg(windows)]
+    let attributes = attributes.windows_attributes(
+        tauri_build::WindowsAttributes::new().app_manifest(LOA_DOCK_MANIFEST),
+    );
+    tauri_build::try_build(attributes).expect("tauri-build failed");
 
     #[cfg(windows)]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

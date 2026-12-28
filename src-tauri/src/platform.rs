@@ -16,6 +16,9 @@ use std::{
 #[cfg(windows)]
 use tauri::{AppHandle, Url, Webview, Window};
 
+mod corner;
+pub use corner::*;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -1446,97 +1449,6 @@ pub fn clip_webview(wv: &Webview, rects: Option<Vec<ClipRect>>) {
     });
 }
 
-/// Logical size of the rounded top-left corner of the content area. `ui/src/home/app.svelte` draws a
-/// circle of the same size, which stays inside this curve.
-#[cfg(any(windows, test))]
-const CONTENT_CORNER: f64 = 16.0;
-/// How far the curve's control points reach toward the corner. 0.55 draws a circle; more is squarer.
-#[cfg(any(windows, test))]
-const CONTENT_CORNER_PULL: f64 = 0.7;
-
-/// Bezier points of the squircle corner in physical pixels, from the left edge to the top edge.
-#[cfg(any(windows, test))]
-fn content_corner(scale: f64) -> [(i32, i32); 4] {
-    let size = (CONTENT_CORNER * scale).round() as i32;
-    let control = (CONTENT_CORNER * (1.0 - CONTENT_CORNER_PULL) * scale).round() as i32;
-    [(0, size), (0, control), (control, 0), (size, 0)]
-}
-
-#[cfg(windows)]
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(dc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn DeleteDC(dc: *mut std::ffi::c_void) -> i32;
-    fn BeginPath(dc: *mut std::ffi::c_void) -> i32;
-    fn EndPath(dc: *mut std::ffi::c_void) -> i32;
-    fn MoveToEx(dc: *mut std::ffi::c_void, x: i32, y: i32, previous: *mut [i32; 2]) -> i32;
-    fn LineTo(dc: *mut std::ffi::c_void, x: i32, y: i32) -> i32;
-    fn PolyBezierTo(dc: *mut std::ffi::c_void, points: *const [i32; 2], count: u32) -> i32;
-    fn CloseFigure(dc: *mut std::ffi::c_void) -> i32;
-    fn PathToRegion(dc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn EqualRgn(a: *mut std::ffi::c_void, b: *mut std::ffi::c_void) -> i32;
-    fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut std::ffi::c_void;
-    fn DeleteObject(object: *mut std::ffi::c_void) -> i32;
-}
-
-/// Region with only the top-left corner rounded, or null. `outset` moves its edge outward by that many pixels. The caller owns it. The other edges lie beyond any
-/// window, so growing the window never cuts the page before the next layout.
-#[cfg(windows)]
-unsafe fn content_region(scale: f64, outset: i32) -> *mut std::ffi::c_void {
-    const FAR: i32 = i16::MAX as i32;
-    let dc = CreateCompatibleDC(std::ptr::null_mut());
-    if dc.is_null() {
-        return dc;
-    }
-    let [start, curve @ ..] = content_corner(scale).map(|(x, y)| [x - outset, y - outset]);
-    BeginPath(dc);
-    MoveToEx(dc, start[0], start[1], std::ptr::null_mut());
-    PolyBezierTo(dc, curve.as_ptr(), curve.len() as u32);
-    LineTo(dc, FAR, -outset);
-    LineTo(dc, FAR, FAR);
-    LineTo(dc, -outset, FAR);
-    CloseFigure(dc);
-    EndPath(dc);
-    let region = PathToRegion(dc);
-    DeleteDC(dc);
-    region
-}
-
-/// Rounds the top-left corner of a webview in the content area, so the window shows behind it.
-/// Cheap to call on every layout: it changes nothing until the display scale does.
-#[cfg(windows)]
-pub fn round_content_corner(wv: &Webview) {
-    use std::ffi::c_void;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
-        fn GetWindowRgn(hwnd: *mut c_void, region: *mut c_void) -> i32;
-        fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
-    }
-
-    // Home draws its own smooth corner, which this hard edge must not cut.
-    let outset = i32::from(wv.label() == crate::HOME_LABEL);
-    let _ = wv.with_webview(move |pw| unsafe {
-        let mut parent = Default::default();
-        if pw.controller().ParentWindow(&mut parent).is_err() {
-            return;
-        }
-        let region = content_region(f64::from(GetDpiForWindow(parent.0).max(96)) / 96.0, outset);
-        if region.is_null() {
-            return;
-        }
-        let current = CreateRectRgn(0, 0, 0, 0);
-        // GetWindowRgn returns 0 when the window has no region.
-        let unchanged = GetWindowRgn(parent.0, current) != 0 && EqualRgn(current, region) != 0;
-        DeleteObject(current);
-        // Windows owns the region once SetWindowRgn succeeds.
-        if unchanged || SetWindowRgn(parent.0, region, 1) == 0 {
-            DeleteObject(region);
-        }
-    });
-}
-
 #[cfg(windows)]
 pub fn focus_visible_webview(
     wv: &Webview,
@@ -1623,43 +1535,6 @@ mod webview_preview_tests {
         jpeg.resize(MAX_PREVIEW_BYTES + 1, 0);
         jpeg[MAX_PREVIEW_BYTES - 1..].copy_from_slice(&[0xff, 0xd9]);
         assert!(!is_jpeg_preview(&jpeg));
-    }
-
-    #[test]
-    fn the_content_corner_scales_and_stays_a_squircle() {
-        assert_eq!(content_corner(1.0), [(0, 16), (0, 5), (5, 0), (16, 0)]);
-        assert_eq!(content_corner(1.5), [(0, 24), (0, 7), (7, 0), (24, 0)]);
-        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
-            let [start, a, b, end] = content_corner(scale);
-            // Mirrored on the diagonal, so both edges curve alike.
-            assert_eq!((start, a), ((end.1, end.0), (b.1, b.0)));
-            assert_eq!(f64::from(start.1), (CONTENT_CORNER * scale).round());
-            // The middle of the curve is nearer the corner than a circle of the same size.
-            let middle = f64::from(start.0 + 3 * a.0 + 3 * b.0 + end.0) / 8.0;
-            assert!(middle > 0.0 && middle < CONTENT_CORNER * scale * 0.2929);
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_content_region_cuts_only_the_top_left_corner() {
-        #[link(name = "gdi32")]
-        extern "system" {
-            fn PtInRegion(region: *mut std::ffi::c_void, x: i32, y: i32) -> i32;
-        }
-        for (scale, outset) in [(1.0, 0), (1.0, 1), (1.25, 0), (1.5, 1), (2.0, 0)] {
-            let (width, height) = ((1220.0 * scale) as i32, (756.0 * scale) as i32);
-            unsafe {
-                let region = content_region(scale, outset);
-                assert!(!region.is_null());
-                let inside = |x, y| PtInRegion(region, x, y) != 0;
-                assert!(!inside(0, 0) && !inside(1, 1), "scale {scale}");
-                let size = content_corner(scale)[0].1;
-                assert!(inside(size, 0) && inside(0, size) && inside(size / 2, size / 2));
-                assert!(inside(width - 1, 0) && inside(0, height - 1) && inside(width - 1, height - 1));
-                DeleteObject(region);
-            }
-        }
     }
 
     #[test]

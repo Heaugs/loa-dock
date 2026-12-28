@@ -11,7 +11,7 @@ pnpm --dir ui build
 
 | Page | WebView label | Source |
 |---|---|---|
-| `sidebar.html` | `sidebar` (60px wide and as tall as the window; native `title` tooltips; see the menu contract) | `src/sidebar/` |
+| `sidebar.html` | `sidebar` (64px wide and as tall as the window; native `title` tooltips; see the menu contract) | `src/sidebar/` |
 | `titlebar.html` | `titlebar` (44px high, right of the sidebar; sub-tabs, history, address bar, version button and update flow) | `src/titlebar/` |
 | `home.html` | `home` (created when Home opens, destroyed when it closes) | `src/home/` |
 | `editor.html` | `app-editor` (created on open, destroyed on close) | `src/editor/` |
@@ -26,8 +26,9 @@ live in `src-tauri/src/*.js`, not here.
   then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
 - **Home:** has no capability and no IPC. It must not import `src/lib/tauri.ts`; theme, accent and language reach it
   through localStorage and `storage` events. While it shows, `rail-state-changed` has `home: true` and an empty `activeId`.
-- **Page corner:** Windows clips the content WebViews to a rounded top-left corner (`round_content_corner`) and the window
-  shows behind it. `--rail` must match `chrome_color` in `lib.rs`; the titlebar reports the theme with `set_chrome_theme`.
+- **Page corner:** the sidebar and titlebar draw the 1px line around the page. On Windows a small click-through window
+  (`src-tauri/src/platform/corner.rs`) rounds the corner where they meet; on Linux it stays square. `--rail` and `--border`
+  must match `corner_colors` in `lib.rs`; the titlebar reports the theme with `set_chrome_theme`.
 - **Sub-tabs:** `src-tauri/src/site_tabs.rs` owns them. `rail-state-changed` carries only each site's `tabCount`;
   `site-tabs-changed` sends the active site's strip to the titlebar. The titlebar commands act on the active site only.
 - **New windows:** `decide_new_window` (`security.rs`) decides. A link to a pinned website opens a sub-tab there; at the
@@ -36,7 +37,7 @@ live in `src-tauri/src/*.js`, not here.
   drag and maximize. Do not add `data-tauri-drag-region`: Tauri's script for it needs
   window permissions that the capability does not grant.
 - **App menu:** `open_app_menu` widens the sidebar WebView, `reveal_app_menu` clips it to the rail plus the menu,
-  and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 60px is cut off.
+  and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 64px is cut off.
   On Linux `clip_webview` does not clip (it only raises the sidebar), so the whole widened sidebar covers the page and part of the titlebar while the menu is open.
 - **Theme:** `mode-watcher` keeps the mode in localStorage and syncs the WebViews through `storage` events.
 - **Language:** `config.json` `language` (`en` or `pt-BR`, default `en`) is the source of truth. `set_language` saves it

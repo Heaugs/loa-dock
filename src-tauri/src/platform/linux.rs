@@ -244,9 +244,6 @@ pub fn clip_webview(wv: &Webview, rects: Option<Vec<ClipRect>>) {
     });
 }
 
-/// There is no window clipping here, so websites keep a square corner. Home rounds its own with CSS.
-pub fn round_content_corner(_wv: &Webview) {}
-
 /// The window has no system border and the webviews cover it, so they start the edge drags.
 unsafe fn attach_window_resize(view: Ptr) {
     let edge_at = |view: Ptr, event: Ptr| unsafe {
