@@ -15,7 +15,7 @@
 <Button
   variant="ghost"
   size="icon-sm"
-  class="text-muted-foreground relative overflow-hidden max-md:size-6"
+  class="text-muted-foreground relative size-7 overflow-hidden max-md:size-6"
   title={hint}
   aria-label={hint}
   onclick={() => toggleMode()}

@@ -1,5 +1,5 @@
 <!--
-  Custom window caption, 56px high like the sidebar is wide: sub-tabs of the active website, its address and the window controls.
+  Custom window caption, 44px high: sub-tabs of the active website, its address and the window controls.
   Dragging and double-click run on mousedown because the native move loop swallows the second click. The empty
   area does not use `data-tauri-drag-region`: that script needs window permissions this WebView is denied.
 -->
@@ -155,7 +155,7 @@
     <Button
       variant="ghost"
       size="xs"
-      class="text-muted-foreground ml-1 h-7 shrink-0 px-2 tabular-nums"
+      class="text-muted-foreground ml-1 h-6 shrink-0 px-1.5 tabular-nums"
       title={t("titlebar.resetZoom", { zoom })}
       aria-label={t("titlebar.resetZoom", { zoom })}
       onclick={() => invoke("reset_active_zoom").catch(() => {})}>{zoom}%</Button
@@ -168,7 +168,7 @@
   {/if}
   <span class="sr-only" role="status">{announcer.message}</span>
 
-  <Separator orientation="vertical" class="my-4" />
+  <Separator orientation="vertical" class="my-3" />
   <div
     class={cn("flex h-full shrink-0 items-center transition-opacity", !focused && "opacity-60")}
     role="group"
@@ -181,7 +181,7 @@
         variant="ghost"
         size="icon-sm"
         class={cn(
-          "text-muted-foreground max-md:size-6",
+          "text-muted-foreground size-7 max-md:size-6",
           pinned &&
             "text-foreground bg-[color-mix(in_srgb,var(--dock-accent)_24%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_32%,transparent)] dark:hover:bg-[color-mix(in_srgb,var(--dock-accent)_32%,transparent)]",
         )}
@@ -194,7 +194,7 @@
         <PinIcon class={cn("size-4 transition-transform duration-200", !pinned && "rotate-45")} />
       </Button>
     </div>
-    <Separator orientation="vertical" class="my-4" />
+    <Separator orientation="vertical" class="my-3" />
     <Button
       variant="ghost"
       class="h-full w-11 rounded-none"

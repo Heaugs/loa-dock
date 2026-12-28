@@ -55,7 +55,7 @@
 	{#if tabs.hoveredTab === value}
 		<div
 			class={cn(
-				"bg-accent peer-focus-visible:ring-ring absolute inset-y-0 z-1 my-auto h-8 w-full rounded-md opacity-0 transition-opacity duration-300 peer-focus-visible:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-inset",
+				"bg-accent peer-focus-visible:ring-ring absolute inset-y-0 z-1 my-auto h-7 w-full rounded-md opacity-0 transition-opacity duration-300 peer-focus-visible:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-inset",
 				tabs.isHovered && "opacity-100"
 			)}
 			in:receive={motion("hover", 300)}

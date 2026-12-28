@@ -111,7 +111,7 @@
   <Button
     variant="ghost"
     size="icon-sm"
-    class="text-muted-foreground max-md:size-6"
+    class="text-muted-foreground size-7 max-md:size-6"
     title={t("titlebar.backHint")}
     aria-label={t("titlebar.back")}
     disabled={!canGoBack}
@@ -122,7 +122,7 @@
   <Button
     variant="ghost"
     size="icon-sm"
-    class="text-muted-foreground max-md:size-6"
+    class="text-muted-foreground size-7 max-md:size-6"
     title={t("titlebar.forwardHint")}
     aria-label={t("titlebar.forward")}
     disabled={!canGoForward}
@@ -133,7 +133,7 @@
   <Button
     variant="ghost"
     size="icon-sm"
-    class="text-muted-foreground max-md:size-6 max-[30rem]:hidden"
+    class="text-muted-foreground size-7 max-md:size-6 max-[30rem]:hidden"
     title={t("sidebar.reloadHint")}
     aria-label={t("sidebar.reload")}
     aria-busy={loading}
@@ -143,7 +143,7 @@
   </Button>
   <div
     class={cn(
-      "bg-muted/60 has-[input:focus]:border-ring has-[input:focus]:ring-ring/40 has-[input:focus]:bg-background ml-1 flex h-8 w-60 min-w-0 items-center gap-1.5 overflow-hidden rounded-full border pr-0.5 pl-2.5 transition-[width,background-color,border-color,box-shadow] duration-200 ease-out has-[input:focus]:w-96 has-[input:focus]:ring-2 max-lg:w-44 max-lg:has-[input:focus]:w-72 max-md:w-32 max-md:has-[input:focus]:w-48 max-[30rem]:w-24 max-[30rem]:has-[input:focus]:w-32",
+      "bg-muted/60 has-[input:focus]:border-ring has-[input:focus]:ring-ring/40 has-[input:focus]:bg-background ml-1 flex h-7 w-60 min-w-0 items-center gap-1.5 overflow-hidden rounded-full border pr-0.5 pl-2.5 transition-[width,background-color,border-color,box-shadow] duration-200 ease-out has-[input:focus]:w-96 has-[input:focus]:ring-2 max-lg:w-44 max-lg:has-[input:focus]:w-72 max-md:w-32 max-md:has-[input:focus]:w-48 max-[30rem]:w-24 max-[30rem]:has-[input:focus]:w-32",
       invalid && "border-destructive! ring-destructive/30!",
     )}
     data-slot="input-group"
@@ -182,7 +182,7 @@
       variant="ghost"
       size="xs"
       class={cn(
-        "text-muted-foreground h-6 min-w-6 rounded-full px-1",
+        "text-muted-foreground h-5.5 min-w-5.5 rounded-full px-1",
         copyStatus === "common.copied" && "text-success px-2",
         copyStatus === "common.copyFailed" && "text-destructive px-2",
       )}

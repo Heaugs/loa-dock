@@ -101,7 +101,7 @@
 <Button
   variant="ghost"
   size="icon-sm"
-  class="text-muted-foreground mx-1 max-md:size-6"
+  class="text-muted-foreground mx-1 size-7 max-md:size-6"
   title={t(tabs.canCreate ? "titlebar.newTabHint" : "titlebar.tabLimit")}
   aria-label={t("titlebar.newTab")}
   aria-keyshortcuts="Control+T"
