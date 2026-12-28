@@ -145,13 +145,23 @@ fn clean_title(raw: &str) -> Option<String> {
     (!title.is_empty() && title != "about:blank").then_some(title)
 }
 
-/// Drops the website's name from the end of a page title: whatever follows the last ` | `, or what follows
-/// another separator when it names the site or its address. Never leaves the tab without a label.
+/// Drops the website's name from the end of a page title: whatever follows the last ` | `, ` • `, ` · ` or
+/// ` — `, or what follows a hyphen or en dash when it names the site or its address. Never leaves the tab
+/// without a label.
 fn tab_label<'a>(title: &'a str, site: &AppConfigEntry, page: &Url) -> &'a str {
     if title == site.name {
         return title;
     }
-    if let Some((label, _)) = title.rsplit_once(" | ") {
+    let before_last = |separator: &str| {
+        let (label, brand) = title.rsplit_once(separator)?;
+        (!label.trim().is_empty()).then_some((label, brand))
+    };
+    // The longest label is the one before the last of these separators.
+    let shortened = [" | ", " • ", " · ", " — "]
+        .into_iter()
+        .filter_map(before_last)
+        .max_by_key(|(label, _)| label.len());
+    if let Some((label, _)) = shortened {
         return label;
     }
     let configured = site.url.parse::<Url>().ok();
@@ -168,9 +178,9 @@ fn tab_label<'a>(title: &'a str, site: &AppConfigEntry, page: &Url) -> &'a str {
                     text == host || host.rsplit('.').nth(1) == Some(text.as_str())
                 })
     };
-    [" - ", " – ", " — ", " · ", " • "]
+    [" - ", " – "]
         .into_iter()
-        .filter_map(|separator| title.rsplit_once(separator))
+        .filter_map(before_last)
         .find(|(_, brand)| is_brand(brand))
         .map_or(title, |(label, _)| label)
 }
@@ -975,7 +985,27 @@ mod tests {
             ("Character - Something Unrelated", "Character - Something Unrelated"),
             ("Maxroll - Lost Ark builds", "Maxroll - Lost Ark builds"),
         ]);
-        check("LOA | Tools", "https://tools.example/", &[("LOA | Tools", "LOA | Tools")]);
+        check("Neria", "https://neria.lol/", &[
+            // These separators need no matching name.
+            ("Raids • Anything", "Raids"),
+            ("Raids · Anything", "Raids"),
+            ("Raids — Anything", "Raids"),
+            // Only the last one counts, whichever it is.
+            ("Aegir • Logs • Neria", "Aegir • Logs"),
+            ("Aegir | Logs · Neria", "Aegir | Logs"),
+            ("Aegir · Logs | Neria", "Aegir · Logs"),
+            ("Aegir • Hard — Logs", "Aegir • Hard"),
+            ("Aegir — Logs - Hard", "Aegir"),
+            ("• Neria", "• Neria"),
+            ("· Neria", "· Neria"),
+            ("— Neria", "— Neria"),
+            (" • Neria", " • Neria"),
+            ("Raids•Neria", "Raids•Neria"),
+            ("Raids – Anything", "Raids – Anything"),
+        ]);
+        for name in ["LOA | Tools", "LOA • Tools", "LOA · Tools", "LOA — Tools"] {
+            check(name, "https://tools.example/", &[(name, name)]);
+        }
         // The page can be on another host than the configured one; both names count.
         site.url = "https://www.maxroll.gg/lost-ark".to_owned();
         assert_eq!(tab_label("Login - Other", &site, &url("https://other.example/")), "Login");
@@ -984,9 +1014,9 @@ mod tests {
         let mut st = state();
         let page = url("https://maxroll.gg/lost-ark/honing");
         st.record_url(SITE, &page);
-        st.record_title(SITE, &page, "Honing  | Maxroll");
+        st.record_title(SITE, &page, "Honing  • Maxroll");
         let tab = &build_site_tabs(&st).tabs[0];
-        assert_eq!((tab.title.as_str(), tab.label.as_str()), ("Honing | Maxroll", "Honing"));
+        assert_eq!((tab.title.as_str(), tab.label.as_str()), ("Honing • Maxroll", "Honing"));
     }
 
     #[test]
