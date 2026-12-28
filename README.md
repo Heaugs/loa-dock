@@ -61,6 +61,7 @@ Configured in `config.json` on first launch. If that file cannot be read later, 
 ## Features
 
 - **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after an idle timeout (60s by default, or 60s when minimized/in tray) to free memory, while tabs marked **Keep alive** stay ready in the background.
+- **Home page:** The button at the top of the sidebar opens it. It is closed, not hidden, when you open a website, so it uses no memory in the background.
 - **Tabs inside each website:** The titlebar shows the open tabs of the active website, up to 12. Each website returns to the tab you used last, and the sidebar icon shows a count when more than one is open.
   - Middle-click, `Ctrl+Click` and links that open a new window get their own tab when they lead to one of your websites. Other links still open in your browser.
   - Background tabs sleep on the same timers and reopen where they were. **Keep alive** covers only a website's first tab.

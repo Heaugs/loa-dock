@@ -6,6 +6,7 @@
 export const rustPtBR: Record<string, string> = {
   // Announcements
   "Switched to {}": "{} selecionado",
+  "Opened Home": "Início aberto",
   "Moved {app_name} to position {}": "{app_name} movido para a posição {}",
   "Removed {}": "{} removido",
   "Added {name}": "{name} adicionado",

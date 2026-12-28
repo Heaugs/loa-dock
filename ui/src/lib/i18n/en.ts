@@ -24,6 +24,10 @@ export const en = {
   "sidebar.suspended": "Suspended",
   "sidebar.tabCount": "{count} open tabs",
 
+  "home.title": "Home",
+  "home.cat": "Dancing cat",
+  "home.message": "idk what to put here yet",
+
   "menu.label": "Website options",
   "menu.page": "Page",
   "menu.reload": "Reload",

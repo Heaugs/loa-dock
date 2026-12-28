@@ -49,6 +49,8 @@ pub struct TabStateInfo {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RailState {
+    /// Home is showing; `active_id` is empty then.
+    pub home: bool,
     pub active_id: String,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -188,7 +190,13 @@ pub struct AppState {
     pub editor_close: EditorCloseRecovery,
     pub overlay_backdrop: OverlayBackdrop,
     pub editor_revealed: bool,
+    /// Empty while Home is showing.
     pub active_id: String,
+    pub home: bool,
+    /// Site that Home replaced, restored at the next start.
+    pub site_before_home: String,
+    /// Theme of the sidebar and titlebar.
+    pub light_theme: bool,
     pub next_gen: u64,
     pub minimized: bool,
     pub shutting_down: bool,
@@ -592,6 +600,7 @@ pub fn build_rail_state(st: &AppState) -> RailState {
     };
 
     RailState {
+        home: st.home,
         active_id: st.active_id.clone(),
         can_go_back,
         can_go_forward,
@@ -707,6 +716,9 @@ pub(crate) mod tests {
             overlay_backdrop: OverlayBackdrop::default(),
             editor_revealed: false,
             active_id: active_id.to_string(),
+            home: false,
+            site_before_home: String::new(),
+            light_theme: false,
             next_gen: 3,
             minimized: false,
             shutting_down: false,

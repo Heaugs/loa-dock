@@ -42,7 +42,7 @@ use crate::{
         attach_shortcut_hook, attach_zoom_hook, capture_webview_preview, clip_webview, copy_text_to_clipboard,
         focus_visible_webview, hide_window_reliable, is_window_really_visible,
         open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
-        post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
+        post_webview_message, resume_webview, round_content_corner, set_keep_alive_low_memory, show_window_reliable,
         suspend_webview, trim_process_working_set, ClipRect, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
@@ -79,6 +79,8 @@ const TITLEBAR_HEIGHT: f64 = 44.0;
 const TITLEBAR_LABEL: &str = "titlebar";
 const SIDEBAR_LABEL: &str = "sidebar";
 const EDITOR_LABEL: &str = "app-editor";
+/// Main page of the app. Website labels always end in `-<n>`, so none can match it.
+const HOME_LABEL: &str = "home";
 const NIOME_DISCORD_URL: &str =
     "https://discord.com/channels/1174544914139328572/1538943409069359254/1567752978859958283";
 const OVERLAY_REVEAL_TIMEOUT: Duration = Duration::from_millis(280);
@@ -277,6 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn chrome_colors_match_the_stylesheet() {
+        let css = include_str!("../../ui/src/app.css");
+        let rails: Vec<_> = css
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("--rail: #")?.strip_suffix(';'))
+            .map(|hex| u32::from_str_radix(hex, 16).unwrap())
+            .collect();
+        let value = |light| {
+            let tauri::window::Color(r, g, b, a) = chrome_color(light);
+            assert_eq!(a, 255);
+            u32::from_be_bytes([0, r, g, b])
+        };
+        assert_eq!(rails, [value(true), value(false)]);
+    }
+
+    #[test]
+    fn home_has_no_capability_or_window_action() {
+        for source in [
+            include_str!("../capabilities/titlebar.json"),
+            include_str!("../capabilities/sidebar.json"),
+            include_str!("../capabilities/editor.json"),
+        ] {
+            let capability: serde_json::Value = serde_json::from_str(source).unwrap();
+            let webviews = capability["webviews"].as_array().unwrap();
+            assert!(webviews.iter().all(|label| label != HOME_LABEL && label != "*"));
+        }
+        for action in ["drag", "toggle-maximize", "minimize", "close"] {
+            assert!(!can_run_window_action(HOME_LABEL, action));
+        }
+    }
+
+    #[test]
     fn sidebar_clip_keeps_the_rail_and_scales_the_menu() {
         assert_eq!(sidebar_clip(1.0, None).len(), 1);
         let area = MenuArea {
@@ -331,6 +365,16 @@ mod tests {
             None
         );
         assert_eq!(visible_restore_size(true, Some(size)), Some(size));
+    }
+}
+
+/// `--rail` in `ui/src/app.css`: the surface of the sidebar and titlebar, also painted behind the rounded
+/// corner of the page.
+fn chrome_color(light: bool) -> tauri::window::Color {
+    if light {
+        tauri::window::Color(241, 241, 244, 255)
+    } else {
+        tauri::window::Color(20, 20, 24, 255)
     }
 }
 
@@ -421,6 +465,12 @@ fn place_webview(wv: &Webview, position: LogicalPosition<f64>, size: LogicalSize
             size: size.into(),
         },
     );
+}
+
+/// Fits a website, Home or the editor to the content area.
+fn place_content(wv: &Webview, logical: LogicalSize<f64>) {
+    place_webview(wv, content_origin(), content_size(logical));
+    round_content_corner(wv);
 }
 
 fn resize_sidebar(sidebar: &Webview, size: LogicalSize<f64>) -> tauri::Result<()> {
@@ -554,12 +604,9 @@ fn persist_session_state(app: &AppHandle) {
         let st = lock_state(&shared);
         let state = SessionState {
             version: 1,
-            last_active_app_id: if st.active_id.is_empty() {
-                None
-            } else {
-                Some(st.active_id.clone())
-            },
+            last_active_app_id: st.session_site().cloned(),
             window: st.window_bounds,
+            light_theme: st.light_theme,
         };
         (st.config_dir.clone(), state)
     };
@@ -615,7 +662,7 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
             (None, None)
         } else {
             (
-                st.active_label().cloned(),
+                st.content_label(),
                 st.editor_view.as_ref().map(|_| st.editor_revealed),
             )
         }
@@ -623,12 +670,13 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
 
     if let Some(label) = active_label {
         if let Some(wv) = app.get_webview(&label) {
-            place_webview(&wv, content_origin(), content_size(logical));
+            place_content(&wv, logical);
         }
     }
 
     if let Some((revealed, editor)) = editor_revealed.zip(app.get_webview(EDITOR_LABEL)) {
         let _ = set_webview_bounds(&editor, editor_bounds(logical, revealed));
+        round_content_corner(&editor);
     }
 }
 
@@ -640,7 +688,7 @@ fn resize_webview_to_window(app: &AppHandle, wv: &Webview) {
             }
             let scale = window.scale_factor().unwrap_or(1.0);
             let logical = phys.to_logical::<f64>(scale);
-            place_webview(wv, content_origin(), content_size(logical));
+            place_content(wv, logical);
         }
     }
 }
@@ -732,10 +780,11 @@ fn add_chrome_webview(
     } else {
         "sidebar.html"
     };
+    let light = lock_state(&window.state::<SharedState>()).light_theme;
     let webview = add_child_webview(
         window,
         WebviewBuilder::new(label, WebviewUrl::App(page.into()))
-            .background_color(tauri::window::Color(20, 20, 24, 255))
+            .background_color(chrome_color(light))
             .additional_browser_args(BROWSER_ARGS)
             .disable_drag_drop_handler()
             .zoom_hotkeys_enabled(false),
@@ -1155,6 +1204,7 @@ fn add_app_webview(
         content_origin().into(),
         content_size(logical).into(),
     )?;
+    round_content_corner(&wv);
     attach_app_hooks(app, id.to_owned(), &wv);
     #[cfg(windows)]
     {
@@ -1270,7 +1320,123 @@ fn settle_spawned_tab(app: &AppHandle, id: &str, label: &str) {
     }
 }
 
-/// Shows the active tab and powers down the others. Activations run on several threads at once, so this
+/// Creates or closes the Home webview to match the state. It exists only while Home is visible, so it uses no
+/// memory otherwise. Runs on the UI thread, outside any webview callback, see `show_active_tab`.
+fn sync_home(app: &AppHandle) {
+    let (wanted, light) = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        (st.home && !st.minimized && !st.shutting_down, st.light_theme)
+    };
+    let existing = app.get_webview(HOME_LABEL);
+    if !wanted {
+        if let Some(wv) = existing {
+            close_app_webview(&wv);
+            trim_process_working_set();
+        }
+        return;
+    }
+    if let Some(wv) = existing {
+        resize_webview_to_window(app, &wv);
+        let _ = wv.show();
+        let _ = wv.set_focus();
+        return;
+    }
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    let Some(size) = window.inner_size().ok().filter(|size| size.width > 0 && size.height > 0) else {
+        return;
+    };
+    let logical = size.to_logical::<f64>(window.scale_factor().unwrap_or(1.0));
+    let created = add_child_webview(
+        &window,
+        WebviewBuilder::new(HOME_LABEL, WebviewUrl::App("home.html".into()))
+            .background_color(chrome_color(light))
+            .additional_browser_args(BROWSER_ARGS)
+            .disable_drag_drop_handler()
+            .zoom_hotkeys_enabled(false),
+        content_origin().into(),
+        content_size(logical).into(),
+    );
+    match created {
+        Ok(wv) => {
+            round_content_corner(&wv);
+            attach_shortcut_hook(app, &wv, false, current_app_count, execute_shortcut);
+            attach_process_failed_hook(app, HOME_LABEL.to_owned(), &wv, |app, _, report| {
+                recover_home(app, report);
+            });
+            let _ = wv.set_focus();
+        }
+        Err(error) => log_warn(format!("Could not open Home: {error}")),
+    }
+}
+
+/// Reopens Home after its process died, a few times at most.
+fn recover_home(app: &AppHandle, report: ProcessFailedReport) {
+    if !report.is_render_process && !report.is_browser_process {
+        return;
+    }
+    let summary = format!("Home process failed (kind={})", report.kind_name);
+    let _ = record_crash_report("WEBVIEW2_PROCESS_FAILED", &summary, &summary);
+    let retry = lock_state(&app.state::<SharedState>())
+        .chrome_recovery
+        .entry(HOME_LABEL)
+        .or_default()
+        .start(false);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(wv) = handle.get_webview(HOME_LABEL) {
+            close_app_webview(&wv);
+        }
+    });
+    if retry {
+        let app = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || sync_home(&handle));
+        });
+    }
+}
+
+/// Switches the content area to Home. The website it replaces sleeps on the usual timer.
+fn show_home(app: &AppHandle) {
+    let shared = app.state::<SharedState>();
+    if lock_state(&shared).editor_view.is_some() {
+        close_editor_overlay(app, false);
+    }
+    let (opened, immediate_hibernate) = {
+        let mut st = lock_state(&shared);
+        let opened = st.open_home(Instant::now());
+        (opened, st.config.hibernate_after_secs == 0)
+    };
+    emit_rail_state(app);
+    sync_window_title(app);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_active_tab(&handle));
+
+    let Some(opened) = opened else {
+        return;
+    };
+    if opened.timer_started {
+        shared.hibernate_cvar.notify_one();
+    }
+    emit_rail_announcement(app, "Opened Home");
+    if immediate_hibernate {
+        hibernate_replaced_tab(app, &opened.previous);
+    }
+}
+
+/// With a sleep timer of 0, the tab that was just replaced closes at once.
+fn hibernate_replaced_tab(app: &AppHandle, tab: &str) {
+    if hibernate_tab(app, tab, |st, id| is_hibernation_due(st, id, Instant::now())) {
+        trim_process_working_set();
+        emit_rail_state(app);
+    }
+}
+
+/// Shows the active tab or Home and powers down the others. Activations run on several threads at once, so this
 /// always runs on the UI thread and reads `active_id` there: whichever runs last matches the final state.
 fn show_active_tab(app: &AppHandle) {
     let shared = app.state::<SharedState>();
@@ -1299,6 +1465,12 @@ fn show_active_tab(app: &AppHandle) {
         (down, active)
     };
 
+    // What comes next is on screen before the previous page goes away.
+    let home = lock_state(&shared).home;
+    if home {
+        sync_home(app);
+    }
+
     for (app_id, label) in to_power_down {
         power_down_tab(app, &app_id, &label);
     }
@@ -1319,6 +1491,9 @@ fn show_active_tab(app: &AppHandle) {
             let _ = wv.show();
             let _ = wv.set_focus();
         }
+    }
+    if !home {
+        sync_home(app);
     }
 
     emit_rail_state(app);
@@ -1469,12 +1644,7 @@ fn activate_tab(
 
     if immediate_hibernate {
         if let Some(old_id) = previous {
-            if hibernate_tab(app, &old_id, |st, id| {
-                is_hibernation_due(st, id, Instant::now())
-            }) {
-                trim_process_working_set();
-                emit_rail_state(app);
-            }
+            hibernate_replaced_tab(app, &old_id);
         }
     }
     Ok(())
@@ -1642,6 +1812,7 @@ fn on_window_minimized(app: &AppHandle, hide_to_tray: bool) {
     for (app_id, label) in to_power_down {
         power_down_tab(app, &app_id, &label);
     }
+    sync_home(app);
 
     emit_rail_state(app);
     if suspend_sidebar {
@@ -1710,7 +1881,11 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
         }
         emit_titlebar_maximized(app);
 
-        activate_app(app, &active_id, None, false);
+        if lock_state(&shared).home {
+            show_active_tab(app);
+        } else {
+            activate_app(app, &active_id, None, false);
+        }
     }
 
     // WebView2 resume and tray action dispatch run in order on the UI thread.
@@ -1896,9 +2071,7 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
             let mut st = lock_state(&shared);
             let closed_generation = st.begin_editor_close();
             let active_label = if !st.minimized {
-                st.active_label()
-                    .filter(|label| !st.power_low.contains(*label))
-                    .cloned()
+                st.content_label().filter(|label| !st.power_low.contains(label))
             } else {
                 None
             };
@@ -2017,6 +2190,7 @@ fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_genera
             return None;
         }
         set_webview_bounds(&editor, bounds).ok()?;
+        round_content_corner(&editor);
         editor.show().ok()?;
         // Wry cannot report where a webview is on Linux.
         #[cfg(windows)]
@@ -2036,7 +2210,7 @@ fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_genera
                 if !st.overlay_is_current(overlay_generation) {
                     return;
                 }
-                st.active_label().cloned()
+                st.content_label()
             };
             if !focused {
                 close_editor_overlay(&handle, true);
@@ -2092,11 +2266,10 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
             st.editor_generation += 1;
             st.editor_picked_read_files.clear();
             let overlay_generation = st.overlay_backdrop.generation;
-            let capture = st.active_label()
-                .filter(|label| {
-                    opening && label.as_str() != EDITOR_LABEL && !st.power_low.contains(*label)
-                })
-                .map(|label| (label.clone(), overlay_generation));
+            let capture = st
+                .content_label()
+                .filter(|label| opening && !st.power_low.contains(label))
+                .map(|label| (label, overlay_generation));
             let pending_reveal =
                 (!st.editor_revealed).then_some((overlay_generation, st.editor_generation));
             (false, capture, opening, pending_reveal)
@@ -2159,6 +2332,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
                 return;
             }
         };
+        round_content_corner(&editor);
         let _ = editor.set_zoom(DEFAULT_ZOOM);
         attach_shortcut_hook(app, &editor, false, current_app_count, execute_shortcut);
         attach_process_failed_hook(
@@ -3220,6 +3394,14 @@ async fn switch_app(app: AppHandle, caller: Webview, id: String) {
     activate_app(&app, &id, None, false);
 }
 
+#[tauri::command]
+async fn open_home(app: AppHandle, caller: Webview) {
+    if caller.label() != SIDEBAR_LABEL {
+        return;
+    }
+    show_home(&app);
+}
+
 fn resolve_app_current_url(app: &AppHandle, id: &str) -> Option<Url> {
     let entry = find_config_app(app, id)?;
     let (live_label, saved_url) = {
@@ -3431,7 +3613,12 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
             reset_app_to_home(app, &active_id);
         }
         ShortcutAction::NewTab => {
-            if let Err(error) = open_new_tab(app, &current_active_id(app), None) {
+            let site = current_active_id(app);
+            // Home has no tabs.
+            if site.is_empty() {
+                return;
+            }
+            if let Err(error) = open_new_tab(app, &site, None) {
                 show_tab_error(app, error);
             }
         }
@@ -3449,8 +3636,13 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
         ShortcutAction::FocusUrlBar => {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
-                if lock_state(&handle.state::<SharedState>()).minimized {
-                    return;
+                {
+                    let shared = handle.state::<SharedState>();
+                    let st = lock_state(&shared);
+                    // Home has no address.
+                    if st.minimized || st.home {
+                        return;
+                    }
                 }
                 if let Some(titlebar) = handle.get_webview(TITLEBAR_LABEL) {
                     let _ = titlebar.set_focus();
@@ -3465,7 +3657,7 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
                 if action == ShortcutAction::ToggleAlwaysOnTop
                     && matches!(
                         label.as_str(),
-                        TITLEBAR_LABEL | SIDEBAR_LABEL | EDITOR_LABEL
+                        TITLEBAR_LABEL | SIDEBAR_LABEL | EDITOR_LABEL | HOME_LABEL
                     )
                 {
                     toggle_window_pin(&handle);
@@ -3902,6 +4094,23 @@ fn toggle_window_pin(app: &AppHandle) {
     }
 }
 
+/// The pages own the theme, so the titlebar reports it: the window itself shows behind the rounded corner.
+#[tauri::command]
+fn set_chrome_theme(app: AppHandle, caller: Webview, light: bool) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    let _ = caller.window().set_background_color(Some(chrome_color(light)));
+    let changed = {
+        let shared = app.state::<SharedState>();
+        let mut st = lock_state(&shared);
+        std::mem::replace(&mut st.light_theme, light) != light
+    };
+    if changed {
+        persist_session_state(&app);
+    }
+}
+
 #[tauri::command]
 fn toggle_always_on_top(app: AppHandle, caller: Webview) {
     if caller.label() != TITLEBAR_LABEL {
@@ -4103,6 +4312,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             get_titlebar_state,
             titlebar_action,
             toggle_always_on_top,
+            set_chrome_theme,
             reset_active_zoom,
             get_working_set_mb,
             sleep_all_inactive_tabs,
@@ -4116,6 +4326,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             reload_active_tab,
             get_rail_state,
             switch_app,
+            open_home,
             reload_app,
             open_app_menu,
             reveal_app_menu,
@@ -4165,7 +4376,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 .title(branding.name)
                 .decorations(false)
                 .shadow(true)
-                .background_color(DARK_BG);
+                .background_color(chrome_color(session.light_theme));
             let saved_bounds = session.window.filter(|bounds| {
                 app.available_monitors().is_ok_and(|monitors| {
                     monitors.iter().any(|monitor| {
@@ -4217,6 +4428,9 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     overlay_backdrop: Default::default(),
                     editor_revealed: false,
                     active_id: String::new(),
+                    home: startup_plan.is_empty(),
+                    site_before_home: String::new(),
+                    light_theme: session.light_theme,
                     next_gen: 0,
                     minimized: false,
                     shutting_down: false,
@@ -4286,6 +4500,8 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 titlebar_origin(),
                 titlebar_size(initial_logical),
             )?;
+            // Shows Home when no website is pinned.
+            sync_home(app.handle());
 
             // GTK gives no webview the keyboard at startup, so shortcuts would need a click first.
             #[cfg(target_os = "linux")]

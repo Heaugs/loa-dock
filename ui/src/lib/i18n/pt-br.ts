@@ -25,6 +25,10 @@ export const ptBR: Record<keyof typeof en, string> = {
   "sidebar.suspended": "Suspenso",
   "sidebar.tabCount": "{count} abas abertas",
 
+  "home.title": "Início",
+  "home.cat": "Gato dançando",
+  "home.message": "não sei oq botar aqui ainda",
+
   "menu.label": "Opções do site",
   "menu.page": "Página",
   "menu.reload": "Recarregar",

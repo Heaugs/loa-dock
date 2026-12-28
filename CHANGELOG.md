@@ -6,9 +6,11 @@ All notable changes to **LOA Dock** are documented in this file.
 
 ### Added
 - **Tabs inside each website:** Open up to 12 tabs per website from the titlebar (`Ctrl+T`, `Ctrl+W`). Background tabs sleep on the usual timers and reopen where they were (`src-tauri/src/site_tabs.rs`).
+- **Home page:** A button at the top of the sidebar opens the main page of LOA Dock. It only uses memory while it is open, and LOA Dock still starts on your last website.
 - **Address bar:** See, edit (`Ctrl+L`) and copy the address of the active tab. Only `http://` and `https://` addresses open.
 
 ### Changed
+- **Rounded page corner:** On Windows the page now has a rounded top-left corner, and the sidebar and titlebar form one surface around it in the light and dark themes.
 - **Links that open a new window:** Middle-click, `Ctrl+Click` and `target="_blank"` links to one of your websites now open a new tab instead of replacing the current page. At 12 tabs nothing opens and the titlebar says why.
 - **Layout:** The sidebar is now 48px wide and fills the full window height, with the titlebar beside it. Back and forward moved from the sidebar to the titlebar, next to reload and the address. You can also drag the window by the empty area of the sidebar.
 - **Titlebar:** Now 44px high, without the app name and icon. The sidebar already marks the active website and shows a count when it has more than one tab.

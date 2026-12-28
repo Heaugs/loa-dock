@@ -12,6 +12,6 @@ export default defineConfig({
     // Every page must run under `script-src 'self'; style-src 'self'`.
     modulePreload: { polyfill: false },
     assetsInlineLimit: 0,
-    rollupOptions: { input: ["sidebar.html", "titlebar.html", "editor.html"] },
+    rollupOptions: { input: ["sidebar.html", "titlebar.html", "editor.html", "home.html"] },
   },
 });

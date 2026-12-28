@@ -88,6 +88,13 @@ pub struct Activation {
     pub timer_started: bool,
 }
 
+/// What `AppState::open_home` changed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HomeOpened {
+    pub previous: String,
+    pub timer_started: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClosedTab {
     /// WebView to destroy; `None` when the tab was asleep.
@@ -249,23 +256,63 @@ impl AppState {
         }
         let site_changed = self.active_id != site;
         self.active_id = site.to_owned();
+        self.home = false;
         let tab = self.active_tab().to_owned();
         self.inactive_since.remove(&tab);
 
         let previous = (before != tab).then_some(before);
-        let timer_started = previous.as_ref().is_some_and(|old| {
-            let starts = !is_keep_alive_state(self, old) && self.live_labels.contains_key(old);
-            if starts {
-                self.inactive_since.insert(old.clone(), now);
-            }
-            starts
-        });
+        let timer_started = previous
+            .as_ref()
+            .is_some_and(|old| self.start_sleep_timer(old, now));
         Ok(Activation {
             tab,
             previous,
             site_changed,
             timer_started,
         })
+    }
+
+    /// Replaces the active site with Home, which has no tabs, and starts the sleep timer of its tab.
+    /// `None` when Home was already showing.
+    pub fn open_home(&mut self, now: Instant) -> Option<HomeOpened> {
+        if self.home {
+            return None;
+        }
+        let previous = self.active_tab().to_owned();
+        self.home = true;
+        self.site_before_home = std::mem::take(&mut self.active_id);
+        let timer_started = self.start_sleep_timer(&previous, now);
+        Some(HomeOpened {
+            previous,
+            timer_started,
+        })
+    }
+
+    /// Site to reopen at the next start.
+    pub fn session_site(&self) -> Option<&String> {
+        let site = if self.home {
+            &self.site_before_home
+        } else {
+            &self.active_id
+        };
+        (!site.is_empty()).then_some(site)
+    }
+
+    /// WebView in the content area: Home or the active tab, unless that one is asleep.
+    pub fn content_label(&self) -> Option<String> {
+        if self.home {
+            Some(crate::HOME_LABEL.to_owned())
+        } else {
+            self.active_label().cloned()
+        }
+    }
+
+    fn start_sleep_timer(&mut self, tab: &str, now: Instant) -> bool {
+        let starts = !is_keep_alive_state(self, tab) && self.live_labels.contains_key(tab);
+        if starts {
+            self.inactive_since.insert(tab.to_owned(), now);
+        }
+        starts
     }
 
     /// Forgets a tab and picks its neighbor. A site always keeps at least one tab.
@@ -649,6 +696,75 @@ mod tests {
             assert!(follow_new_window(&mut st, SITE, link).is_none(), "{link}");
         }
         assert_eq!((st.tab_count(SITE), st.active_tab()), (1, SITE));
+    }
+
+    #[test]
+    fn home_replaces_the_active_site_and_starts_its_sleep_timer() {
+        let mut st = state();
+        let start = Instant::now();
+        let second = open(&mut st, SITE);
+        let label = st.live_labels[&second].clone();
+        assert_eq!(st.content_label(), Some(label.clone()));
+
+        let opened = st.open_home(start).unwrap();
+        assert_eq!(opened, HomeOpened { previous: second.clone(), timer_started: true });
+        assert!(st.open_home(start).is_none());
+        assert_eq!(st.content_label().as_deref(), Some(crate::HOME_LABEL));
+        assert_eq!(st.session_site().map(String::as_str), Some(SITE));
+        assert!(st.active_label().is_none() && !st.is_active_tab(&second));
+
+        // The titlebar gets no tabs, history or zoom, and no website is marked active.
+        let rail = build_rail_state(&st);
+        assert!(rail.home && rail.active_id.is_empty());
+        assert!(!rail.can_go_back && !rail.can_go_forward && rail.zoom_percent == 100);
+        assert!(rail.tabs.iter().all(|tab| tab.status != TabPowerStatus::Active));
+        assert!(build_site_tabs(&st).tabs.is_empty());
+
+        // Normal hibernation applies to the site left behind, and one still loading goes to the background.
+        let later = start + Duration::from_secs(st.config.hibernate_after_secs);
+        assert!(collect_due_hibernations(&st, later).contains(&second));
+        assert_eq!(st.settle_spawned_tab(&second, &label), SpawnedTab::Background);
+    }
+
+    #[test]
+    fn leaving_home_returns_to_the_last_tab_of_the_site() {
+        let mut st = state();
+        let second = open(&mut st, SITE);
+        st.open_home(Instant::now()).unwrap();
+        assert!(st.activate_tab("missing", TabTarget::LastActive, Instant::now()).is_err());
+        assert!(st.home);
+
+        let back = st.activate_tab(SITE, TabTarget::LastActive, Instant::now()).unwrap();
+        assert_eq!(back.tab, second);
+        assert!(back.site_changed && !back.timer_started && !st.home);
+        assert!(!st.inactive_since.contains_key(&second));
+        assert_eq!(st.session_site().map(String::as_str), Some(SITE));
+        assert!(!build_rail_state(&st).home);
+    }
+
+    #[test]
+    fn home_keeps_a_kept_alive_site_awake() {
+        let mut st = make_test_state("neria");
+        wake(&mut st, "neria");
+        assert!(!st.open_home(Instant::now()).unwrap().timer_started);
+        assert!(st.inactive_since.is_empty() && st.live_labels.contains_key("neria"));
+        // Minimizing on Home has no active tab to put to sleep.
+        st.minimized = true;
+        mark_minimized_active_tab(&mut st, Instant::now());
+        assert!(st.inactive_since.is_empty());
+    }
+
+    #[test]
+    fn a_site_named_home_is_not_mistaken_for_the_home_page() {
+        let mut st = state();
+        let mut site = st.config.apps[0].clone();
+        site.id = crate::HOME_LABEL.to_owned();
+        st.config.apps.push(site);
+        st.activate_tab(crate::HOME_LABEL, TabTarget::LastActive, Instant::now()).unwrap();
+        assert!(!st.home && !build_rail_state(&st).home);
+        assert_eq!(st.content_label(), None);
+        st.open_home(Instant::now()).unwrap();
+        assert!(!st.is_active_tab(crate::HOME_LABEL));
     }
 
     #[test]

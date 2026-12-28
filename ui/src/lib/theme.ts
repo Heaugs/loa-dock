@@ -12,9 +12,11 @@ export const ACCENT_PRESETS: { label: MessageKey; value: string }[] = [
   { label: "color.violet", value: "#a855f7" },
 ];
 
+export const ACCENT_KEY = "loa-dock-accent";
+
 /** Paints the accent in this page. config.json owns the value; localStorage only seeds the next first paint. */
 export function applyAccent(color: string) {
   if (!/^#[0-9a-f]{6}$/i.test(color)) return;
   document.documentElement.style.setProperty("--dock-accent", color);
-  localStorage.setItem("loa-dock-accent", color);
+  localStorage.setItem(ACCENT_KEY, color);
 }

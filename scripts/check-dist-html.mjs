@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 
 const dist = new URL("../dist/", import.meta.url);
-for (const page of ["sidebar.html", "titlebar.html", "editor.html"]) {
+for (const page of ["sidebar.html", "titlebar.html", "editor.html", "home.html"]) {
   const html = readFileSync(new URL(page, dist), "utf8");
   const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(scripts.some(([, attributes]) => attributes.includes('type="module"')), `${page}: no module script`);

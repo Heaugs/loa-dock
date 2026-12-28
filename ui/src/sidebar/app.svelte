@@ -8,6 +8,7 @@
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { ModeWatcher } from "mode-watcher";
+  import HomeIcon from "@lucide/svelte/icons/layout-grid";
   import LoaderIcon from "@lucide/svelte/icons/loader-circle";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import RotateIcon from "@lucide/svelte/icons/rotate-cw";
@@ -25,7 +26,9 @@
   const ITEM_STRIDE = 40; // 32px button + 8px gap
 
   let tabs = $state.raw<Tab[]>([]);
+  /** Null while Home is showing. */
   let activeId = $state<string | null>(null);
+  let home = $state(false);
   let draggedId = $state<string | null>(null);
   let drop = $state<{ id: string; after: boolean } | null>(null);
   let list = $state<HTMLUListElement | null>(null);
@@ -58,7 +61,8 @@
     if (!state || !Array.isArray(state.tabs)) return;
     const focusedId = (document.activeElement as HTMLElement | null)?.dataset.id;
     tabs = state.tabs;
-    activeId = state.activeId || (state.tabs[0]?.id ?? null);
+    home = state.home;
+    activeId = home ? null : state.activeId || (state.tabs[0]?.id ?? null);
     applyAccent(state.accentColor);
     applyLanguage(state.language);
     // Moving a node while reordering drops its focus.
@@ -79,7 +83,14 @@
     if (id) tick().then(() => appButton(id)?.scrollIntoView({ block: "nearest" }));
   });
 
+  function selectHome() {
+    home = true;
+    activeId = null;
+    invoke("open_home");
+  }
+
   function selectApp(id: string) {
+    home = false;
     activeId = id;
     invoke("switch_app", { id });
   }
@@ -145,7 +156,9 @@
         applyRailState(payload);
       }),
       listen<string>("active-app-changed", ({ payload }) => {
-        if (typeof payload === "string") activeId = payload;
+        if (typeof payload !== "string") return;
+        home = false;
+        activeId = payload;
       }),
       listen<string>("rail-announcement", ({ payload }) => {
         if (typeof payload === "string") announce(fromRust(payload));
@@ -158,14 +171,42 @@
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
-<!-- The first icon is centered on the 44px titlebar; the last action is as far from the bottom edge. -->
+<!-- Home is centered on the 44px titlebar; the last action is as far from the bottom edge. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail flex h-full w-12 flex-col items-center gap-2 border-r pb-1.5"
+  class="bg-rail flex h-full w-12 flex-col items-center gap-2 pb-1.5"
   aria-label={t("sidebar.navigation")}
   onmousedown={onMouseDown}
 >
-  <div class="relative min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
+  <div class="relative flex w-full justify-center pt-1.5">
+    <span
+      class={cn(
+        "bg-dock-accent absolute top-3.5 left-0 h-4 w-[3px] rounded-r-full transition-opacity duration-200 ease-out forced-colors:bg-[Highlight]",
+        !home && "opacity-0",
+      )}
+      aria-hidden="true"
+    ></span>
+    <button
+      type="button"
+      class={cn(
+        "focus-visible:ring-ring flex size-8 items-center justify-center rounded-lg border transition-[transform,background-color,border-color,color] outline-none focus-visible:ring-2 active:scale-95",
+        home
+          ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
+          : "bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border-transparent",
+      )}
+      title={t("home.title")}
+      aria-label={t("home.title")}
+      aria-current={home ? "page" : undefined}
+      onclick={selectHome}
+    >
+      <HomeIcon class="size-4" />
+    </button>
+  </div>
+
+  <Separator class="w-5!" />
+
+  <!-- The padding leaves room for the first badge; the margin takes it back from the gap. -->
+  <div class="relative -mt-1.5 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
         "bg-dock-accent absolute top-3.5 left-0 h-4 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
@@ -292,6 +333,7 @@
       title={t("sidebar.reloadHint")}
       aria-label={t("sidebar.reload")}
       aria-busy={activeLoading}
+      disabled={!activeId}
       onclick={() => activeId && invoke("reload_app", { id: activeId })}
     >
       <RotateIcon class={cn("size-4", activeLoading && "text-dock-accent animate-spin")} />

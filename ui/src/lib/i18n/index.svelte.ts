@@ -12,11 +12,11 @@ export const LANGUAGES: { code: Language; label: string }[] = [
 ];
 
 const MESSAGES: Record<Language, Record<MessageKey, string>> = { en, "pt-BR": ptBR };
-const STORAGE_KEY = "loa-dock-language";
+export const LANGUAGE_KEY = "loa-dock-language";
 
 const isLanguage = (value: unknown): value is Language => value === "en" || value === "pt-BR";
 
-const stored = localStorage.getItem(STORAGE_KEY);
+const stored = localStorage.getItem(LANGUAGE_KEY);
 let current = $state<Language>(isLanguage(stored) ? stored : "en");
 
 export const i18n = {
@@ -30,7 +30,7 @@ export function applyLanguage(language: unknown) {
   if (!isLanguage(language)) return;
   current = language;
   document.documentElement.lang = language;
-  localStorage.setItem(STORAGE_KEY, language);
+  localStorage.setItem(LANGUAGE_KEY, language);
 }
 
 /** Text for `key` in the current language, with `{name}` placeholders filled from `params`. */

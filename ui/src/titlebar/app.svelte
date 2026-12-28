@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ModeWatcher } from "mode-watcher";
+  import { mode, ModeWatcher } from "mode-watcher";
   import CopyIcon from "@lucide/svelte/icons/copy";
   import MaximizeIcon from "@lucide/svelte/icons/square";
   import MinusIcon from "@lucide/svelte/icons/minus";
@@ -46,7 +46,13 @@
   });
 
   $effect(() => {
-    document.title = tab ? `${tab.name} — ${appName}` : appName;
+    const name = rail?.home ? t("home.title") : tab?.name;
+    document.title = name ? `${name} — ${appName}` : appName;
+  });
+
+  // Rust paints the window behind the rounded page corner. Follows the system theme too.
+  $effect(() => {
+    if (mode.current) invoke("set_chrome_theme", { light: mode.current === "light" });
   });
 
   function applyRail(state: RailState | null) {
@@ -82,7 +88,7 @@
       listen<SiteTabsState>("site-tabs-changed", ({ payload }) => (siteTabs = payload)),
       listen("focus-url-bar", () => urlBar?.focus()),
       listen<string>("active-app-changed", ({ payload }) => {
-        if (rail && typeof payload === "string") rail = { ...rail, activeId: payload };
+        if (rail && typeof payload === "string") rail = { ...rail, home: false, activeId: payload };
       }),
       listen<boolean>("titlebar-focused", ({ payload }) => {
         focusReceived = true;
@@ -123,11 +129,13 @@
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<header class="bg-rail flex h-full items-center border-b text-xs" onmousedown={onMouseDown}>
+<header class="bg-rail flex h-full items-center text-xs" onmousedown={onMouseDown}>
   <div
-    class={cn("flex h-full min-w-0 items-center pl-1 transition-opacity", !focused && "opacity-60")}
+    class={cn("flex h-full min-w-0 items-center pl-4 transition-opacity max-md:pl-1", !focused && "opacity-60")}
   >
-    {#if siteTabs?.tabs.length}
+    {#if rail?.home}
+      <span class="text-muted-foreground font-medium">{t("home.title")}</span>
+    {:else if siteTabs?.tabs.length}
       {#key siteTabs.siteId}
         <SiteTabs
           site={tab?.name ?? ""}
@@ -140,7 +148,7 @@
   </div>
   <div class="h-full min-w-6 flex-1 max-[30rem]:min-w-2" data-drag-region></div>
 
-  {#if page}
+  {#if page && !rail?.home}
     <UrlBar
       bind:this={urlBar}
       url={page.url}

@@ -42,6 +42,8 @@ export interface SiteTabsState {
 }
 
 export interface RailState {
+  /** Home is showing; `activeId` is empty then. */
+  home: boolean;
   activeId: string;
   canGoBack: boolean;
   canGoForward: boolean;

@@ -690,6 +690,9 @@ pub struct SessionState {
     pub last_active_app_id: Option<String>,
     #[serde(default)]
     pub window: Option<WindowBounds>,
+    /// Last theme of the sidebar and titlebar, so the window starts in the right color.
+    #[serde(default)]
+    pub light_theme: bool,
 }
 
 impl Default for SessionState {
@@ -698,6 +701,7 @@ impl Default for SessionState {
             version: default_schema_version(),
             last_active_app_id: None,
             window: None,
+            light_theme: false,
         }
     }
 }
@@ -2390,6 +2394,7 @@ mod tests {
                 height: 900,
                 maximized: false,
             }),
+            light_theme: true,
         };
         save_session_state(&dir, &state);
         let session_before = fs::read(dir.join(STATE_FILE_NAME)).unwrap();

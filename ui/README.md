@@ -1,6 +1,6 @@
 # LOA Dock UI
 
-Svelte 5 frontend for the three local WebViews. Vite builds one page per WebView into `../dist`, which
+Svelte 5 frontend for the four local WebViews. Vite builds one page per WebView into `../dist`, which
 Rust embeds at compile time. `dist/` is generated, so **build here before any `cargo` command**:
 
 ```powershell
@@ -13,6 +13,7 @@ pnpm --dir ui build
 |---|---|---|
 | `sidebar.html` | `sidebar` (48px wide and as tall as the window; native `title` tooltips; see the menu contract) | `src/sidebar/` |
 | `titlebar.html` | `titlebar` (44px high, right of the sidebar; sub-tabs, history, address bar, version button and update flow) | `src/titlebar/` |
+| `home.html` | `home` (created when Home opens, destroyed when it closes) | `src/home/` |
 | `editor.html` | `app-editor` (created on open, destroyed on close) | `src/editor/` |
 
 `src/lib/components/ui/` holds vendored shadcn-svelte components. Scripts injected into external websites
@@ -23,6 +24,10 @@ live in `src-tauri/src/*.js`, not here.
 - **IPC:** pages use `window.__TAURI__` through `src/lib/tauri.ts`. Rust checks the caller label on every command.
 - **Accent:** `config.json` `accentColor` is the source of truth. `set_accent_color` validates `#RRGGBB`, saves,
   then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
+- **Home:** has no capability and no IPC. It must not import `src/lib/tauri.ts`; theme, accent and language reach it
+  through localStorage and `storage` events. While it shows, `rail-state-changed` has `home: true` and an empty `activeId`.
+- **Page corner:** Windows clips the content WebViews to a rounded top-left corner (`round_content_corner`) and the window
+  shows behind it. `--rail` must match `chrome_color` in `lib.rs`; the titlebar reports the theme with `set_chrome_theme`.
 - **Sub-tabs:** `src-tauri/src/site_tabs.rs` owns them. `rail-state-changed` carries only each site's `tabCount`;
   `site-tabs-changed` sends the active site's strip to the titlebar. The titlebar commands act on the active site only.
 - **New windows:** `decide_new_window` (`security.rs`) decides. A link to a pinned website opens a sub-tab there; at the
