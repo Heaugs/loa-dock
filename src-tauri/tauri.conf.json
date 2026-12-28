@@ -1,6 +1,6 @@
 {
   "productName": "Arkesia",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "identifier": "com.local.dualwebapp",
   "build": {
     "frontendDist": "../dist",
