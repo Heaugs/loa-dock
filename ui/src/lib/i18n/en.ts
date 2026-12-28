@@ -27,6 +27,7 @@ export const en = {
   "sidebar.keepAlive": "Keep-alive",
   "sidebar.sleeping": "Sleeping",
   "sidebar.suspended": "Suspended",
+  "sidebar.tabCount": "{count} open tabs",
 
   "menu.label": "Website options",
   "menu.page": "Page",
@@ -46,6 +47,15 @@ export const en = {
 
   "titlebar.copyUrl": "Copy URL",
   "titlebar.copyUrlLabel": "Copy active app URL",
+  "titlebar.tabs": "Tabs open in {site}",
+  "titlebar.newTab": "New tab",
+  "titlebar.newTabHint": "New tab (Ctrl+T)",
+  "titlebar.tabLimit": "This website reached its tab limit",
+  "titlebar.closeTab": "Close {title}",
+  "titlebar.closeTabHint": "Close tab (Ctrl+W)",
+  "titlebar.navigation": "Page navigation",
+  "titlebar.address": "Website address",
+  "titlebar.addressHint": "Type an address and press Enter (Ctrl+L)",
   "titlebar.settingsSaved": "Settings saved. {warning}",
   "titlebar.controls": "Window controls",
   "titlebar.resetZoom": "Zoom {zoom}% — Click to reset to 100% (Ctrl+0)",

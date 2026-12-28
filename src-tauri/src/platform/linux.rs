@@ -413,6 +413,20 @@ unsafe fn event_key(event: Ptr) -> Option<u32> {
     xdg::virtual_key(keyval, keycode)
 }
 
+thread_local! {
+    /// Last tab key pressed in any webview and when. Opening or closing a tab moves the focus to another
+    /// webview, which then receives the repeats of the same key press.
+    static HELD_TAB_KEY: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
+}
+
+/// GDK does not mark key repeats. The time limit covers a release that went to another window.
+fn is_repeated_tab_key(vk: u32) -> bool {
+    let now = Instant::now();
+    HELD_TAB_KEY
+        .replace(Some((vk, now)))
+        .is_some_and(|(key, at)| key == vk && now.duration_since(at) < Duration::from_secs(1))
+}
+
 pub fn attach_shortcut_hook<C, F>(
     app: &AppHandle,
     wv: &Webview,
@@ -441,6 +455,7 @@ pub fn attach_shortcut_hook<C, F>(
         let pin_held = Rc::new(Cell::new(false));
         let release_pin = pin_held.clone();
         connect_event(view, c"key-release-event", move |_, event| {
+            HELD_TAB_KEY.set(None);
             if event_key(event) == Some(PIN_KEY) {
                 release_pin.set(false);
             }
@@ -478,6 +493,9 @@ pub fn attach_shortcut_hook<C, F>(
             };
             let handled = action.is_some();
             if let Some(action) = action {
+                if action.ignores_key_repeat() && is_repeated_tab_key(vk) {
+                    return true;
+                }
                 run_key(action);
             }
             handled
@@ -549,7 +567,7 @@ unsafe extern "C" fn history_changed(_list: Ptr, _added: Ptr, _removed: Ptr, dat
     );
 }
 
-pub fn attach_history_hook<F>(app: &AppHandle, app_id: String, wv: &Webview, on_history: F)
+pub fn attach_history_hook<F>(app: &AppHandle, tab_id: String, wv: &Webview, on_history: F)
 where
     F: Fn(&AppHandle, &str, bool, bool) + Send + Sync + 'static,
 {
@@ -565,7 +583,7 @@ where
             callback,
             HistoryHook {
                 view,
-                on_change: Box::new(move |back, forward| on_history(&app, &app_id, back, forward)),
+                on_change: Box::new(move |back, forward| on_history(&app, &tab_id, back, forward)),
             },
         );
     });

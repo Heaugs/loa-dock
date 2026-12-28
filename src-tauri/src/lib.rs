@@ -4,6 +4,7 @@ mod icons;
 mod logging;
 mod platform;
 mod security;
+mod site_tabs;
 mod tray;
 mod updater;
 
@@ -45,6 +46,7 @@ use crate::{
         suspend_webview, trim_process_working_set, ClipRect, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
+    site_tabs::{build_site_tabs, is_web_url, site_of, Activation, SiteTabsState, TabTarget},
     tray::{refresh_tray_menu, setup_tray, TrayAction},
     updater::{
         check_latest_release, download_and_verify_update, launch_installer, InstallUpdateResult,
@@ -71,7 +73,7 @@ const SIDEBAR_WIDTH: f64 = 64.0;
 /// Extra sidebar width while the right-click menu is open. Keep in sync with `app-menu.svelte`.
 const APP_MENU_SPACE: f64 = 224.0;
 // Height of the custom in-app title bar (replaces the native Windows caption, PWA-style).
-const TITLEBAR_HEIGHT: f64 = 32.0;
+const TITLEBAR_HEIGHT: f64 = 40.0;
 const TITLEBAR_LABEL: &str = "titlebar";
 const SIDEBAR_LABEL: &str = "sidebar";
 const EDITOR_LABEL: &str = "app-editor";
@@ -262,10 +264,10 @@ mod tests {
 
     #[test]
     fn chrome_layout_keeps_fractional_logical_space_at_high_dpi() {
-        let window = PhysicalSize::new(161_u32, 81_u32).to_logical::<f64>(2.5);
+        let window = PhysicalSize::new(161_u32, 101_u32).to_logical::<f64>(2.5);
         assert_eq!(
             titlebar_size(window).to_physical::<u32>(2.5),
-            PhysicalSize::new(161, 80)
+            PhysicalSize::new(161, 100)
         );
         assert_eq!(
             sidebar_size(window.height).to_physical::<u32>(2.5),
@@ -437,10 +439,11 @@ fn current_active_id(app: &AppHandle) -> String {
     id
 }
 
+/// Website for a site id or for any of its tab ids.
 fn find_config_app(app: &AppHandle, id: &str) -> Option<AppConfigEntry> {
     let shared = app.state::<SharedState>();
     let st = lock_state(&shared);
-    st.config.apps.iter().find(|a| a.id == id).cloned()
+    st.config.apps.iter().find(|a| a.id == site_of(id)).cloned()
 }
 
 fn emit_rail_state(app: &AppHandle) {
@@ -451,6 +454,13 @@ fn emit_rail_state(app: &AppHandle) {
     };
     let _ = app.emit_to(TITLEBAR_LABEL, "rail-state-changed", state.clone());
     let _ = app.emit_to("sidebar", "rail-state-changed", state);
+    emit_site_tabs(app);
+}
+
+/// Sends only the tab strip. Enough when a page changed its address or title.
+fn emit_site_tabs(app: &AppHandle) {
+    let state = build_site_tabs(&lock_state(&app.state::<SharedState>()));
+    let _ = app.emit_to(TITLEBAR_LABEL, "site-tabs-changed", state);
 }
 
 fn emit_rail_announcement(app: &AppHandle, message: impl Into<String>) {
@@ -527,13 +537,10 @@ fn persist_app_config(app: &AppHandle) {
 fn save_webview_url(app: &AppHandle, id: &str, label: &str) {
     let saved_url = app
         .get_webview(label)
-        .and_then(|wv| wv.url().ok())
-        .filter(|u| u.scheme() == "http" || u.scheme() == "https");
+        .and_then(|wv| wv.url().ok());
 
     if let Some(url) = saved_url {
-        let shared = app.state::<SharedState>();
-        let mut st = lock_state(&shared);
-        st.last_urls.insert(id.to_string(), url);
+        lock_state(&app.state::<SharedState>()).record_url(id, &url);
     }
 }
 
@@ -561,7 +568,7 @@ fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
             (None, None)
         } else {
             (
-                st.live_labels.get(&st.active_id).cloned(),
+                st.active_label().cloned(),
                 st.editor_view.as_ref().map(|_| st.editor_revealed),
             )
         }
@@ -621,8 +628,7 @@ fn hibernate_tab(app: &AppHandle, id: &str, eligible: impl Fn(&AppState, &str) -
 
     let saved_url = app
         .get_webview(&label)
-        .and_then(|wv| wv.url().ok())
-        .filter(|u| u.scheme() == "http" || u.scheme() == "https");
+        .and_then(|wv| wv.url().ok());
 
     let should_close = {
         let shared = app.state::<SharedState>();
@@ -630,13 +636,9 @@ fn hibernate_tab(app: &AppHandle, id: &str, eligible: impl Fn(&AppState, &str) -
         if !eligible(&st, id) {
             false
         } else if st.live_labels.get(id).map(|s| s.as_str()) == Some(label.as_str()) {
-            st.live_labels.remove(id);
-            st.inactive_since.remove(id);
-            st.power_low.remove(&label);
-            st.loading_tabs.remove(id);
-            st.nav_history.remove(id);
+            st.take_live_tab(id);
             if let Some(url) = saved_url {
-                st.last_urls.insert(id.to_string(), url);
+                st.record_url(id, &url);
             }
             true
         } else {
@@ -892,14 +894,8 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
         let (dead_label, was_active, recover) = {
             let shared = app.state::<SharedState>();
             let mut st = lock_state(&shared);
-            let lbl = st.live_labels.remove(target_id);
-            if let Some(ref l) = lbl {
-                st.power_low.remove(l);
-            }
-            st.inactive_since.remove(target_id);
-            st.loading_tabs.remove(target_id);
-            st.nav_history.remove(target_id);
-            let was_active = st.active_id == target_id && !st.minimized;
+            let lbl = st.take_live_tab(target_id);
+            let was_active = st.is_active_tab(target_id) && !st.minimized;
             let recover = was_active && st.allow_tab_recovery(target_id, Instant::now());
             (lbl, was_active, recover)
         };
@@ -915,10 +911,10 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
                 "Recovering active tab '{}' after WebView2 {}",
                 target_id, report.kind_name
             ));
-            activate_app(app, target_id, None, true);
+            activate_app(app, site_of(target_id), None, true);
             emit_rail_announcement(
                 app,
-                format!("Recovered {} after WebView crash (log saved)", target_id),
+                format!("Recovered {} after WebView crash (log saved)", site_of(target_id)),
             );
         } else {
             emit_rail_state(app);
@@ -929,30 +925,39 @@ fn handle_webview_process_failed(app: &AppHandle, target_id: &str, report: Proce
                 ));
                 emit_rail_announcement(
                     app,
-                    format!("{} keeps crashing and was closed. Reload it to try again.", target_id),
+                    format!("{} keeps crashing and was closed. Reload it to try again.", site_of(target_id)),
                 );
             }
         }
     }
 }
 
-fn attach_app_hooks(app: &AppHandle, app_id: String, wv: &Webview) {
-    let stored_factor = find_config_app(app, &app_id).and_then(|entry| entry.zoom_factor);
-    let zoom_id = app_id.clone();
+fn attach_app_hooks(app: &AppHandle, tab_id: String, wv: &Webview) {
+    let stored_factor = find_config_app(app, &tab_id).and_then(|entry| entry.zoom_factor);
+    let zoom_id = tab_id.clone();
+    let label = wv.label().to_owned();
     attach_zoom_hook(app, wv, stored_factor, move |app, label, factor| {
         store_app_zoom(app, &zoom_id, label, factor);
     });
     attach_shortcut_hook(app, wv, true, current_app_count, execute_shortcut);
-    attach_process_failed_hook(app, app_id.clone(), wv, handle_webview_process_failed);
-    attach_history_hook(app, app_id, wv, |handle, id, can_back, can_fwd| {
+    attach_process_failed_hook(app, tab_id.clone(), wv, handle_webview_process_failed);
+    attach_history_hook(app, tab_id, wv, move |handle, id, can_back, can_fwd| {
+        // In-page navigation changes the address without loading a page.
+        let url = handle.get_webview(&label).and_then(|wv| wv.url().ok());
         let changed = {
             let shared = handle.state::<SharedState>();
             let mut st = lock_state(&shared);
+            if st.live_labels.get(id) != Some(&label) {
+                return;
+            }
             let pair = (can_back, can_fwd);
-            st.nav_history.insert(id.to_string(), pair) != Some(pair)
+            let moved = url.is_some_and(|url| st.record_url(id, &url));
+            (st.nav_history.insert(id.to_string(), pair) != Some(pair), moved)
         };
-        if changed {
-            emit_rail_state(handle);
+        match changed {
+            (true, _) => emit_rail_state(handle),
+            (false, true) => emit_site_tabs(handle),
+            (false, false) => {}
         }
     });
 }
@@ -963,15 +968,32 @@ fn apply_custom_css(wv: &Webview, entry: &AppConfigEntry) {
     }
 }
 
+fn store_page_title(wv: &Webview, tab_id: &str, title: &str) {
+    let Ok(url) = wv.url() else {
+        return;
+    };
+    let app = wv.app_handle();
+    let changed = {
+        let shared = app.state::<SharedState>();
+        let mut st = lock_state(&shared);
+        st.live_labels.get(tab_id).map(String::as_str) == Some(wv.label())
+            && st.record_title(tab_id, &url, title)
+    };
+    if changed {
+        emit_site_tabs(app);
+    }
+}
+
 fn build_app_webview(
     app: &AppHandle,
-    app_id: String,
+    tab_id: String,
     label: &str,
     url: Url,
 ) -> WebviewBuilder<tauri::Wry> {
     let perm_handle = app.clone();
     let new_window_handle = app.clone();
     let load_handle = app.clone();
+    let title_id = tab_id.clone();
 
     WebviewBuilder::new(label, WebviewUrl::External(url))
         .background_color(DARK_BG)
@@ -982,22 +1004,41 @@ fn build_app_webview(
         .on_page_load(move |wv, payload| {
             // Started covers first paint; Finished restores the sheet if the page replaced it.
             if let Some(entry) =
-                find_config_app(&load_handle, &app_id).filter(|entry| !entry.custom_css.is_empty())
+                find_config_app(&load_handle, &tab_id).filter(|entry| !entry.custom_css.is_empty())
             {
                 apply_custom_css(&wv, &entry);
             }
-            let changed = {
+            let (loading_changed, moved, untitled) = {
                 let shared = load_handle.state::<SharedState>();
                 let mut st = lock_state(&shared);
-                match payload.event() {
-                    PageLoadEvent::Started => st.loading_tabs.insert(app_id.clone()),
-                    PageLoadEvent::Finished => st.loading_tabs.remove(&app_id),
+                // A closed or replaced WebView can still report its last events.
+                if st.live_labels.get(&tab_id).map(String::as_str) != Some(wv.label()) {
+                    return;
                 }
+                let moved = st.record_url(&tab_id, payload.url());
+                let loading_changed = match payload.event() {
+                    PageLoadEvent::Started => st.loading_tabs.insert(tab_id.clone()),
+                    PageLoadEvent::Finished => st.loading_tabs.remove(&tab_id),
+                };
+                let untitled = payload.event() == PageLoadEvent::Finished && !st.has_title(&tab_id);
+                (loading_changed, moved, untitled)
             };
-            if changed {
+            if loading_changed {
                 emit_rail_state(&load_handle);
+            } else if moved {
+                emit_site_tabs(&load_handle);
+            }
+            if untitled {
+                // There is no title event when the previous page had the same one, as when going back.
+                let (view, tab_id) = (wv.clone(), tab_id.clone());
+                let _ = wv.eval_with_callback("document.title", move |json| {
+                    if let Ok(title) = serde_json::from_str::<String>(&json) {
+                        store_page_title(&view, &tab_id, &title);
+                    }
+                });
             }
         })
+        .on_document_title_changed(move |wv, title| store_page_title(&wv, &title_id, &title))
         .on_permission_request(move |webview, kind| {
             #[cfg(windows)]
             if kind == tauri::webview::PermissionKind::FileSystemAccess {
@@ -1078,7 +1119,7 @@ fn add_app_webview(
                         st.config
                             .apps
                             .iter()
-                            .find(|entry| entry.id == current_id)
+                            .find(|entry| entry.id == site_of(&current_id))
                             .cloned()
                     })
                     .flatten()
@@ -1093,7 +1134,7 @@ fn add_app_webview(
                     .config
                     .apps
                     .iter_mut()
-                    .find(|entry| entry.id == link_id)
+                    .find(|entry| entry.id == site_of(&link_id))
                     .ok_or_else(|| "App entry not found.".to_owned())?;
                 if !Url::parse(&entry.url).is_ok_and(|u| is_persistent_read_files_eligible_url(&u))
                 {
@@ -1179,7 +1220,7 @@ fn show_active_tab(app: &AppHandle) {
     let shared = app.state::<SharedState>();
     let (to_power_down, active_to_show) = {
         let mut st = lock_state(&shared);
-        let active_id = st.active_id.clone();
+        let active_id = st.active_tab().to_owned();
         let minimized = st.minimized;
         let all_live: Vec<(String, String)> = st
             .live_labels
@@ -1215,6 +1256,9 @@ fn show_active_tab(app: &AppHandle) {
                     resume_webview(&wv);
                 }
             }
+            // Another tab of this site may have changed the zoom while this one was in the background.
+            let zoom = find_config_app(app, &app_id).and_then(|entry| entry.zoom_factor);
+            let _ = wv.set_zoom(zoom.unwrap_or(DEFAULT_ZOOM));
             resize_webview_to_window(app, &wv);
             let _ = wv.show();
             let _ = wv.set_focus();
@@ -1227,36 +1271,32 @@ fn show_active_tab(app: &AppHandle) {
 /// On Windows, never call this from a synchronous command: creating a WebView2 waits for the UI thread's
 /// message loop, which cannot finish while it is still inside the command's `WebResourceRequested` callback.
 fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sidebar: bool) {
-    let Some(entry) = find_config_app(app, id) else {
-        return;
-    };
+    // Only fails when the site was removed in the meantime.
+    let _ = activate_tab(app, id, TabTarget::LastActive, navigate_to, sync_sidebar);
+}
+
+/// Shows a sub-tab of `site`, waking or creating its webview. See `activate_app` for where it can run.
+fn activate_tab(
+    app: &AppHandle,
+    site: &str,
+    target: TabTarget,
+    navigate_to: Option<Url>,
+    sync_sidebar: bool,
+) -> Result<(), String> {
+    let entry = find_config_app(app, site).ok_or_else(|| "Website not found.".to_owned())?;
 
     let shared = app.state::<SharedState>();
 
     if lock_state(&shared).editor_view.is_some() {
         close_editor_overlay(app, false);
     }
-    let (prev_id, action, notify_watcher, immediate_hibernate) = {
+    let (activation, action, immediate_hibernate) = {
         let mut st = lock_state(&shared);
-        let prev = if st.active_id != id {
-            Some(st.active_id.clone())
-        } else {
-            None
-        };
-
-        st.active_id = id.to_string();
-        st.inactive_since.remove(id);
-
-        let mut notify = false;
-        if let Some(ref old_id) = prev {
-            if !is_keep_alive_state(&st, old_id) && st.live_labels.contains_key(old_id) {
-                st.inactive_since.insert(old_id.clone(), Instant::now());
-                notify = true;
-            }
-        }
+        let activation = st.activate_tab(site, target, Instant::now())?;
+        let id = &activation.tab;
 
         if let Some(ref url) = navigate_to {
-            st.last_urls.insert(id.to_string(), url.clone());
+            st.record_url(id, url);
         }
 
         let action = if let Some(existing_label) = st.live_labels.get(id).cloned() {
@@ -1278,7 +1318,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
             .or_else(|| entry.url.parse::<Url>().ok())
         {
             st.next_gen += 1;
-            let label = format!("{}-{}", entry.id, st.next_gen);
+            let label = format!("{id}-{}", st.next_gen);
             st.live_labels.insert(id.to_string(), label.clone());
             TabAction::Create { label, url }
         } else {
@@ -1286,13 +1326,22 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
         };
 
         let immediate = st.config.hibernate_after_secs == 0;
-        (prev, action, notify, immediate)
+        (activation, action, immediate)
     };
+    let Activation {
+        tab: id,
+        previous,
+        site_changed,
+        timer_started,
+    } = activation;
+    let id = id.as_str();
 
     let _ = app.emit_to(TITLEBAR_LABEL, "active-app-changed", entry.id.as_str());
+    // Creating a webview takes a moment, so show the new tab strip first.
+    emit_site_tabs(app);
     sync_window_title(app);
 
-    if notify_watcher {
+    if timer_started {
         shared.hibernate_cvar.notify_one();
     }
 
@@ -1306,7 +1355,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
                         let scale = window.scale_factor().unwrap_or(1.0);
                         let logical = phys.to_logical::<f64>(scale);
 
-                        if add_app_webview(app, &window, &entry.id, &label, url, logical).is_ok() {
+                        if add_app_webview(app, &window, id, &label, url, logical).is_ok() {
                             created = true;
                         }
                     }
@@ -1347,7 +1396,7 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
     }
 
     let handle = app.clone();
-    let spawned_id = entry.id.clone();
+    let spawned_id = id.to_owned();
     // Runs at once when already on the UI thread.
     let _ = app.run_on_main_thread(move || {
         if let Some(label) = spawned {
@@ -1356,14 +1405,14 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
         show_active_tab(&handle);
     });
 
-    if prev_id.is_some() {
+    if site_changed {
         log_info(format!("Switched active app to '{}' ({})", entry.id, entry.name));
         emit_rail_announcement(app, format!("Switched to {}", entry.name));
         persist_session_state(app);
     }
 
     if immediate_hibernate {
-        if let Some(old_id) = prev_id {
+        if let Some(old_id) = previous {
             if hibernate_tab(app, &old_id, |st, id| {
                 is_hibernation_due(st, id, Instant::now())
             }) {
@@ -1371,6 +1420,114 @@ fn activate_app(app: &AppHandle, id: &str, navigate_to: Option<Url>, sync_sideba
                 emit_rail_state(app);
             }
         }
+    }
+    Ok(())
+}
+
+/// Closes a sub-tab and destroys its webview. The last tab of a site stays open.
+fn close_tab(app: &AppHandle, tab: &str) -> Result<(), String> {
+    let site = site_of(tab);
+    let entry = find_config_app(app, site).ok_or_else(|| "Website not found.".to_owned())?;
+    let (closed, showing) = {
+        let shared = app.state::<SharedState>();
+        let mut st = lock_state(&shared);
+        let closed = st.close_tab(tab).ok_or_else(|| "Tab not found.".to_owned())?;
+        (closed, st.active_id == site)
+    };
+    if let Some(wv) = closed.label.and_then(|label| app.get_webview(&label)) {
+        close_app_webview(&wv);
+    }
+    if closed.was_active && showing {
+        activate_app(app, site, None, true);
+    }
+    if let Some(next) = closed.kept_alive {
+        keep_tab_awake(app, &next);
+    }
+    trim_process_working_set();
+    emit_rail_state(app);
+    emit_rail_announcement(app, format!("Closed a tab in {}", entry.name));
+    Ok(())
+}
+
+/// Keeps a background tab loaded after it inherited its site's keep alive.
+fn keep_tab_awake(app: &AppHandle, tab: &str) {
+    let shared = app.state::<SharedState>();
+    let label = {
+        let mut st = lock_state(&shared);
+        if st.is_active_tab(tab) || !is_keep_alive_state(&st, tab) {
+            return;
+        }
+        let label = st.live_labels.get(tab).cloned();
+        if let Some(label) = &label {
+            st.power_low.insert(label.clone());
+        }
+        label
+    };
+    match label.and_then(|label| app.get_webview(&label)) {
+        Some(wv) => {
+            resume_webview(&wv);
+            let _ = wv.hide();
+            set_keep_alive_low_memory(&wv, true);
+        }
+        None => {
+            let spawn = reserve_hidden_tab(&mut lock_state(&shared), tab);
+            if let Some((label, url)) = spawn {
+                spawn_hidden_tab(app, tab, &label, url);
+            }
+        }
+    }
+}
+
+/// Registers a webview for a sleeping background tab, before it is created without holding the lock.
+fn reserve_hidden_tab(st: &mut AppState, tab: &str) -> Option<(String, Url)> {
+    if st.minimized || st.is_active_tab(tab) || st.live_labels.contains_key(tab) || !st.has_tab(tab) {
+        return None;
+    }
+    let url = st.last_urls.get(tab).cloned().or_else(|| {
+        let site = st.config.apps.iter().find(|entry| entry.id == site_of(tab))?;
+        site.url.parse().ok()
+    })?;
+    st.next_gen += 1;
+    let label = format!("{tab}-{}", st.next_gen);
+    st.live_labels.insert(tab.to_owned(), label.clone());
+    st.power_low.insert(label.clone());
+    Some((label, url))
+}
+
+/// Creates the webview reserved by `reserve_hidden_tab`.
+fn spawn_hidden_tab(app: &AppHandle, tab: &str, label: &str, url: Url) {
+    let mut created = false;
+    if let Some(window) = app.get_window("main") {
+        if let Ok(phys) = window.inner_size() {
+            if phys.width > 0 && phys.height > 0 {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                let logical = phys.to_logical::<f64>(scale);
+                if add_app_webview(app, &window, tab, label, url, logical).is_ok() {
+                    created = true;
+                    // Usually hides it, unless the user opened this tab in the meantime.
+                    let handle = app.clone();
+                    let (tab, label) = (tab.to_owned(), label.to_owned());
+                    let _ =
+                        app.run_on_main_thread(move || settle_spawned_tab(&handle, &tab, &label));
+                }
+            }
+        }
+    }
+    if !created {
+        let shared = app.state::<SharedState>();
+        let mut st = lock_state(&shared);
+        if st.live_labels.get(tab).map(String::as_str) == Some(label) {
+            st.live_labels.remove(tab);
+            st.power_low.remove(label);
+        }
+    }
+}
+
+fn close_app_webview(wv: &Webview) {
+    if wv.close().is_err() {
+        // Retire the document even if the desktop runtime cannot remove the controller.
+        let _ = wv.hide();
+        let _ = wv.navigate(Url::parse("about:blank").expect("valid blank URL"));
     }
 }
 
@@ -1464,9 +1621,9 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
         let sidebar_was_low = st.power_low.contains("sidebar");
         let titlebar_was_low = st.power_low.contains(TITLEBAR_LABEL);
         let active = if was_minimized || sidebar_was_low || titlebar_was_low {
-            let id = st.active_id.clone();
-            st.inactive_since.remove(&id);
-            Some(id)
+            let tab = st.active_tab().to_owned();
+            st.inactive_since.remove(&tab);
+            Some(st.active_id.clone())
         } else {
             None
         };
@@ -1683,8 +1840,7 @@ fn close_editor_overlay(app: &AppHandle, focus_active: bool) {
             let mut st = lock_state(&shared);
             let closed_generation = st.begin_editor_close();
             let active_label = if !st.minimized {
-                st.live_labels
-                    .get(&st.active_id)
+                st.active_label()
                     .filter(|label| !st.power_low.contains(*label))
                     .cloned()
             } else {
@@ -1824,7 +1980,7 @@ fn reveal_editor_overlay(app: &AppHandle, overlay_generation: u64, editor_genera
                 if !st.overlay_is_current(overlay_generation) {
                     return;
                 }
-                st.live_labels.get(&st.active_id).cloned()
+                st.active_label().cloned()
             };
             if !focused {
                 close_editor_overlay(&handle, true);
@@ -1880,9 +2036,7 @@ fn open_editor_overlay(app: &AppHandle, mut view: EditorView) {
             st.editor_generation += 1;
             st.editor_picked_read_files.clear();
             let overlay_generation = st.overlay_backdrop.generation;
-            let capture = st
-                .live_labels
-                .get(&st.active_id)
+            let capture = st.active_label()
                 .filter(|label| {
                     opening && label.as_str() != EDITOR_LABEL && !st.power_low.contains(*label)
                 })
@@ -1990,7 +2144,7 @@ fn move_app_internal(app: &AppHandle, id: &str, delta: isize) -> Option<usize> {
 }
 
 fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
-    let (removed, live_label, next_active) = {
+    let (removed, live_labels, next_active) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.config.apps.len() <= 1 {
@@ -2000,16 +2154,8 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
             return Err("Website not found.".to_string());
         };
         let removed = st.config.apps.remove(pos);
-        let live_label = st.live_labels.remove(id);
-        if let Some(ref lbl) = live_label {
-            st.power_low.remove(lbl);
-        }
-        st.inactive_since.remove(id);
-        st.last_urls.remove(id);
+        let live_labels = st.reset_site_tabs(id);
         st.keep_alive_ids.remove(id);
-        st.loading_tabs.remove(id);
-        st.nav_history.remove(id);
-        st.tab_recoveries.remove(id);
 
         let next_active = if st.active_id == id {
             let next_idx = pos.min(st.config.apps.len() - 1);
@@ -2018,10 +2164,10 @@ fn remove_app_internal(app: &AppHandle, id: &str) -> Result<(), String> {
             None
         };
 
-        (removed, live_label, next_active)
+        (removed, live_labels, next_active)
     };
 
-    retire_file_context(app, &removed.url, live_label.as_deref(), true);
+    retire_file_context(app, &removed.url, &live_labels, true);
 
     persist_app_config(app);
     schedule_icon_sweep(app);
@@ -2518,43 +2664,34 @@ async fn link_loa_logs_db(
     }
 }
 
-fn retire_file_context(app: &AppHandle, previous_url: &str, live_label: Option<&str>, clear: bool) {
-    let live = live_label.and_then(|label| app.get_webview(label));
+/// Closes the webviews of a site, first revoking its file permission when `clear` is set.
+fn retire_file_context(app: &AppHandle, previous_url: &str, live_labels: &[String], clear: bool) {
+    let live: Vec<_> = live_labels
+        .iter()
+        .filter_map(|label| app.get_webview(label))
+        .collect();
     #[cfg(windows)]
     if clear {
         if let Ok(url) = Url::parse(previous_url) {
-            let profile_view = live
-                .clone()
-                .or_else(|| app.get_webview(TITLEBAR_LABEL))
-                .or_else(|| app.get_webview(SIDEBAR_LABEL))
-                .or_else(|| app.get_webview(EDITOR_LABEL));
-            if let Some(view) = profile_view {
-                platform::clear_file_permission(
-                    &view,
-                    url.origin().ascii_serialization(),
-                    live.is_some(),
-                );
+            let origin = url.origin().ascii_serialization();
+            for view in &live {
+                platform::clear_file_permission(view, origin.clone(), true);
+            }
+            if live.is_empty() {
+                let profile_view = [TITLEBAR_LABEL, SIDEBAR_LABEL, EDITOR_LABEL]
+                    .iter()
+                    .find_map(|label| app.get_webview(label));
+                if let Some(view) = profile_view {
+                    platform::clear_file_permission(&view, origin, false);
+                }
             }
         }
     }
     #[cfg(not(windows))]
     let _ = (previous_url, clear);
-    if let Some(wv) = live {
-        if wv.close().is_err() {
-            // Retire the document even if the desktop runtime cannot remove the controller.
-            let _ = wv.hide();
-            let _ = wv.navigate(Url::parse("about:blank").expect("valid blank URL"));
-        }
+    for wv in &live {
+        close_app_webview(wv);
     }
-}
-
-fn take_live_file_context(st: &mut AppState, id: &str) -> Option<String> {
-    let label = st.live_labels.remove(id)?;
-    st.power_low.remove(&label);
-    st.loading_tabs.remove(id);
-    st.nav_history.remove(id);
-    st.inactive_since.remove(id);
-    Some(label)
 }
 
 fn save_editor_icon(
@@ -2752,39 +2889,46 @@ fn finish_app_save(app: &AppHandle, pending: PendingAppSave) {
         name,
         is_new,
         keep_alive,
-        mut navigate_to,
+        navigate_to,
         retire,
         ..
     } = pending;
     let mut recreate_active = false;
     if let Some((previous_url, clear)) = retire {
-        let (label, active) = {
+        let origin_changed = navigate_to.as_ref().is_some_and(|url| {
+            Url::parse(&previous_url).is_ok_and(|old| old.origin() != url.origin())
+        });
+        let live: Vec<(String, String)> = {
+            let shared = app.state::<SharedState>();
+            let st = lock_state(&shared);
+            st.tab_ids(&id)
+                .into_iter()
+                .filter_map(|tab| Some((tab.clone(), st.live_labels.get(&tab)?.clone())))
+                .collect()
+        };
+        // Each tab reopens where it was.
+        for (tab, label) in &live {
+            save_webview_url(app, tab, label);
+        }
+        let labels = {
             let shared = app.state::<SharedState>();
             let mut st = lock_state(&shared);
-            let active = st.active_id == id;
-            (take_live_file_context(&mut st, &id), active)
+            let labels = if origin_changed {
+                // The other tabs belong to the previous website.
+                st.reset_site_tabs(&id)
+            } else {
+                st.take_live_site(&id)
+            };
+            recreate_active = st.active_id == id && !labels.is_empty();
+            labels
         };
-        if let Some(label) = &label {
-            recreate_active = active;
-            if navigate_to.is_none() {
-                navigate_to = app
-                    .get_webview(label)
-                    .and_then(|view| view.url().ok())
-                    .filter(|url| matches!(url.scheme(), "http" | "https"));
-            }
-        }
-        retire_file_context(app, &previous_url, label.as_deref(), clear);
+        retire_file_context(app, &previous_url, &labels, clear);
     }
-    let live_label = {
-        let shared = app.state::<SharedState>();
-        let st = lock_state(&shared);
-        st.live_labels.get(&id).cloned()
-    };
-    if let (Some(wv), Some(entry)) = (
-        live_label.and_then(|label| app.get_webview(&label)),
-        find_config_app(app, &id),
-    ) {
-        apply_custom_css(&wv, &entry);
+    let live_labels = lock_state(&app.state::<SharedState>()).live_site_labels(&id);
+    if let Some(entry) = find_config_app(app, &id) {
+        for wv in live_labels.iter().filter_map(|label| app.get_webview(label)) {
+            apply_custom_css(&wv, &entry);
+        }
     }
     sync_app_keep_alive(app, &id, Some(keep_alive), navigate_to.clone());
     if is_new || recreate_active {
@@ -2851,8 +2995,7 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         let to_retire: Vec<_> = changed
             .into_iter()
             .map(|(id, url)| {
-                st.last_urls.remove(&id);
-                (url, take_live_file_context(&mut st, &id))
+                (url, st.reset_site_tabs(&id))
             })
             .collect();
 
@@ -2877,8 +3020,8 @@ async fn reset_default_apps(app: AppHandle, caller: Webview) -> Result<(), Strin
         (to_retire, first_id)
     };
 
-    for (url, label) in to_retire {
-        retire_file_context(&app, &url, label.as_deref(), true);
+    for (url, labels) in to_retire {
+        retire_file_context(&app, &url, &labels, true);
     }
     persist_app_config(&app);
     sync_tray_menu(&app);
@@ -3026,13 +3169,14 @@ fn resolve_app_current_url(app: &AppHandle, id: &str) -> Option<Url> {
     let (live_label, saved_url) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
-        (st.live_labels.get(id).cloned(), st.last_urls.get(id).cloned())
+        let tab = st.active_tab_of(id);
+        (st.live_labels.get(tab).cloned(), st.last_urls.get(tab).cloned())
     };
 
     live_label
         .and_then(|label| app.get_webview(&label))
         .and_then(|wv| wv.url().ok())
-        .filter(|u| u.scheme() == "http" || u.scheme() == "https")
+        .filter(is_web_url)
         .or(saved_url)
         .or_else(|| entry.url.parse::<Url>().ok())
 }
@@ -3059,10 +3203,11 @@ fn reload_specific_app(app: &AppHandle, id: &str) {
         if st.minimized {
             return;
         }
-        let label = st.live_labels.get(id);
+        let tab = st.active_tab_of(id);
+        let label = st.live_labels.get(tab);
         let needs_activation = label.is_some_and(|label| {
-            is_suspended_background_tab(&st, id, label)
-                || (st.active_id == id && st.power_low.contains(label))
+            is_suspended_background_tab(&st, tab, label)
+                || (st.is_active_tab(tab) && st.power_low.contains(label))
         });
         (label.cloned(), needs_activation)
     };
@@ -3074,7 +3219,10 @@ fn reload_specific_app(app: &AppHandle, id: &str) {
     if needs_activation {
         activate_app(app, id, None, true);
         let shared = app.state::<SharedState>();
-        let label = lock_state(&shared).live_labels.get(id).cloned();
+        let label = {
+            let st = lock_state(&shared);
+            st.live_labels.get(st.active_tab_of(id)).cloned()
+        };
         let Some(active_wv) = label.and_then(|label| app.get_webview(&label)) else {
             return;
         };
@@ -3094,93 +3242,55 @@ fn sync_app_keep_alive(
     navigate_to: Option<Url>,
 ) -> Option<(bool, String)> {
     let shared = app.state::<SharedState>();
-    let (enabled, entry_name, power_change, existing_label, spawn_hidden) = {
+    // Keep alive applies to the first tab, a new address to the one the site is showing.
+    let (tab, enabled, entry_name, power_change, label, navigate_label, spawn_hidden) = {
         let mut st = lock_state(&shared);
-        let was_enabled = is_keep_alive_state(&st, id);
+        let tab = st.first_tab_of(id).to_owned();
+        let shown_tab = st.active_tab_of(id).to_owned();
+        let was_enabled = is_keep_alive_state(&st, &tab);
         let entry = set_keep_alive_state(&mut st, id, requested, Instant::now())?;
         let enabled = entry.keep_alive;
         if let Some(url) = &navigate_to {
-            st.last_urls.insert(id.to_owned(), url.clone());
+            st.record_url(&shown_tab, url);
         }
-        let minimized = st.minimized;
-        let power_change = was_enabled != enabled && (st.active_id != id || minimized);
-        let existing_label = st.live_labels.get(id).cloned();
+        let power_change = was_enabled != enabled && (!st.is_active_tab(&tab) || st.minimized);
+        let label = st.live_labels.get(&tab).cloned();
+        let navigate_label = st.live_labels.get(&shown_tab).cloned();
         if power_change {
-            if let Some(label) = &existing_label {
+            if let Some(label) = &label {
                 st.power_low.insert(label.clone());
             }
         }
-
-        let mut spawn_hidden = None;
-        if enabled && st.active_id != id && existing_label.is_none() && !minimized {
-            if let Some(url) = st
-                .last_urls
-                .get(id)
-                .cloned()
-                .or_else(|| entry.url.parse().ok())
-            {
-                st.next_gen += 1;
-                let label = format!("{id}-{}", st.next_gen);
-                st.live_labels.insert(id.to_string(), label.clone());
-                st.power_low.insert(label.clone());
-                spawn_hidden = Some((label, url));
-            }
-        }
-
-        (
-            enabled,
-            entry.name,
-            power_change,
-            existing_label,
-            spawn_hidden,
-        )
+        let spawn_hidden = enabled.then(|| reserve_hidden_tab(&mut st, &tab)).flatten();
+        (tab, enabled, entry.name, power_change, label, navigate_label, spawn_hidden)
     };
     persist_app_config(app);
 
     if let Some((label, url)) = spawn_hidden {
-        let mut created = false;
-        if let Some(window) = app.get_window("main") {
-            if let Ok(phys) = window.inner_size() {
-                if phys.width > 0 && phys.height > 0 {
-                    let scale = window.scale_factor().unwrap_or(1.0);
-                    let logical = phys.to_logical::<f64>(scale);
-                    if add_app_webview(app, &window, id, &label, url, logical).is_ok() {
-                        created = true;
-                        // Usually hides it, unless the user opened this app in the meantime.
-                        let handle = app.clone();
-                        let (id, label) = (id.to_owned(), label.clone());
-                        let _ = app
-                            .run_on_main_thread(move || settle_spawned_tab(&handle, &id, &label));
-                    }
-                }
-            }
+        spawn_hidden_tab(app, &tab, &label, url);
+    }
+    let navigated = navigate_to.is_some() && navigate_label == label;
+    let kept = label
+        .as_ref()
+        .filter(|_| power_change)
+        .and_then(|label| app.get_webview(label));
+    if let Some(wv) = kept.as_ref().filter(|_| enabled) {
+        resume_webview(wv);
+        let _ = wv.hide();
+        set_keep_alive_low_memory(wv, true);
+    }
+    if let Some((url, wv)) =
+        navigate_to.zip(navigate_label.and_then(|label| app.get_webview(&label)))
+    {
+        let _ = wv.navigate(url);
+    }
+    if let Some((wv, label)) = kept.as_ref().zip(label.as_ref()).filter(|_| !enabled) {
+        set_keep_alive_low_memory(wv, false);
+        // The webview still reports the old address right after `navigate`.
+        if !navigated {
+            save_webview_url(app, &tab, label);
         }
-        if !created {
-            let mut st = lock_state(&shared);
-            if st.live_labels.get(id).map(|s| s.as_str()) == Some(label.as_str()) {
-                st.live_labels.remove(id);
-                st.power_low.remove(&label);
-            }
-        }
-    } else if let Some(label) = existing_label {
-        if let Some(wv) = app.get_webview(&label) {
-            if power_change && enabled {
-                resume_webview(&wv);
-                let _ = wv.hide();
-                set_keep_alive_low_memory(&wv, true);
-            }
-            let url_changed = navigate_to.is_some();
-            if let Some(url) = navigate_to {
-                let _ = wv.navigate(url);
-            }
-            if power_change && !enabled {
-                set_keep_alive_low_memory(&wv, false);
-                if !url_changed {
-                    save_webview_url(app, id, &label);
-                }
-                suspend_webview(&wv);
-            }
-        }
+        suspend_webview(wv);
     }
 
     shared.hibernate_cvar.notify_one();
@@ -3205,10 +3315,12 @@ fn store_app_zoom(app: &AppHandle, id: &str, label: &str, factor: f64) {
     let shared = app.state::<SharedState>();
     {
         let mut st = lock_state(&shared);
-        if st.live_labels.get(id).map(String::as_str) != Some(label) {
+        // Background tabs only follow the site's zoom, so a late event from one cannot undo a change.
+        if !st.is_active_tab(id) || st.live_labels.get(id).map(String::as_str) != Some(label) {
             return;
         }
-        let Some(entry) = st.config.apps.iter_mut().find(|entry| entry.id == id) else {
+        let site = site_of(id);
+        let Some(entry) = st.config.apps.iter_mut().find(|entry| entry.id == site) else {
             return;
         };
         if entry.zoom_factor.unwrap_or(DEFAULT_ZOOM) == factor {
@@ -3262,6 +3374,34 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
             let active_id = current_active_id(app);
             reset_app_to_home(app, &active_id);
         }
+        ShortcutAction::NewTab => {
+            if let Err(error) = open_new_tab(app) {
+                emit_rail_announcement(app, error);
+            }
+        }
+        ShortcutAction::CloseTab => {
+            let tab = {
+                let shared = app.state::<SharedState>();
+                let st = lock_state(&shared);
+                (!st.minimized && st.tab_count(&st.active_id) > 1)
+                    .then(|| st.active_tab().to_owned())
+            };
+            if let Some(tab) = tab {
+                let _ = close_tab(app, &tab);
+            }
+        }
+        ShortcutAction::FocusUrlBar => {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if lock_state(&handle.state::<SharedState>()).minimized {
+                    return;
+                }
+                if let Some(titlebar) = handle.get_webview(TITLEBAR_LABEL) {
+                    let _ = titlebar.set_focus();
+                    let _ = handle.emit_to(TITLEBAR_LABEL, "focus-url-bar", ());
+                }
+            });
+        }
         ShortcutAction::ToggleAlwaysOnTop | ShortcutAction::Zoom(_) => {
             let handle = app.clone();
             let label = label.to_owned();
@@ -3279,7 +3419,7 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
                 let (id, zoom) = {
                     let shared = handle.state::<SharedState>();
                     let st = lock_state(&shared);
-                    let id = &st.active_id;
+                    let id = st.active_tab();
                     if st.minimized
                         || st.editor_view.is_some()
                         || st.live_labels.get(id).map(String::as_str) != Some(label.as_str())
@@ -3290,10 +3430,10 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
                         .config
                         .apps
                         .iter()
-                        .find(|entry| &entry.id == id)
+                        .find(|entry| entry.id == st.active_id)
                         .and_then(|entry| entry.zoom_factor)
                         .unwrap_or(DEFAULT_ZOOM);
-                    (id.clone(), zoom)
+                    (id.to_owned(), zoom)
                 };
                 if let ShortcutAction::Zoom(step) = action {
                     let next = step.apply(zoom);
@@ -3341,7 +3481,12 @@ fn handle_context_menu_action(
             }
         }
         ContextMenuAction::HibernateNow => {
-            if hibernate_tab(app, app_id, |st, id| can_hibernate_tab(st, id, true)) {
+            let tabs = lock_state(&app.state::<SharedState>()).tab_ids(app_id);
+            let slept = tabs
+                .iter()
+                .filter(|tab| hibernate_tab(app, tab, |st, id| can_hibernate_tab(st, id, true)))
+                .count();
+            if slept > 0 {
                 trim_process_working_set();
                 emit_rail_state(app);
                 emit_rail_announcement(app, format!("Put {} to sleep", entry.name));
@@ -3399,7 +3544,8 @@ fn open_app_menu(app: AppHandle, caller: Webview, id: String) -> Option<AppMenu>
         let total = st.config.apps.len();
         let keep_alive = st.keep_alive_ids.contains(&id);
         AppMenu {
-            can_sleep: st.live_labels.contains_key(&id) && st.active_id != id && !keep_alive,
+            can_sleep: st.active_id != id
+                && st.tab_ids(&id).iter().any(|tab| can_hibernate_tab(&st, tab, false)),
             keep_alive,
             can_move_up: index > 0,
             can_move_down: index + 1 < total,
@@ -3470,18 +3616,22 @@ fn navigate_active_webview(app: &AppHandle, id: &str, action: NavAction) {
         return;
     }
 
-    let (label, was_low, should_wake_hibernated) = {
+    let (label, was_low, keep_alive, should_wake_hibernated) = {
         let shared = app.state::<SharedState>();
         let mut st = lock_state(&shared);
         if st.active_id != id {
             return;
         }
-        match st.live_labels.get(id).cloned() {
+        match st.active_label().cloned() {
             Some(label) => {
                 let was_low = st.power_low.remove(&label);
-                (Some(label), was_low, false)
+                let keep_alive = is_keep_alive_state(&st, st.active_tab());
+                (Some(label), was_low, keep_alive, false)
             }
-            None => (None, false, matches!(action, NavAction::Reload) && !st.minimized),
+            None => {
+                let wake = matches!(action, NavAction::Reload) && !st.minimized;
+                (None, false, false, wake)
+            }
         }
     };
 
@@ -3493,7 +3643,7 @@ fn navigate_active_webview(app: &AppHandle, id: &str, action: NavAction) {
     if let Some(label) = label {
         if let Some(wv) = app.get_webview(&label) {
             if was_low {
-                if is_keep_alive_runtime(app, id) {
+                if keep_alive {
                     set_keep_alive_low_memory(&wv, false);
                 } else {
                     resume_webview(&wv);
@@ -3527,6 +3677,74 @@ async fn go_forward(app: AppHandle, caller: Webview, id: String) {
         return;
     }
     navigate_active_webview(&app, &id, NavAction::Forward);
+}
+
+fn open_new_tab(app: &AppHandle) -> Result<(), String> {
+    let site = current_active_id(app);
+    let entry = find_config_app(app, &site).ok_or_else(|| "Website not found.".to_owned())?;
+    activate_tab(app, &site, TabTarget::New, None, true)?;
+    emit_rail_announcement(app, format!("Opened a new tab in {}", entry.name));
+    Ok(())
+}
+
+// The titlebar's tab and address commands are async because they can create a webview, see `activate_app`.
+#[tauri::command]
+async fn create_site_tab(app: AppHandle, caller: Webview) -> Result<(), String> {
+    if caller.label() != TITLEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    open_new_tab(&app)
+}
+
+#[tauri::command]
+async fn switch_site_tab(app: AppHandle, caller: Webview, tab_id: String) -> Result<(), String> {
+    if caller.label() != TITLEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let site = current_active_id(&app);
+    let result = activate_tab(&app, &site, TabTarget::Existing(&tab_id), None, true);
+    if result.is_err() {
+        // The strip selected the tab before asking.
+        emit_site_tabs(&app);
+    }
+    result
+}
+
+#[tauri::command]
+async fn close_site_tab(app: AppHandle, caller: Webview, tab_id: String) -> Result<(), String> {
+    if caller.label() != TITLEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    if site_of(&tab_id) != current_active_id(&app) {
+        return Err("Tab not found.".to_owned());
+    }
+    close_tab(&app, &tab_id)
+}
+
+#[tauri::command]
+async fn navigate_active_tab(app: AppHandle, caller: Webview, url: String) -> Result<(), String> {
+    if caller.label() != TITLEBAR_LABEL {
+        return Err("Unauthorized".to_owned());
+    }
+    let url = normalize_user_url(&url)?;
+    let site = current_active_id(&app);
+    activate_tab(&app, &site, TabTarget::LastActive, Some(url), true)
+}
+
+#[tauri::command]
+async fn go_back_active_tab(app: AppHandle, caller: Webview) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    navigate_active_webview(&app, &current_active_id(&app), NavAction::Back);
+}
+
+#[tauri::command]
+async fn reload_active_tab(app: AppHandle, caller: Webview) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    navigate_active_webview(&app, &current_active_id(&app), NavAction::Reload);
 }
 
 fn handle_window_resize(
@@ -3601,6 +3819,7 @@ struct TitlebarState {
     focused: bool,
     always_on_top: bool,
     rail: RailState,
+    site_tabs: SiteTabsState,
 }
 
 #[tauri::command]
@@ -3620,6 +3839,7 @@ fn get_titlebar_state(app: AppHandle, caller: Webview) -> Option<TitlebarState> 
         focused,
         always_on_top,
         rail: build_rail_state(&st),
+        site_tabs: build_site_tabs(&st),
     })
 }
 
@@ -3650,7 +3870,7 @@ fn reset_active_zoom(app: AppHandle, caller: Webview) {
     let label = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
-        st.live_labels.get(&st.active_id).cloned()
+        st.active_label().cloned()
     };
     if let Some(label) = label {
         execute_shortcut(&app, &label, ShortcutAction::Zoom(ZoomStep::Reset));
@@ -3704,18 +3924,21 @@ fn copy_active_app_url(app: AppHandle, caller: Webview) -> bool {
     if caller.label() != TITLEBAR_LABEL {
         return false;
     }
-    let (label, configured) = {
+    let (label, saved, configured) = {
         let shared = app.state::<SharedState>();
         let st = lock_state(&shared);
         let Some(entry) = st.config.apps.iter().find(|entry| entry.id == st.active_id) else {
             return false;
         };
-        (st.live_labels.get(&entry.id).cloned(), entry.url.clone())
+        let saved = st.last_urls.get(st.active_tab()).cloned();
+        (st.active_label().cloned(), saved, entry.url.clone())
     };
     // On Windows, Webview::url reads the live WebView2 Source().
     let live = label
         .and_then(|label| app.get_webview(&label))
-        .and_then(|wv| wv.url().ok());
+        .and_then(|wv| wv.url().ok())
+        .filter(is_web_url)
+        .or(saved);
     select_copy_url(live.as_ref().map(Url::as_str), &configured)
         .is_some_and(|url| copy_text_to_clipboard(&caller.window(), url.as_str()))
 }
@@ -3827,6 +4050,12 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             get_working_set_mb,
             sleep_all_inactive_tabs,
             copy_active_app_url,
+            create_site_tab,
+            switch_site_tab,
+            close_site_tab,
+            navigate_active_tab,
+            go_back_active_tab,
+            reload_active_tab,
             get_rail_state,
             switch_app,
             reload_app,
@@ -3939,6 +4168,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                     window_bounds: initial_bounds,
                     chrome_recovery: HashMap::new(),
                     pending_restore_actions: Vec::new(),
+                    site_tabs: HashMap::new(),
                     live_labels: HashMap::new(),
                     inactive_since: HashMap::new(),
                     last_urls: HashMap::new(),
@@ -4007,7 +4237,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
                 let label = {
                     let shared = app.state::<SharedState>();
                     let st = lock_state(&shared);
-                    st.live_labels.get(&st.active_id).cloned()
+                    st.active_label().cloned()
                 };
                 if let Some(active) = label.and_then(|label| app.get_webview(&label)) {
                     let _ = active.set_focus();

@@ -1688,6 +1688,13 @@ pub fn attach_shortcut_hook<C, F>(
 
             if let Some(action) = action {
                 let _ = args.SetHandled(true);
+                let mut status = Default::default();
+                if action.ignores_key_repeat()
+                    && args.PhysicalKeyStatus(&mut status).is_ok()
+                    && status.WasKeyDown.as_bool()
+                {
+                    return Ok(());
+                }
                 let handle = app_handle.clone();
                 let cb = callback.clone();
                 let label = label.clone();
@@ -1762,7 +1769,7 @@ where
 }
 
 #[cfg(windows)]
-pub fn attach_history_hook<F>(app: &AppHandle, app_id: String, wv: &Webview, on_history: F)
+pub fn attach_history_hook<F>(app: &AppHandle, tab_id: String, wv: &Webview, on_history: F)
 where
     F: Fn(&AppHandle, &str, bool, bool) + Send + Sync + 'static,
 {
@@ -1775,7 +1782,7 @@ where
                     let mut can_fwd = BOOL::from(false);
                     let _ = core_wv.CanGoBack(&mut can_back);
                     let _ = core_wv.CanGoForward(&mut can_fwd);
-                    on_history(&app_handle, &app_id, can_back.as_bool(), can_fwd.as_bool());
+                    on_history(&app_handle, &tab_id, can_back.as_bool(), can_fwd.as_bool());
                 }
                 Ok(())
             }));

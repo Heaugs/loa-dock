@@ -1,5 +1,6 @@
 use crate::{
     config::{AppConfig, AppConfigEntry, Language, WindowBounds, ZoomStep, DEFAULT_ZOOM},
+    site_tabs::{site_of, SiteTabs},
     AppBranding, ChromeRecovery,
 };
 #[cfg(any(windows, test))]
@@ -41,6 +42,8 @@ pub struct TabStateInfo {
     pub keep_alive: bool,
     pub status: TabPowerStatus,
     pub loading: bool,
+    /// Open sub-tabs, asleep ones included.
+    pub tab_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -71,8 +74,18 @@ pub enum ShortcutAction {
     GoForward,
     Reload,
     ResetHome,
+    NewTab,
+    CloseTab,
+    FocusUrlBar,
     ToggleAlwaysOnTop,
     Zoom(ZoomStep),
+}
+
+impl ShortcutAction {
+    /// Holding the keys must not open or close one tab after another.
+    pub fn ignores_key_repeat(self) -> bool {
+        matches!(self, Self::NewTab | Self::CloseTab)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -183,21 +196,24 @@ pub struct AppState {
     pub window_bounds: Option<WindowBounds>,
     pub chrome_recovery: HashMap<&'static str, ChromeRecovery>,
     pub pending_restore_actions: Vec<PostRestoreAction>,
-    // app_id -> active WebView label (only present while awake)
+    // site id -> its sub-tabs; missing while the site only has its primary tab
+    pub site_tabs: HashMap<String, SiteTabs>,
+    // The maps below use tab ids, see `site_tabs.rs`. A primary tab's id is its site id.
+    // tab id -> WebView label (only present while awake)
     pub live_labels: HashMap<String, String>,
-    // app_id -> when the tab became eligible for hibernation
+    // tab id -> when the tab became eligible for hibernation
     pub inactive_since: HashMap<String, Instant>,
-    // app_id -> last visited URL saved before suspending/hibernating
+    // tab id -> last visited URL, reopened when the tab wakes up
     pub last_urls: HashMap<String, Url>,
     // WebView labels currently in low-power state (suspended for regular/sidebar, LOW memory for keep_alive)
     pub power_low: HashSet<String>,
-    // Runtime keep-alive app IDs (seeded from config.apps, toggleable via context menu)
+    // Runtime keep-alive site ids (seeded from config.apps, toggleable via context menu)
     pub keep_alive_ids: HashSet<String>,
-    // app_ids currently loading a page
+    // tab ids currently loading a page
     pub loading_tabs: HashSet<String>,
-    // app_id -> (can_go_back, can_go_forward) reported by WebView2
+    // tab id -> (can_go_back, can_go_forward) reported by WebView2
     pub nav_history: HashMap<String, (bool, bool)>,
-    // app_id -> recent crash recoveries, oldest first
+    // tab id -> recent crash recoveries, oldest first
     pub tab_recoveries: HashMap<String, Vec<Instant>>,
 }
 
@@ -222,7 +238,7 @@ impl AppState {
             return SpawnedTab::Retired;
         }
         // A switch during creation may already have marked this label, when there was no webview to power down.
-        if !self.minimized && self.active_id == id {
+        if !self.minimized && self.is_active_tab(id) {
             self.power_low.remove(label);
             SpawnedTab::Active
         } else {
@@ -422,13 +438,15 @@ pub fn keep_alive_ids_from_apps(apps: &[AppConfigEntry]) -> HashSet<String> {
         .collect()
 }
 
+/// Keep alive covers only the first tab of a site.
 pub fn is_keep_alive_state(st: &AppState, id: &str) -> bool {
-    st.keep_alive_ids.contains(id)
+    let site = site_of(id);
+    st.keep_alive_ids.contains(site) && st.first_tab_of(site) == id
 }
 
 pub fn can_hibernate_tab(st: &AppState, id: &str, allow_minimized_active: bool) -> bool {
     !is_keep_alive_state(st, id)
-        && (st.active_id != id || (allow_minimized_active && st.minimized))
+        && (!st.is_active_tab(id) || (allow_minimized_active && st.minimized))
         && st.live_labels.contains_key(id)
 }
 
@@ -455,24 +473,26 @@ pub fn set_keep_alive_state(
         st.keep_alive_ids.remove(id);
     }
 
-    if !enabled && (st.minimized || st.active_id != id) && st.live_labels.contains_key(id) {
-        st.inactive_since.entry(id.to_owned()).or_insert(now);
+    let entry = entry.clone();
+    let tab = st.first_tab_of(id).to_owned();
+    if !enabled && (st.minimized || !st.is_active_tab(&tab)) && st.live_labels.contains_key(&tab) {
+        st.inactive_since.entry(tab).or_insert(now);
     } else {
-        st.inactive_since.remove(id);
+        st.inactive_since.remove(&tab);
     }
 
-    Some(entry.clone())
+    Some(entry)
 }
 
 pub fn mark_minimized_active_tab(st: &mut AppState, now: Instant) {
-    let id = &st.active_id;
-    if !is_keep_alive_state(st, id) && st.live_labels.contains_key(id) {
-        st.inactive_since.entry(id.clone()).or_insert(now);
+    let id = st.active_tab().to_owned();
+    if !is_keep_alive_state(st, &id) && st.live_labels.contains_key(&id) {
+        st.inactive_since.entry(id).or_insert(now);
     }
 }
 
 pub fn is_suspended_background_tab(st: &AppState, id: &str, label: &str) -> bool {
-    (st.minimized || st.active_id != id)
+    (st.minimized || !st.is_active_tab(id))
         && !is_keep_alive_state(st, id)
         && st.power_low.contains(label)
 }
@@ -521,7 +541,7 @@ pub fn plan_startup_tabs(
 pub fn build_rail_state(st: &AppState) -> RailState {
     let (can_go_back, can_go_forward) = st
         .nav_history
-        .get(&st.active_id)
+        .get(st.active_tab())
         .copied()
         .unwrap_or((false, false));
 
@@ -531,14 +551,21 @@ pub fn build_rail_state(st: &AppState) -> RailState {
         .iter()
         .map(|app| {
             let keep_alive = st.keep_alive_ids.contains(&app.id);
-            let status = if let Some(label) = st.live_labels.get(&app.id) {
-                if !st.minimized && st.active_id == app.id {
-                    TabPowerStatus::Active
-                } else if keep_alive || !st.power_low.contains(label) {
-                    TabPowerStatus::Awake
-                } else {
-                    TabPowerStatus::Suspended
-                }
+            let tab_ids = st.tab_ids(&app.id);
+            let live: Vec<_> = tab_ids
+                .iter()
+                .filter_map(|id| st.live_labels.get(id).map(|label| (id, label)))
+                .collect();
+            // The most awake tab speaks for the whole site.
+            let status = if !st.minimized && live.iter().any(|(id, _)| st.is_active_tab(id)) {
+                TabPowerStatus::Active
+            } else if live
+                .iter()
+                .any(|(id, label)| is_keep_alive_state(st, id) || !st.power_low.contains(*label))
+            {
+                TabPowerStatus::Awake
+            } else if !live.is_empty() {
+                TabPowerStatus::Suspended
             } else {
                 TabPowerStatus::Hibernated
             };
@@ -549,7 +576,8 @@ pub fn build_rail_state(st: &AppState) -> RailState {
                 icon: app.icon.clone(),
                 keep_alive,
                 status,
-                loading: st.loading_tabs.contains(&app.id),
+                loading: tab_ids.iter().any(|id| st.loading_tabs.contains(id)),
+                tab_count: tab_ids.len(),
             }
         })
         .collect();
@@ -593,7 +621,7 @@ pub fn hibernate_timeout_for(st: &AppState) -> Duration {
 
 pub fn is_hibernation_due(st: &AppState, id: &str, now: Instant) -> bool {
     !is_keep_alive_state(st, id)
-        && (st.minimized || id != st.active_id)
+        && (st.minimized || !st.is_active_tab(id))
         && st
             .inactive_since
             .get(id)
@@ -612,7 +640,7 @@ pub fn next_hibernate_wait(st: &AppState, now: Instant) -> Option<Duration> {
     let timeout = hibernate_timeout_for(st);
     st.inactive_since
         .iter()
-        .filter(|(id, _)| !is_keep_alive_state(st, id) && (st.minimized || *id != &st.active_id))
+        .filter(|(id, _)| !is_keep_alive_state(st, id) && (st.minimized || !st.is_active_tab(id)))
         .map(|(_, since)| timeout.saturating_sub(now.saturating_duration_since(*since)))
         .min()
 }
@@ -635,6 +663,9 @@ pub fn resolve_shortcut(
         0x24 if alt && !ctrl && !shift => Some(ShortcutAction::ResetHome),
         0x74 if !alt => Some(ShortcutAction::Reload),
         0x52 if ctrl && !alt => Some(ShortcutAction::Reload),
+        0x54 if ctrl && !alt && !shift => Some(ShortcutAction::NewTab),
+        0x57 if ctrl && !alt && !shift => Some(ShortcutAction::CloseTab),
+        0x4C if ctrl && !alt && !shift => Some(ShortcutAction::FocusUrlBar),
         _ => None,
     }
 }
@@ -655,12 +686,12 @@ pub fn next_tab_id(apps: &[AppConfigEntry], active_id: &str, forward: bool) -> O
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{default_config, DEFAULT_MINIMIZED_HIBERNATE_AFTER_SECS};
     use std::{sync::Arc, thread};
 
-    fn make_test_state(active_id: &str) -> AppState {
+    pub(crate) fn make_test_state(active_id: &str) -> AppState {
         let config = default_config();
         let keep_alive_ids = keep_alive_ids_from_apps(&config.apps);
         AppState {
@@ -683,6 +714,7 @@ mod tests {
             window_bounds: None,
             chrome_recovery: HashMap::new(),
             pending_restore_actions: Vec::new(),
+            site_tabs: HashMap::new(),
             live_labels: HashMap::new(),
             inactive_since: HashMap::new(),
             last_urls: HashMap::new(),
@@ -1408,6 +1440,19 @@ mod tests {
             resolve_shortcut(7, 0x52, true, false, false),
             Some(ShortcutAction::Reload)
         );
+        for (key, action) in [
+            (b'T', ShortcutAction::NewTab),
+            (b'W', ShortcutAction::CloseTab),
+            (b'L', ShortcutAction::FocusUrlBar),
+        ] {
+            let key = u32::from(key);
+            assert_eq!(resolve_shortcut(7, key, true, false, false), Some(action));
+            assert_eq!(action.ignores_key_repeat(), action != ShortcutAction::FocusUrlBar);
+            // Plain typing, AltGr and the Ctrl+Shift+L global hotkey stay out of the way.
+            for (ctrl, alt, shift) in [(false, false, false), (true, true, false), (true, false, true)] {
+                assert_eq!(resolve_shortcut(7, key, ctrl, alt, shift), None);
+            }
+        }
         assert_eq!(resolve_shortcut(7, 0x31, false, false, false), None);
         assert_eq!(resolve_shortcut(7, 0x52, false, false, false), None);
         assert_eq!(resolve_shortcut(7, 0x43, true, false, false), None);

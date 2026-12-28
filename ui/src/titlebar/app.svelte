@@ -1,6 +1,7 @@
 <!--
-  Custom window caption, 32px high. Dragging and double-click run on mousedown because the native move
-  loop swallows the second click.
+  Custom window caption, 40px high: sub-tabs of the active website, its address and the window controls.
+  Dragging and double-click run on mousedown because the native move loop swallows the second click. The empty
+  area does not use `data-tauri-drag-region`: that script needs window permissions this WebView is denied.
 -->
 <script lang="ts">
   import { onMount } from "svelte";
@@ -11,31 +12,32 @@
   import PinIcon from "@lucide/svelte/icons/pin";
   import XIcon from "@lucide/svelte/icons/x";
   import { Announcer } from "$lib/announcer.svelte";
-  import AppIcon from "$lib/app-icon.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Separator } from "$lib/components/ui/separator/index.js";
   import { applyLanguage, fromRust, t } from "$lib/i18n/index.svelte";
-  import { invoke, listen, type RailState } from "$lib/tauri";
+  import { invoke, listen, type RailState, type SiteTabsState } from "$lib/tauri";
   import { applyAccent } from "$lib/theme";
   import { cn } from "$lib/utils.js";
   import GitHubButton from "./github-button.svelte";
   import ModeToggle from "./mode-toggle.svelte";
+  import SiteTabs from "./site-tabs.svelte";
   import { UpdateController } from "./update.svelte";
+  import UrlBar from "./url-bar.svelte";
 
   let appName = $state("");
   let rail = $state.raw<RailState | null>(null);
+  let siteTabs = $state.raw<SiteTabsState | null>(null);
+  let urlBar = $state<UrlBar>();
   let focused = $state(true);
   let maximized = $state(false);
   let pinned = $state(false);
   const announcer = new Announcer();
-  let copyStatus = $state<"titlebar.copyUrl" | "common.copied" | "common.copyFailed">("titlebar.copyUrl");
   let warnings = $state.raw<string[]>([]);
   const update = new UpdateController((message) => announcer.say(message));
-  let copyTimer: ReturnType<typeof setTimeout>;
   let warningTimer: ReturnType<typeof setTimeout>;
 
   const tab = $derived(rail?.tabs.find((tab) => tab.id === rail?.activeId));
-  const tabId = $derived(tab?.id);
+  const page = $derived(siteTabs?.tabs.find(({ id }) => id === siteTabs?.activeTabId));
   const zoom = $derived(rail?.zoomPercent ?? 100);
   const warning = $derived(
     warnings.length
@@ -45,11 +47,6 @@
 
   $effect(() => {
     document.title = tab ? `${tab.name} — ${appName}` : appName;
-  });
-  $effect(() => {
-    void tabId;
-    clearTimeout(copyTimer);
-    copyStatus = "titlebar.copyUrl";
   });
 
   function applyRail(state: RailState | null) {
@@ -64,8 +61,9 @@
   }
 
   function onMouseDown(event: MouseEvent) {
-    if (event.button !== 0 || (event.target as Element).closest("button")) return;
+    if (event.button !== 0 || (event.target as Element).closest("button, input")) return;
     event.preventDefault();
+    (document.activeElement as HTMLElement | null)?.blur();
     action(event.detail === 2 ? "toggle-maximize" : "drag");
   }
 
@@ -76,22 +74,13 @@
     warningTimer = setTimeout(() => (warnings = []), 9000);
   }
 
-  async function copyUrl() {
-    const id = tabId;
-    const copied = await invoke<boolean>("copy_active_app_url").catch(() => false);
-    const status = copied ? "common.copied" : "common.copyFailed";
-    announcer.say(t(status));
-    if (id !== tabId) return;
-    clearTimeout(copyTimer);
-    copyStatus = status;
-    copyTimer = setTimeout(() => (copyStatus = "titlebar.copyUrl"), 1600);
-  }
-
   onMount(async () => {
     let focusReceived = false;
     let pinReceived = false;
     await Promise.all([
       listen<RailState>("rail-state-changed", ({ payload }) => applyRail(payload)),
+      listen<SiteTabsState>("site-tabs-changed", ({ payload }) => (siteTabs = payload)),
+      listen("focus-url-bar", () => urlBar?.focus()),
       listen<string>("active-app-changed", ({ payload }) => {
         if (rail && typeof payload === "string") rail = { ...rail, activeId: payload };
       }),
@@ -113,6 +102,7 @@
     const state = await invoke<{
       appName: string;
       rail: RailState;
+      siteTabs: SiteTabsState;
       maximized: boolean;
       focused: boolean;
       alwaysOnTop: boolean;
@@ -120,6 +110,7 @@
     if (!state) return;
     appName = state.appName || "";
     if (!rail) applyRail(state.rail);
+    siteTabs ??= state.siteTabs;
     maximized = state.maximized;
     if (!focusReceived) focused = state.focused;
     if (!pinReceived) pinned = state.alwaysOnTop;
@@ -130,52 +121,44 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <header class="bg-rail flex h-full items-center border-b text-xs" onmousedown={onMouseDown}>
-  <!-- The icon sits centered over the 64px rail below. -->
   <div
-    class={cn(
-      "group/title relative flex h-full min-w-10 flex-1 items-center gap-2 pl-6 transition-opacity",
-      !focused && "opacity-60",
-    )}
+    class={cn("flex h-full min-w-0 items-center pl-1 transition-opacity", !focused && "opacity-60")}
   >
-    <span
-      class="text-muted-foreground flex size-4 shrink-0 items-center justify-center overflow-hidden rounded-sm text-[8px] font-semibold"
-      aria-hidden="true"
-    >
-      {#if tab}<AppIcon icon={tab.icon} name={tab.name} class="size-4" />{/if}
-    </span>
-    <span class="truncate pl-4">
-      {#if tab}{tab.name}<span class="text-muted-foreground mx-1" aria-hidden="true">—</span>{/if}<span
-        class="text-muted-foreground">{appName}</span
-      >
-    </span>
-    {#if tab}
-      <Button
-        variant="outline"
-        size="xs"
-        class={cn(
-          "max-sm:bg-rail h-5.5 max-sm:absolute max-sm:right-0",
-          copyStatus === "titlebar.copyUrl"
-            ? "pointer-events-none opacity-0 group-focus-within/title:pointer-events-auto group-focus-within/title:opacity-100 group-hover/title:pointer-events-auto group-hover/title:opacity-100"
-            : "pointer-events-auto opacity-100",
-        )}
-        aria-label={t("titlebar.copyUrlLabel")}
-        onclick={copyUrl}>{t(copyStatus)}</Button
-      >
+    {#if siteTabs?.tabs.length}
+      {#key siteTabs.siteId}
+        <SiteTabs
+          site={tab?.name ?? ""}
+          state={siteTabs}
+          onselect={(activeTabId) => siteTabs && (siteTabs = { ...siteTabs, activeTabId })}
+          onerror={(error) => announcer.say(fromRust(error))}
+        />
+      {/key}
     {/if}
   </div>
+  <div class="h-full min-w-6 flex-1" data-drag-region></div>
 
+  {#if page}
+    <UrlBar
+      bind:this={urlBar}
+      url={page.url}
+      tabId={page.id}
+      canGoBack={rail?.canGoBack ?? false}
+      loading={page.loading}
+      announce={(message) => announcer.say(message)}
+    />
+  {/if}
   {#if tab && zoom !== 100}
     <Button
       variant="ghost"
       size="xs"
-      class="text-muted-foreground h-5.5 shrink-0 px-1.5 tabular-nums"
+      class="text-muted-foreground ml-1 h-5.5 shrink-0 px-1.5 tabular-nums"
       title={t("titlebar.resetZoom", { zoom })}
       aria-label={t("titlebar.resetZoom", { zoom })}
       onclick={() => invoke("reset_active_zoom").catch(() => {})}>{zoom}%</Button
     >
   {/if}
   {#if warning}
-    <span class="text-warning mx-3 max-w-[55%] truncate" title={warning}>{warning}</span>
+    <span class="text-warning mx-3 max-w-[30%] min-w-0 truncate" title={warning}>{warning}</span>
   {:else if update.version}
     <GitHubButton {update} />
   {/if}

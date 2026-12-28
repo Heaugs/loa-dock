@@ -61,9 +61,12 @@ Configured in `config.json` on first launch. If that file cannot be read later, 
 ## Features
 
 - **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after an idle timeout (60s by default, or 60s when minimized/in tray) to free memory, while tabs marked **Keep alive** stay ready in the background.
+- **Tabs inside each website:** The titlebar shows the open tabs of the active website, up to 12. Each website returns to the tab you used last, and the sidebar icon shows a count when more than one is open.
+  - Background tabs sleep on the same timers and reopen where they were. **Keep alive** covers only a website's first tab.
+  - Extra tabs last until you quit LOA Dock; they are not saved in `config.json`.
 - **Custom titlebar** that follows the light, dark or system theme:
+  - **Address bar** for the active tab: type an `http://` or `https://` address and press Enter, or copy the current one.
   - **Always-on-Top Pin** button (`Ctrl+Shift+P`) to keep LOA Dock pinned above your game or other windows.
-  - **Hover Click-to-Copy URL** chip (`Copy URL`) for the active tab.
   - **Zoom chip** (for example `110%`) while the active site is not at 100%. Click it to reset.
 - **Auto-Sync (LOA Logs / Neria, Windows):** Edit the Neria website and open the **Auto-Sync** tab to give `neria.lol` read-only access to your LOA Logs `encounters.db`. LOA Dock links it at `%USERPROFILE%\NeriaData\encounters.db`, replacing any other file already there.
 - **Global Quick Summon / Hide Hotkey (Windows):** Press `Ctrl+Shift+L` (default) from anywhere—even while hidden in the system tray—to show or hide LOA Dock. Configurable or disableable via Settings or `globalHotkey` in `config.json`.
@@ -92,6 +95,9 @@ Configured in `config.json` on first launch. If that file cannot be read later, 
 | `Ctrl+Shift+P` | Toggle Always-on-Top pin |
 | `Ctrl+1`–`Ctrl+9` | Switch to app by position |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle through apps |
+| `Ctrl+T` | Open a new tab in the active website |
+| `Ctrl+W` | Close the active tab, unless it is the website's only one |
+| `Ctrl+L` | Edit the address |
 | `Alt+Left` / `Alt+Right` | Back / Forward |
 | `Alt+Home` | Reset current app to its home URL |
 | `Ctrl+R` or `F5` | Reload current app |

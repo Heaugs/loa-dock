@@ -28,6 +28,7 @@ export const ptBR: Record<keyof typeof en, string> = {
   "sidebar.keepAlive": "Sempre ativo",
   "sidebar.sleeping": "Hibernando",
   "sidebar.suspended": "Suspenso",
+  "sidebar.tabCount": "{count} abas abertas",
 
   "menu.label": "Opções do site",
   "menu.page": "Página",
@@ -47,6 +48,15 @@ export const ptBR: Record<keyof typeof en, string> = {
 
   "titlebar.copyUrl": "Copiar URL",
   "titlebar.copyUrlLabel": "Copiar URL do app ativo",
+  "titlebar.tabs": "Abas abertas em {site}",
+  "titlebar.newTab": "Nova aba",
+  "titlebar.newTabHint": "Nova aba (Ctrl+T)",
+  "titlebar.tabLimit": "Este site atingiu o limite de abas",
+  "titlebar.closeTab": "Fechar {title}",
+  "titlebar.closeTabHint": "Fechar aba (Ctrl+W)",
+  "titlebar.navigation": "Navegação da página",
+  "titlebar.address": "Endereço do site",
+  "titlebar.addressHint": "Digite um endereço e pressione Enter (Ctrl+L)",
   "titlebar.settingsSaved": "Configurações salvas. {warning}",
   "titlebar.controls": "Controles da janela",
   "titlebar.resetZoom": "Zoom de {zoom}% — Clique para voltar a 100% (Ctrl+0)",

@@ -22,6 +22,23 @@ export interface Tab {
   keepAlive: boolean;
   status: "active" | "awake" | "suspended" | "hibernated";
   loading: boolean;
+  /** Open sub-tabs of this website, asleep ones included. */
+  tabCount: number;
+}
+
+export interface SiteTab {
+  id: string;
+  title: string;
+  url: string;
+  loading: boolean;
+}
+
+/** Sub-tabs of the active website, pushed to the titlebar through `site-tabs-changed`. */
+export interface SiteTabsState {
+  siteId: string;
+  activeTabId: string;
+  canCreate: boolean;
+  tabs: SiteTab[];
 }
 
 export interface RailState {

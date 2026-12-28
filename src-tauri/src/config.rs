@@ -2194,6 +2194,45 @@ mod tests {
     }
 
     #[test]
+    fn typed_addresses_only_open_web_pages() {
+        for (typed, opened) in [
+            ("neria.lol", "https://neria.lol/"),
+            (" https://neria.lol/raids?boss=1#top ", "https://neria.lol/raids?boss=1#top"),
+            ("HTTP://Example.com", "http://example.com/"),
+            ("localhost:5173/app", "http://localhost:5173/app"),
+        ] {
+            assert_eq!(normalize_user_url(typed).unwrap().as_str(), opened, "{typed}");
+        }
+        for typed in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            " javascript:alert(1)//neria.lol/",
+            "javascript://neria.lol/%0Aalert(1)",
+            "javascript:1/neria.lol",
+            "java\nscript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:text/html;base64,PGI+",
+            "vbscript:msgbox(1)",
+            "file:///C:/Windows/win.ini",
+            "file://localhost/etc/passwd",
+            "blob:https://neria.lol/uuid",
+            "about:blank",
+            "about:srcdoc",
+            "view-source:https://neria.lol",
+            "ftp://neria.lol/",
+            "ws://neria.lol/",
+            "tauri://localhost/titlebar.html",
+            "appicon://localhost/icon.png",
+            "https://",
+            "just words",
+        ] {
+            assert!(normalize_user_url(typed).is_err(), "{typed:?}");
+        }
+    }
+
+    #[test]
     fn app_name_limit_counts_characters_and_survives_a_reload() {
         let name = "ã".repeat(MAX_APP_NAME_CHARS);
         assert!(!is_app_name_too_long(&name));

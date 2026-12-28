@@ -15,7 +15,7 @@
   variant="outline"
   size="xs"
   class={cn(
-    "mx-2 h-5.5 shrink-0 gap-1.5 rounded-full font-mono",
+    "mx-2 h-5.5 shrink-0 gap-1.5 max-[560px]:hidden rounded-full font-mono",
     update.status === "error" && "text-destructive",
     update.status === "current" && "text-success",
   )}

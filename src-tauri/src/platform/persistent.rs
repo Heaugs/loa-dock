@@ -465,6 +465,7 @@ impl Grant {
                                             }
                                             match result {
                                                 Ok(files) => {
+                                                    share_linked_files(&files);
                                                     *grant.files.borrow_mut() = files;
                                                     if grant.is_live()
                                                         && matches!(
@@ -499,6 +500,18 @@ impl Grant {
             )
         }
     }
+}
+
+/// Gives a newly linked file to the other sub-tabs of the same site, whose grants would otherwise stop
+/// matching the saved list. Each grant still checks its own site entry, origin and handshake.
+fn share_linked_files(files: &[String]) {
+    LIVE_GRANTS.with(|grants| {
+        for grant in grants.borrow().values().filter_map(|grant| grant.upgrade()) {
+            if (grant.current)().is_some_and(|entry| entry.persistent_read_files == files) {
+                *grant.files.borrow_mut() = files.to_vec();
+            }
+        }
+    });
 }
 
 pub fn start_app_webview(

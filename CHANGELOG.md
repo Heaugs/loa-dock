@@ -2,6 +2,15 @@
 
 All notable changes to **LOA Dock** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Tabs inside each website:** Open up to 12 tabs per website from the titlebar (`Ctrl+T`, `Ctrl+W`). Background tabs sleep on the usual timers and reopen where they were (`src-tauri/src/site_tabs.rs`).
+- **Address bar:** See, edit (`Ctrl+L`) and copy the address of the active tab. Only `http://` and `https://` addresses open.
+
+### Changed
+- **Titlebar:** Now 40px high, without the app name and icon. The sidebar already marks the active website and shows a count when it has more than one tab.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

@@ -12,7 +12,7 @@ pnpm --dir ui build
 | Page | WebView label | Source |
 |---|---|---|
 | `sidebar.html` | `sidebar` (64px wide, so native `title` tooltips; see the menu contract) | `src/sidebar/` |
-| `titlebar.html` | `titlebar` (32px high; owns the version button and update flow) | `src/titlebar/` |
+| `titlebar.html` | `titlebar` (40px high; sub-tabs, address bar, version button and update flow) | `src/titlebar/` |
 | `editor.html` | `app-editor` (created on open, destroyed on close) | `src/editor/` |
 
 `src/lib/components/ui/` holds vendored shadcn-svelte components. Scripts injected into external websites
@@ -23,6 +23,10 @@ live in `src-tauri/src/*.js`, not here.
 - **IPC:** pages use `window.__TAURI__` through `src/lib/tauri.ts`. Rust checks the caller label on every command.
 - **Accent:** `config.json` `accentColor` is the source of truth. `set_accent_color` validates `#RRGGBB`, saves,
   then pushes it with `rail-state-changed`. Pages expose it as `--dock-accent`; localStorage only seeds first paint.
+- **Sub-tabs:** `src-tauri/src/site_tabs.rs` owns them. `rail-state-changed` carries only each site's `tabCount`;
+  `site-tabs-changed` sends the active site's strip to the titlebar. The titlebar commands act on the active site only.
+- **Window dragging:** the titlebar calls `titlebar_action`. Do not add `data-tauri-drag-region`: Tauri's script for it needs
+  window permissions that the capability does not grant.
 - **App menu:** `open_app_menu` widens the sidebar WebView, `reveal_app_menu` clips it to the rail plus the menu,
   and `close_app_menu` restores the rail. No extra WebView is created. Anything else wider than 64px is cut off.
   On Linux `clip_webview` does not clip (it only raises the sidebar), so the whole widened sidebar covers the page while the menu is open.

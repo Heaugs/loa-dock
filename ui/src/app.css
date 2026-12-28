@@ -64,6 +64,8 @@
   --color-primary-foreground: var(--dock-accent-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--foreground);
+  --color-accent: var(--muted);
+  --color-accent-foreground: var(--foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-destructive: var(--destructive);
