@@ -52,6 +52,24 @@ impl SiteTabs {
     }
 }
 
+/// Site that gets the tab for a link `decide_new_window` routed to `routed`, the first site with that
+/// origin. The site that opened the link keeps it when its own origin matches too.
+pub fn new_window_site(apps: &[AppConfigEntry], opener: &str, url: &Url, routed: String) -> String {
+    let opener = site_of(opener);
+    let owns_link = apps.iter().any(|entry| {
+        entry.id == opener
+            && entry
+                .url
+                .parse::<Url>()
+                .is_ok_and(|configured| configured.origin() == url.origin())
+    });
+    if owns_link {
+        opener.to_owned()
+    } else {
+        routed
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum TabTarget<'a> {
     /// The sub-tab the site showed last.
@@ -400,6 +418,7 @@ mod tests {
         mark_minimized_active_tab, set_keep_alive_state, tests::make_test_state, SpawnedTab,
         TabPowerStatus,
     };
+    use crate::security::{decide_new_window, NewWindowDecision};
     use std::time::Duration;
 
     const SITE: &str = "maxroll";
@@ -539,6 +558,97 @@ mod tests {
         let fourth = open(&mut st, SITE);
         assert!(!st.close_tab(SITE).unwrap().was_active);
         assert_eq!(st.active_tab(), fourth);
+    }
+
+    /// What `on_new_window` does with a link, without the webview.
+    fn follow_new_window(st: &mut AppState, opener: &str, link: &str) -> Option<Result<String, String>> {
+        let link = url(link);
+        let NewWindowDecision::RouteToApp(routed) = decide_new_window(&st.config.apps, &link, false)
+        else {
+            return None;
+        };
+        let site = new_window_site(&st.config.apps, opener, &link, routed);
+        Some(st.activate_tab(&site, TabTarget::New, Instant::now()).map(|opened| {
+            st.record_url(&opened.tab, &link);
+            opened.tab
+        }))
+    }
+
+    #[test]
+    fn new_window_links_open_an_active_tab_and_keep_the_current_page() {
+        let mut st = state();
+        let page = url("https://maxroll.gg/lost-ark/guide");
+        st.record_url(SITE, &page);
+        let link = "https://maxroll.gg/lost-ark/upgrade-calculator";
+        let opened = follow_new_window(&mut st, SITE, link).unwrap().unwrap();
+        assert_ne!(opened, SITE);
+        assert_eq!((st.active_tab(), st.tab_count(SITE)), (opened.as_str(), 2));
+        assert_eq!(st.last_urls.get(&opened), Some(&url(link)));
+        assert_eq!(st.last_urls.get(SITE), Some(&page));
+
+        // A link to another pinned site opens a tab there.
+        let other = st.config.apps.iter().find(|app| app.id == "loseii").unwrap().url.clone();
+        let opened = follow_new_window(&mut st, &opened, &other).unwrap().unwrap();
+        assert_eq!((site_of(&opened), st.active_id.as_str()), ("loseii", "loseii"));
+        assert_eq!((st.tab_count(SITE), st.tab_count("loseii")), (2, 2));
+    }
+
+    #[test]
+    fn new_window_links_stay_in_the_opener_when_two_sites_share_an_origin() {
+        let mut st = state();
+        let mut twin = st.config.apps.iter().find(|app| app.id == SITE).unwrap().clone();
+        twin.id = "twin".to_owned();
+        st.config.apps.push(twin);
+        let link = "https://maxroll.gg/lost-ark/a";
+        let opened = follow_new_window(&mut st, "twin:7", link).unwrap().unwrap();
+        assert_eq!(site_of(&opened), "twin");
+        // Any other opener falls back to the first match.
+        let opened = follow_new_window(&mut st, "loseii", link).unwrap().unwrap();
+        assert_eq!(site_of(&opened), SITE);
+    }
+
+    #[test]
+    fn new_window_links_at_the_tab_limit_change_nothing() {
+        let mut st = state();
+        while st.tab_count(SITE) < MAX_TABS_PER_SITE {
+            open(&mut st, SITE);
+        }
+        let last = st.active_tab().to_owned();
+        let page = url("https://maxroll.gg/lost-ark/kept");
+        st.record_url(&last, &page);
+        let (tabs, urls) = (st.tab_ids(SITE), st.last_urls.clone());
+        let link = "https://maxroll.gg/lost-ark/blocked";
+        let error = follow_new_window(&mut st, &last, link).unwrap().unwrap_err();
+        assert!(error.contains("12 open tabs"), "{error}");
+        assert_eq!((st.tab_ids(SITE), &st.last_urls), (tabs, &urls));
+        assert_eq!(st.active_tab(), last);
+
+        // From another site it does not switch either, and closing a tab makes room again.
+        st.activate_tab("loseii", TabTarget::LastActive, Instant::now()).unwrap();
+        assert!(follow_new_window(&mut st, "loseii", link).unwrap().is_err());
+        assert_eq!(st.active_id, "loseii");
+        st.close_tab(&last).unwrap();
+        assert!(follow_new_window(&mut st, "loseii", link).unwrap().is_ok());
+    }
+
+    #[test]
+    fn new_window_links_that_are_unsafe_external_or_oauth_never_open_a_tab() {
+        let mut st = state();
+        for link in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://maxroll.gg/550e8400-e29b-41d4-a716-446655440000",
+            "about:blank",
+            "http://maxroll.gg/lost-ark",
+            "https://maxroll.gg.evil.example/",
+            "https://github.com/tauri-apps/tauri",
+            "https://discord.com/oauth2/authorize?client_id=1",
+        ] {
+            assert!(follow_new_window(&mut st, SITE, link).is_none(), "{link}");
+        }
+        assert_eq!((st.tab_count(SITE), st.active_tab()), (1, SITE));
     }
 
     #[test]

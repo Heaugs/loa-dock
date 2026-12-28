@@ -1,15 +1,13 @@
 <!--
   Icon rail. Rust owns the tab list, active tab and accent, and pushes them through `rail-state-changed`.
   The WebView is only 64px wide, so hints use native `title` tooltips; only the
-  right-click menu widens it, and only while open.
+  right-click menu widens it, and only while open. It is as tall as the window, so its empty area drags it.
 -->
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { flip } from "svelte/animate";
   import { prefersReducedMotion } from "svelte/motion";
   import { ModeWatcher } from "mode-watcher";
-  import ArrowLeftIcon from "@lucide/svelte/icons/chevron-left";
-  import ArrowRightIcon from "@lucide/svelte/icons/chevron-right";
   import LoaderIcon from "@lucide/svelte/icons/loader-circle";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import RotateIcon from "@lucide/svelte/icons/rotate-cw";
@@ -28,8 +26,6 @@
 
   let tabs = $state.raw<Tab[]>([]);
   let activeId = $state<string | null>(null);
-  let canGoBack = $state(false);
-  let canGoForward = $state(false);
   let draggedId = $state<string | null>(null);
   let drop = $state<{ id: string; after: boolean } | null>(null);
   let list = $state<HTMLUListElement | null>(null);
@@ -63,8 +59,6 @@
     const focusedId = (document.activeElement as HTMLElement | null)?.dataset.id;
     tabs = state.tabs;
     activeId = state.activeId || (state.tabs[0]?.id ?? null);
-    canGoBack = state.canGoBack;
-    canGoForward = state.canGoForward;
     applyAccent(state.accentColor);
     applyLanguage(state.language);
     // Moving a node while reordering drops its focus.
@@ -136,6 +130,13 @@
     }
   }
 
+  /** Like the titlebar. The list keeps its own mouse handling, for reordering. */
+  function onMouseDown(event: MouseEvent) {
+    if (event.button !== 0 || (event.target as Element).closest("button, ul")) return;
+    event.preventDefault();
+    invoke("titlebar_action", { action: event.detail === 2 ? "toggle-maximize" : "drag" });
+  }
+
   onMount(async () => {
     let received = false;
     await Promise.all([
@@ -157,41 +158,17 @@
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
+<!-- The first icon sits 12px from the top, as far as the last action is from the bottom. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail flex h-full w-16 flex-col items-center gap-2 border-r py-3"
+  class="bg-rail flex h-full w-16 flex-col items-center gap-2 border-r pt-1 pb-3"
   aria-label={t("sidebar.navigation")}
+  onmousedown={onMouseDown}
 >
-  <div class="flex gap-1" role="group" aria-label={t("sidebar.history")}>
-    <Button
-      variant="ghost"
-      size="icon-xs"
-      class="text-muted-foreground"
-      title={t("sidebar.backHint")}
-      aria-label={t("sidebar.back")}
-      disabled={!canGoBack}
-      onclick={() => activeId && invoke("go_back", { id: activeId })}
-    >
-      <ArrowLeftIcon class="size-4" />
-    </Button>
-    <Button
-      variant="ghost"
-      size="icon-xs"
-      class="text-muted-foreground"
-      title={t("sidebar.forwardHint")}
-      aria-label={t("sidebar.forward")}
-      disabled={!canGoForward}
-      onclick={() => activeId && invoke("go_forward", { id: activeId })}
-    >
-      <ArrowRightIcon class="size-4" />
-    </Button>
-  </div>
-
-  <Separator class="w-7!" />
-
-  <div class="relative min-h-0 w-full flex-1 overflow-y-auto py-1 [scrollbar-width:none]">
+  <div class="relative min-h-0 w-full flex-1 overflow-y-auto pt-2 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
-        "bg-dock-accent absolute top-4 left-0 h-5 w-1 rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
+        "bg-dock-accent absolute top-5 left-0 h-5 w-1 rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
         activeIndex < 0 && "opacity-0",
       )}
       style:transform="translateY({Math.max(activeIndex, 0) * ITEM_STRIDE}px)"

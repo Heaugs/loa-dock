@@ -46,7 +46,9 @@ use crate::{
         suspend_webview, trim_process_working_set, ClipRect, NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
-    site_tabs::{build_site_tabs, is_web_url, site_of, Activation, SiteTabsState, TabTarget},
+    site_tabs::{
+        build_site_tabs, is_web_url, new_window_site, site_of, Activation, SiteTabsState, TabTarget,
+    },
     tray::{refresh_tray_menu, setup_tray, TrayAction},
     updater::{
         check_latest_release, download_and_verify_update, launch_installer, InstallUpdateResult,
@@ -228,14 +230,50 @@ mod tests {
         for window in [LogicalSize::new(31.0, 16.0), LogicalSize::new(0.0, 0.0)] {
             assert_eq!(
                 titlebar_size(window),
-                LogicalSize::new(window.width, TITLEBAR_HEIGHT)
+                LogicalSize::new(0.0, TITLEBAR_HEIGHT)
             );
             assert_eq!(
                 sidebar_size(window.height),
-                LogicalSize::new(SIDEBAR_WIDTH, 0.0)
+                LogicalSize::new(SIDEBAR_WIDTH, window.height)
             );
             assert_eq!(content_size(window), LogicalSize::new(0.0, 0.0));
         }
+        assert_eq!(sidebar_size(-1.0).height, 0.0);
+    }
+
+    #[test]
+    fn chrome_layout_tiles_the_window_beside_a_full_height_sidebar() {
+        let window = LogicalSize::new(1280.0, 800.0);
+        let (sidebar, titlebar, content) = (
+            sidebar_size(window.height),
+            titlebar_size(window),
+            content_size(window),
+        );
+        assert_eq!(sidebar_origin(), LogicalPosition::new(0.0, 0.0));
+        assert_eq!(sidebar, LogicalSize::new(64.0, 800.0));
+        assert_eq!(titlebar_origin(), LogicalPosition::new(64.0, 0.0));
+        assert_eq!(titlebar, LogicalSize::new(1216.0, 40.0));
+        assert_eq!(content_origin(), LogicalPosition::new(64.0, 40.0));
+        assert_eq!(content, LogicalSize::new(1216.0, 760.0));
+        let area = |size: LogicalSize<f64>| size.width * size.height;
+        assert_eq!(area(sidebar) + area(titlebar) + area(content), area(window));
+        let editor = editor_bounds(window, true);
+        assert_eq!(editor.position.to_logical::<f64>(1.0), content_origin());
+        assert_eq!(editor.size.to_logical::<f64>(1.0), content);
+    }
+
+    #[test]
+    fn window_actions_are_limited_to_the_local_chrome() {
+        for action in ["drag", "toggle-maximize", "minimize", "close"] {
+            assert!(can_run_window_action(TITLEBAR_LABEL, action));
+            for label in [EDITOR_LABEL, "maxroll-1", "sidebar-1", ""] {
+                assert!(!can_run_window_action(label, action), "{label}: {action}");
+            }
+        }
+        assert!(can_run_window_action("sidebar", "drag"));
+        assert!(can_run_window_action("sidebar", "toggle-maximize"));
+        assert!(!can_run_window_action("sidebar", "minimize"));
+        assert!(!can_run_window_action("sidebar", "close"));
     }
 
     #[test]
@@ -267,11 +305,11 @@ mod tests {
         let window = PhysicalSize::new(161_u32, 101_u32).to_logical::<f64>(2.5);
         assert_eq!(
             titlebar_size(window).to_physical::<u32>(2.5),
-            PhysicalSize::new(161, 100)
+            PhysicalSize::new(1, 100)
         );
         assert_eq!(
             sidebar_size(window.height).to_physical::<u32>(2.5),
-            PhysicalSize::new(160, 1)
+            PhysicalSize::new(160, 101)
         );
         assert_eq!(
             content_size(window).to_physical::<u32>(2.5),
@@ -296,16 +334,20 @@ mod tests {
     }
 }
 
+fn titlebar_origin() -> LogicalPosition<f64> {
+    LogicalPosition::new(SIDEBAR_WIDTH, 0.0)
+}
+
 fn titlebar_size(logical: LogicalSize<f64>) -> LogicalSize<f64> {
-    LogicalSize::new(logical.width.max(0.0), TITLEBAR_HEIGHT)
+    LogicalSize::new((logical.width - SIDEBAR_WIDTH).max(0.0), TITLEBAR_HEIGHT)
 }
 
 fn sidebar_origin() -> LogicalPosition<f64> {
-    LogicalPosition::new(0.0, TITLEBAR_HEIGHT)
+    LogicalPosition::new(0.0, 0.0)
 }
 
 fn sidebar_size(window_height: f64) -> LogicalSize<f64> {
-    LogicalSize::new(SIDEBAR_WIDTH, (window_height - TITLEBAR_HEIGHT).max(0.0))
+    LogicalSize::new(SIDEBAR_WIDTH, window_height.max(0.0))
 }
 
 /// Visible parts of the widened sidebar: the rail, plus the menu once it is placed.
@@ -467,6 +509,11 @@ fn emit_rail_announcement(app: &AppHandle, message: impl Into<String>) {
     let _ = app.emit_to("sidebar", "rail-announcement", message.into());
 }
 
+/// Shows why a tab did not open. The titlebar also announces it to screen readers.
+fn show_tab_error(app: &AppHandle, message: String) {
+    let _ = app.emit_to(TITLEBAR_LABEL, "tab-warning", message);
+}
+
 fn normal_window_bounds(window: &Window) -> Option<WindowBounds> {
     let scale = window.scale_factor().unwrap_or(1.0);
     let phys_size = window.inner_size().ok()?;
@@ -554,7 +601,7 @@ fn emit_titlebar_maximized(app: &AppHandle) {
 
 fn layout_visible_webviews(app: &AppHandle, logical: LogicalSize<f64>) {
     if let Some(titlebar) = app.get_webview(TITLEBAR_LABEL) {
-        place_webview(&titlebar, LogicalPosition::new(0.0, 0.0), titlebar_size(logical));
+        place_webview(&titlebar, titlebar_origin(), titlebar_size(logical));
     }
 
     if let Some(sidebar) = app.get_webview("sidebar") {
@@ -810,7 +857,7 @@ fn recreate_chrome_webview(app: &AppHandle, label: &'static str) {
         .map(|s| s.to_logical::<f64>(scale))
         .unwrap_or_else(|| LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT));
     let (position, size) = if label == TITLEBAR_LABEL {
-        (LogicalPosition::new(0.0, 0.0), titlebar_size(logical))
+        (titlebar_origin(), titlebar_size(logical))
     } else {
         (sidebar_origin(), sidebar_size(logical.height))
     };
@@ -994,6 +1041,7 @@ fn build_app_webview(
     let new_window_handle = app.clone();
     let load_handle = app.clone();
     let title_id = tab_id.clone();
+    let opener_id = tab_id.clone();
 
     WebviewBuilder::new(label, WebviewUrl::External(url))
         .background_color(DARK_BG)
@@ -1054,14 +1102,22 @@ fn build_app_webview(
             let decision = {
                 let shared = new_window_handle.state::<SharedState>();
                 let st = lock_state(&shared);
-                decide_new_window(&st.config.apps, &url, features.size().is_some())
+                match decide_new_window(&st.config.apps, &url, features.size().is_some()) {
+                    NewWindowDecision::RouteToApp(target) => NewWindowDecision::RouteToApp(
+                        new_window_site(&st.config.apps, &opener_id, &url, target),
+                    ),
+                    decision => decision,
+                }
             };
             match decision {
                 NewWindowDecision::AllowInAppPopup => NewWindowResponse::Allow,
-                NewWindowDecision::RouteToApp(target_id) => {
+                NewWindowDecision::RouteToApp(site) => {
                     let handle = new_window_handle.clone();
+                    // Creating a webview inside this callback would deadlock WebView2.
                     tauri::async_runtime::spawn(async move {
-                        activate_app(&handle, &target_id, Some(url), true);
+                        if let Err(error) = open_new_tab(&handle, &site, Some(url)) {
+                            show_tab_error(&handle, error);
+                        }
                     });
                     NewWindowResponse::Deny
                 }
@@ -1649,7 +1705,7 @@ fn on_window_restored(window: &Window, action: Option<PostRestoreAction>) {
                 resume_webview(&titlebar);
                 lock_state(&shared).power_low.remove(TITLEBAR_LABEL);
             }
-            place_webview(&titlebar, LogicalPosition::new(0.0, 0.0), titlebar_size(logical));
+            place_webview(&titlebar, titlebar_origin(), titlebar_size(logical));
             let _ = titlebar.show();
         }
         emit_titlebar_maximized(app);
@@ -3375,8 +3431,8 @@ fn execute_shortcut(app: &AppHandle, label: &str, action: ShortcutAction) {
             reset_app_to_home(app, &active_id);
         }
         ShortcutAction::NewTab => {
-            if let Err(error) = open_new_tab(app) {
-                emit_rail_announcement(app, error);
+            if let Err(error) = open_new_tab(app, &current_active_id(app), None) {
+                show_tab_error(app, error);
             }
         }
         ShortcutAction::CloseTab => {
@@ -3663,26 +3719,10 @@ async fn reload_app(app: AppHandle, caller: Webview, id: String) {
     navigate_active_webview(&app, &id, NavAction::Reload);
 }
 
-#[tauri::command]
-async fn go_back(app: AppHandle, caller: Webview, id: String) {
-    if caller.label() != "sidebar" {
-        return;
-    }
-    navigate_active_webview(&app, &id, NavAction::Back);
-}
-
-#[tauri::command]
-async fn go_forward(app: AppHandle, caller: Webview, id: String) {
-    if caller.label() != "sidebar" {
-        return;
-    }
-    navigate_active_webview(&app, &id, NavAction::Forward);
-}
-
-fn open_new_tab(app: &AppHandle) -> Result<(), String> {
-    let site = current_active_id(app);
-    let entry = find_config_app(app, &site).ok_or_else(|| "Website not found.".to_owned())?;
-    activate_tab(app, &site, TabTarget::New, None, true)?;
+/// Opens a sub-tab at `url`, or at the website's home page. At the tab limit it fails and changes nothing.
+fn open_new_tab(app: &AppHandle, site: &str, url: Option<Url>) -> Result<(), String> {
+    let entry = find_config_app(app, site).ok_or_else(|| "Website not found.".to_owned())?;
+    activate_tab(app, site, TabTarget::New, url, true)?;
     emit_rail_announcement(app, format!("Opened a new tab in {}", entry.name));
     Ok(())
 }
@@ -3693,7 +3733,7 @@ async fn create_site_tab(app: AppHandle, caller: Webview) -> Result<(), String> 
     if caller.label() != TITLEBAR_LABEL {
         return Err("Unauthorized".to_owned());
     }
-    open_new_tab(&app)
+    open_new_tab(&app, &current_active_id(&app), None)
 }
 
 #[tauri::command]
@@ -3737,6 +3777,14 @@ async fn go_back_active_tab(app: AppHandle, caller: Webview) {
         return;
     }
     navigate_active_webview(&app, &current_active_id(&app), NavAction::Back);
+}
+
+#[tauri::command]
+async fn go_forward_active_tab(app: AppHandle, caller: Webview) {
+    if caller.label() != TITLEBAR_LABEL {
+        return;
+    }
+    navigate_active_webview(&app, &current_active_id(&app), NavAction::Forward);
 }
 
 #[tauri::command]
@@ -3943,11 +3991,20 @@ fn copy_active_app_url(app: AppHandle, caller: Webview) -> bool {
         .is_some_and(|url| copy_text_to_clipboard(&caller.window(), url.as_str()))
 }
 
+/// The sidebar reaches the top edge of the window, so its empty area also drags and maximizes it.
+fn can_run_window_action(label: &str, action: &str) -> bool {
+    match label {
+        TITLEBAR_LABEL => true,
+        "sidebar" => matches!(action, "drag" | "toggle-maximize"),
+        _ => false,
+    }
+}
+
 // Sync command: runs on the main thread, so `start_dragging` starts the native move loop
 // while the mouse button is still held down.
 #[tauri::command]
 fn titlebar_action(caller: Webview, action: String) {
-    if caller.label() != TITLEBAR_LABEL {
+    if !can_run_window_action(caller.label(), &action) {
         return;
     }
     let window = caller.window();
@@ -4055,12 +4112,11 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             close_site_tab,
             navigate_active_tab,
             go_back_active_tab,
+            go_forward_active_tab,
             reload_active_tab,
             get_rail_state,
             switch_app,
             reload_app,
-            go_back,
-            go_forward,
             open_app_menu,
             reveal_app_menu,
             close_app_menu,
@@ -4227,7 +4283,7 @@ pub fn run_with_branding(branding: AppBranding, context: tauri::Context<tauri::W
             add_chrome_webview(
                 &window,
                 TITLEBAR_LABEL,
-                LogicalPosition::new(0.0, 0.0),
+                titlebar_origin(),
                 titlebar_size(initial_logical),
             )?;
 

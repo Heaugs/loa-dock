@@ -1,9 +1,10 @@
 <!--
-  Back, reload and the editable address of the active sub-tab. Rust validates what is typed and only opens
+  Back, forward, reload and the editable address of the active sub-tab. Rust validates what is typed and only opens
   http:// and https:// addresses; a rejected one stays in the field with the reason as its tooltip.
 -->
 <script lang="ts">
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
+  import ArrowRightIcon from "@lucide/svelte/icons/arrow-right";
   import CopyIcon from "@lucide/svelte/icons/copy";
   import GlobeIcon from "@lucide/svelte/icons/globe";
   import LockIcon from "@lucide/svelte/icons/lock";
@@ -17,12 +18,14 @@
     url,
     tabId,
     canGoBack,
+    canGoForward,
     loading,
     announce,
   }: {
     url: string;
     tabId: string;
     canGoBack: boolean;
+    canGoForward: boolean;
     loading: boolean;
     announce: (message: string) => void;
   } = $props();
@@ -99,18 +102,18 @@
   }
 </script>
 
-<!-- Tabs scroll, so they give up their space first; the field only shrinks in tiny windows. -->
+<!-- Tabs scroll, so they give up their space first. Tiny windows drop reload, which the sidebar also has. -->
 <div
-  class="flex min-w-0 shrink-0 items-center gap-0.5 max-[420px]:shrink"
+  class="flex min-w-0 shrink-0 items-center gap-0.5"
   role="group"
   aria-label={t("titlebar.navigation")}
 >
   <Button
     variant="ghost"
     size="icon-xs"
-    class="text-muted-foreground max-sm:hidden"
-    title={t("sidebar.backHint")}
-    aria-label={t("sidebar.back")}
+    class="text-muted-foreground"
+    title={t("titlebar.backHint")}
+    aria-label={t("titlebar.back")}
     disabled={!canGoBack}
     onclick={() => invoke("go_back_active_tab")}
   >
@@ -119,7 +122,18 @@
   <Button
     variant="ghost"
     size="icon-xs"
-    class="text-muted-foreground max-sm:hidden"
+    class="text-muted-foreground"
+    title={t("titlebar.forwardHint")}
+    aria-label={t("titlebar.forward")}
+    disabled={!canGoForward}
+    onclick={() => invoke("go_forward_active_tab")}
+  >
+    <ArrowRightIcon class="size-3.5" />
+  </Button>
+  <Button
+    variant="ghost"
+    size="icon-xs"
+    class="text-muted-foreground max-[30rem]:hidden"
     title={t("sidebar.reloadHint")}
     aria-label={t("sidebar.reload")}
     aria-busy={loading}
@@ -129,7 +143,7 @@
   </Button>
   <div
     class={cn(
-      "bg-muted/60 has-[input:focus]:border-ring has-[input:focus]:ring-ring/40 has-[input:focus]:bg-background ml-1 flex h-7 w-60 min-w-0 items-center gap-1.5 overflow-hidden rounded-full border pr-0.5 pl-2.5 transition-[width,background-color,border-color,box-shadow] duration-200 ease-out has-[input:focus]:w-96 has-[input:focus]:ring-2 max-lg:w-44 max-lg:has-[input:focus]:w-72 max-md:w-32 max-md:has-[input:focus]:w-48",
+      "bg-muted/60 has-[input:focus]:border-ring has-[input:focus]:ring-ring/40 has-[input:focus]:bg-background ml-1 flex h-7 w-60 min-w-0 items-center gap-1.5 overflow-hidden rounded-full border pr-0.5 pl-2.5 transition-[width,background-color,border-color,box-shadow] duration-200 ease-out has-[input:focus]:w-96 has-[input:focus]:ring-2 max-lg:w-44 max-lg:has-[input:focus]:w-72 max-md:w-32 max-md:has-[input:focus]:w-48 max-[30rem]:w-24 max-[30rem]:has-[input:focus]:w-32",
       invalid && "border-destructive! ring-destructive/30!",
     )}
     data-slot="input-group"

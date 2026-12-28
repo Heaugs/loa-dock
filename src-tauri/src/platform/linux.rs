@@ -231,7 +231,7 @@ pub fn place_webview(wv: &Webview, x: f64, y: f64, width: f64, height: f64) -> t
     })
 }
 
-/// There is no window clipping here: the widened sidebar only has to be above the page.
+/// There is no window clipping here: the widened sidebar only has to be above the page and the titlebar.
 pub fn clip_webview(wv: &Webview, rects: Option<Vec<ClipRect>>) {
     if rects.is_none() {
         return;

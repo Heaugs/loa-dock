@@ -32,18 +32,18 @@
   let maximized = $state(false);
   let pinned = $state(false);
   const announcer = new Announcer();
-  let warnings = $state.raw<string[]>([]);
+  let notice = $state.raw<{ messages: string[]; saved: boolean } | null>(null);
   const update = new UpdateController((message) => announcer.say(message));
   let warningTimer: ReturnType<typeof setTimeout>;
 
   const tab = $derived(rail?.tabs.find((tab) => tab.id === rail?.activeId));
   const page = $derived(siteTabs?.tabs.find(({ id }) => id === siteTabs?.activeTabId));
   const zoom = $derived(rail?.zoomPercent ?? 100);
-  const warning = $derived(
-    warnings.length
-      ? t("titlebar.settingsSaved", { warning: warnings.map(fromRust).join(" ") })
-      : "",
-  );
+  const warning = $derived.by(() => {
+    if (!notice) return "";
+    const text = notice.messages.map(fromRust).join(" ");
+    return notice.saved ? t("titlebar.settingsSaved", { warning: text }) : text;
+  });
 
   $effect(() => {
     document.title = tab ? `${tab.name} — ${appName}` : appName;
@@ -67,11 +67,11 @@
     action(event.detail === 2 ? "toggle-maximize" : "drag");
   }
 
-  function showWarnings(messages: string[]) {
+  function showWarning(messages: string[], saved: boolean) {
     clearTimeout(warningTimer);
-    warnings = messages;
+    notice = { messages, saved };
     announcer.say(warning);
-    warningTimer = setTimeout(() => (warnings = []), 9000);
+    warningTimer = setTimeout(() => (notice = null), 9000);
   }
 
   onMount(async () => {
@@ -94,7 +94,10 @@
         pinned = payload === true;
       }),
       listen<string[]>("settings-warning", ({ payload }) => {
-        if (Array.isArray(payload)) showWarnings(payload);
+        if (Array.isArray(payload) && payload.length) showWarning(payload, true);
+      }),
+      listen<string>("tab-warning", ({ payload }) => {
+        if (typeof payload === "string") showWarning([payload], false);
       }),
       update.start(),
     ]);
@@ -135,7 +138,7 @@
       {/key}
     {/if}
   </div>
-  <div class="h-full min-w-6 flex-1" data-drag-region></div>
+  <div class="h-full min-w-6 flex-1 max-[30rem]:min-w-2" data-drag-region></div>
 
   {#if page}
     <UrlBar
@@ -143,6 +146,7 @@
       url={page.url}
       tabId={page.id}
       canGoBack={rail?.canGoBack ?? false}
+      canGoForward={rail?.canGoForward ?? false}
       loading={page.loading}
       announce={(message) => announcer.say(message)}
     />
@@ -158,7 +162,7 @@
     >
   {/if}
   {#if warning}
-    <span class="text-warning mx-3 max-w-[30%] min-w-0 truncate" title={warning}>{warning}</span>
+    <span class="text-warning mx-3 max-w-[30%] min-w-0 shrink-0 truncate max-sm:shrink" title={warning}>{warning}</span>
   {:else if update.version}
     <GitHubButton {update} />
   {/if}
@@ -171,7 +175,8 @@
     aria-label={t("titlebar.controls")}
   >
     <div class="flex gap-0.5 px-1">
-      <ModeToggle />
+      <!-- Settings has it too. -->
+      <div class="flex max-[30rem]:hidden"><ModeToggle /></div>
       <Button
         variant="ghost"
         size="icon-xs"

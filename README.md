@@ -62,9 +62,11 @@ Configured in `config.json` on first launch. If that file cannot be read later, 
 
 - **Low RAM footprint:** Inactive tabs automatically suspend and hibernate after an idle timeout (60s by default, or 60s when minimized/in tray) to free memory, while tabs marked **Keep alive** stay ready in the background.
 - **Tabs inside each website:** The titlebar shows the open tabs of the active website, up to 12. Each website returns to the tab you used last, and the sidebar icon shows a count when more than one is open.
+  - Middle-click, `Ctrl+Click` and links that open a new window get their own tab when they lead to one of your websites. Other links still open in your browser.
   - Background tabs sleep on the same timers and reopen where they were. **Keep alive** covers only a website's first tab.
   - Extra tabs last until you quit LOA Dock; they are not saved in `config.json`.
 - **Custom titlebar** that follows the light, dark or system theme:
+  - **Back, forward and reload** buttons (`Alt+Left`, `Alt+Right`, `Ctrl+R`) next to the address.
   - **Address bar** for the active tab: type an `http://` or `https://` address and press Enter, or copy the current one.
   - **Always-on-Top Pin** button (`Ctrl+Shift+P`) to keep LOA Dock pinned above your game or other windows.
   - **Zoom chip** (for example `110%`) while the active site is not at 100%. Click it to reset.
