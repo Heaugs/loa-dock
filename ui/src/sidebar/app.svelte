@@ -207,7 +207,7 @@
 
   <Separator class="w-8!" />
 
-  <!-- The padding leaves room for the first badge; the margin takes it back from the gap. -->
+  <!-- The padding leaves room for the focus ring of the first app; the margin takes it back from the gap. -->
   <div class="relative -mt-1.5 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
@@ -277,12 +277,6 @@
             >
               <AppIcon icon={tab.icon} name={tab.name} class="size-6 rounded-sm" />
             </span>
-            {#if tab.tabCount > 1}
-              <span
-                class="bg-foreground text-background ring-rail absolute -top-1 -right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] leading-none font-semibold tabular-nums ring-2"
-                aria-hidden="true">{tab.tabCount}</span
-              >
-            {/if}
             {#if tab.loading}
               <span class="bg-rail absolute -right-1 -bottom-1 rounded-full p-px">
                 <LoaderIcon class="text-dock-accent size-3 animate-spin" />

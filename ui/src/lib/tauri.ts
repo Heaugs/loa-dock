@@ -28,7 +28,10 @@ export interface Tab {
 
 export interface SiteTab {
   id: string;
+  /** Full page title. */
   title: string;
+  /** `title` without the website's name at the end. */
+  label: string;
   url: string;
   loading: boolean;
 }

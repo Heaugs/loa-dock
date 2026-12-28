@@ -78,7 +78,7 @@
         }}
       >
         {#if tab.loading}<LoaderIcon class="text-dock-accent size-3 animate-spin" />{/if}
-        <span class="truncate">{tab.title}</span>
+        <span class="truncate">{tab.label}</span>
         {#snippet action()}
           {#if closable}
             <!-- Out of the Tab order: with the keyboard, Delete on the tab closes it. -->

@@ -109,7 +109,10 @@ pub struct ClosedTab {
 #[serde(rename_all = "camelCase")]
 pub struct SiteTabInfo {
     pub id: String,
+    /// Full page title, for the tooltip.
     pub title: String,
+    /// `title` without the website's name at the end, for the tab itself.
+    pub label: String,
     pub url: String,
     pub loading: bool,
 }
@@ -140,6 +143,36 @@ fn clean_title(raw: &str) -> Option<String> {
         .collect();
     let title: String = words.join(" ").chars().take(MAX_TITLE_CHARS).collect();
     (!title.is_empty() && title != "about:blank").then_some(title)
+}
+
+/// Drops the website's name from the end of a page title: whatever follows the last ` | `, or what follows
+/// another separator when it names the site or its address. Never leaves the tab without a label.
+fn tab_label<'a>(title: &'a str, site: &AppConfigEntry, page: &Url) -> &'a str {
+    if title == site.name {
+        return title;
+    }
+    if let Some((label, _)) = title.rsplit_once(" | ") {
+        return label;
+    }
+    let configured = site.url.parse::<Url>().ok();
+    let is_brand = |text: &str| {
+        let text = text.to_lowercase();
+        text == site.name.trim().to_lowercase()
+            || [Some(page), configured.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(Url::domain)
+                .any(|host| {
+                    let host = host.strip_prefix("www.").unwrap_or(host);
+                    // `maxroll` in both `maxroll.gg` and `www.maxroll.gg`.
+                    text == host || host.rsplit('.').nth(1) == Some(text.as_str())
+                })
+    };
+    [" - ", " – ", " — ", " · ", " • "]
+        .into_iter()
+        .filter_map(|separator| title.rsplit_once(separator))
+        .find(|(_, brand)| is_brand(brand))
+        .map_or(title, |(label, _)| label)
 }
 
 fn title_from_url(site: &AppConfigEntry, url: &Url) -> String {
@@ -441,8 +474,13 @@ pub fn build_site_tabs(st: &AppState) -> SiteTabsState {
                 .map(|title| title.text.clone())
                 .or_else(|| url.as_ref().map(|url| title_from_url(site, url)))
                 .unwrap_or_else(|| site.name.clone());
+            let label = url
+                .as_ref()
+                .map_or(title.as_str(), |url| tab_label(&title, site, url))
+                .to_owned();
             SiteTabInfo {
                 title,
+                label,
                 url: url.map(Into::into).unwrap_or_default(),
                 loading: st.loading_tabs.contains(&id),
                 id,
@@ -903,6 +941,52 @@ mod tests {
             assert!(!st.record_title(SITE, &url(ignored), "Fake"), "{ignored}");
         }
         assert_eq!(st.last_urls[SITE], url("https://other.example/"));
+    }
+
+    #[test]
+    fn tab_labels_drop_the_website_name_and_titles_keep_it() {
+        let st = state();
+        let mut site = st.config.apps[0].clone();
+        let mut check = |name: &str, address: &str, cases: &[(&str, &str)]| {
+            site.name = name.to_owned();
+            site.url = address.to_owned();
+            for (title, label) in cases {
+                assert_eq!(tab_label(title, &site, &url(address)), *label, "{title}");
+            }
+        };
+        check("Neria", "https://neria.lol/", &[
+            ("Dashboard | Neria", "Dashboard"),
+            ("Aegir HM | Logs | Neria", "Aegir HM | Logs"),
+            ("| Neria", "| Neria"),
+            ("- Neria", "- Neria"),
+            ("Neria", "Neria"),
+            ("A|B", "A|B"),
+        ]);
+        check("Bible", "https://lostark.bible/", &[
+            ("Statistics | lostark.bible", "Statistics"),
+            ("Raid Leaderboards | lostark.bible", "Raid Leaderboards"),
+            ("Classes · LostArk.Bible", "Classes"),
+            ("Classes • BIBLE", "Classes"),
+        ]);
+        check("Guides", "https://www.maxroll.gg/lost-ark", &[
+            ("Honing Calculator - Maxroll", "Honing Calculator"),
+            ("Honing - Tier 4 – maxroll.gg", "Honing - Tier 4"),
+            ("Honing — guides", "Honing"),
+            ("Character - Something Unrelated", "Character - Something Unrelated"),
+            ("Maxroll - Lost Ark builds", "Maxroll - Lost Ark builds"),
+        ]);
+        check("LOA | Tools", "https://tools.example/", &[("LOA | Tools", "LOA | Tools")]);
+        // The page can be on another host than the configured one; both names count.
+        site.url = "https://www.maxroll.gg/lost-ark".to_owned();
+        assert_eq!(tab_label("Login - Other", &site, &url("https://other.example/")), "Login");
+        assert_eq!(tab_label("Login - Maxroll", &site, &url("https://other.example/")), "Login");
+
+        let mut st = state();
+        let page = url("https://maxroll.gg/lost-ark/honing");
+        st.record_url(SITE, &page);
+        st.record_title(SITE, &page, "Honing  | Maxroll");
+        let tab = &build_site_tabs(&st).tabs[0];
+        assert_eq!((tab.title.as_str(), tab.label.as_str()), ("Honing | Maxroll", "Honing"));
     }
 
     #[test]

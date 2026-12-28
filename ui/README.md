@@ -31,6 +31,7 @@ live in `src-tauri/src/*.js`, not here.
   must match `corner_colors` in `lib.rs`; the titlebar reports the theme with `set_chrome_theme`.
 - **Sub-tabs:** `src-tauri/src/site_tabs.rs` owns them. `rail-state-changed` carries only each site's `tabCount`;
   `site-tabs-changed` sends the active site's strip to the titlebar. The titlebar commands act on the active site only.
+  A tab shows `label`, the page title without the website's name; its tooltip shows the full `title`.
 - **New windows:** `decide_new_window` (`security.rs`) decides. A link to a pinned website opens a sub-tab there; at the
   tab limit nothing opens and `tab-warning` shows the reason in the titlebar.
 - **Window dragging:** the titlebar and the empty area of the sidebar call `titlebar_action`; Rust lets the sidebar only
