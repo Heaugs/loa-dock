@@ -2,6 +2,12 @@
 
 All notable changes to **LOA Dock** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Links between websites:** A plain click on a link to a pinned website now opens it in that website's current tab. Middle-click or `Ctrl+Click` opens a new tab.
+- **Sidebar:** The Home button lines up with the tabs and has no background until you hover or open it. Sleeping websites are just dimmed, without a dashed border or dot.
+
 ## [1.1.1] - 2026-12-28
 
 - Small UI changes.

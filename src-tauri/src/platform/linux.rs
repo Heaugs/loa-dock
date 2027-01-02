@@ -3,11 +3,15 @@
 //! GTK, WebKitGTK and libsoup are already linked through Tauri, which does not re-export their
 //! bindings, so the few functions used here are declared by hand.
 
-use super::{xdg, ClipRect, NavAction, ProcessFailedReport};
+use super::{
+    links::{record_press, Button},
+    xdg, ClipRect, NavAction, ProcessFailedReport,
+};
 use crate::{
     config::{sanitize_zoom, ZoomStep, DEFAULT_ZOOM},
     hibernation::{resolve_shortcut, ShortcutAction},
     logging::log_warn,
+    site_tabs::NewWindowIntent,
 };
 use std::{
     cell::Cell,
@@ -49,6 +53,22 @@ extern "C" {
         destroy_data: Option<unsafe extern "C" fn(Ptr, Ptr)>,
         flags: c_uint,
     ) -> std::ffi::c_ulong;
+    fn g_signal_add_emission_hook(
+        signal: c_uint,
+        detail: u32,
+        hook: unsafe extern "C" fn(Ptr, c_uint, *const GValue, Ptr) -> c_int,
+        data: Ptr,
+        destroy_data: Option<unsafe extern "C" fn(Ptr)>,
+    ) -> std::ffi::c_ulong;
+    fn g_signal_lookup(name: *const c_char, class: usize) -> c_uint;
+    fn g_value_get_enum(value: *const GValue) -> c_int;
+    fn g_value_get_object(value: *const GValue) -> Ptr;
+}
+
+#[repr(C)]
+struct GValue {
+    class: usize,
+    data: [u64; 2],
 }
 
 #[link(name = "gtk-3")]
@@ -109,6 +129,12 @@ extern "C" {
 
 #[link(name = "webkit2gtk-4.1")]
 extern "C" {
+    fn webkit_navigation_action_get_modifiers(action: Ptr) -> c_uint;
+    fn webkit_navigation_action_get_mouse_button(action: Ptr) -> c_uint;
+    fn webkit_navigation_action_get_navigation_type(action: Ptr) -> c_int;
+    fn webkit_navigation_action_is_redirect(action: Ptr) -> c_int;
+    fn webkit_navigation_policy_decision_get_navigation_action(decision: Ptr) -> Ptr;
+    fn webkit_web_view_get_type() -> usize;
     fn webkit_web_view_can_go_back(view: Ptr) -> c_int;
     fn webkit_web_view_can_go_forward(view: Ptr) -> c_int;
     fn webkit_web_view_get_back_forward_list(view: Ptr) -> Ptr;
@@ -391,9 +417,11 @@ pub fn perform_webview_navigation(wv: &Webview, action: NavAction) {
     });
 }
 
+/// `GDK_CONTROL_MASK`.
+const CONTROL: c_uint = 1 << 2;
+
 unsafe fn modifiers(event: Ptr) -> (bool, bool, bool, bool) {
     const SHIFT: c_uint = 1;
-    const CONTROL: c_uint = 1 << 2;
     const ALT: c_uint = 1 << 3;
     const SUPER: c_uint = (1 << 6) | (1 << 26);
     let mut state = 0;
@@ -534,6 +562,83 @@ pub fn attach_shortcut_hook<C, F>(
                 ZoomStep::Out
             }));
             true
+        });
+    });
+}
+
+thread_local! {
+    /// The link whose navigation WebKitGTK is asking about right now.
+    static CLICKED_LINK: Cell<Option<NewWindowIntent>> = const { Cell::new(None) };
+}
+
+/// Runs before wry's `decide-policy` handler, which only passes on the address and keeps the signal from any
+/// handler connected later.
+unsafe extern "C" fn read_link_click(
+    _hint: Ptr,
+    count: c_uint,
+    values: *const GValue,
+    _data: Ptr,
+) -> c_int {
+    const NAVIGATION_ACTION: c_int = 0;
+    const LINK_CLICKED: c_int = 0;
+    CLICKED_LINK.set(None);
+    // The web view, the decision and its type.
+    if count == 3 && g_value_get_enum(values.add(2)) == NAVIGATION_ACTION {
+        let action = webkit_navigation_policy_decision_get_navigation_action(g_value_get_object(
+            values.add(1),
+        ));
+        if !action.is_null()
+            && webkit_navigation_action_get_navigation_type(action) == LINK_CLICKED
+            && webkit_navigation_action_is_redirect(action) == 0
+        {
+            let explicit = webkit_navigation_action_get_mouse_button(action) == 2
+                || webkit_navigation_action_get_modifiers(action) & CONTROL != 0;
+            CLICKED_LINK.set(Some(if explicit {
+                NewWindowIntent::OpenNewTab
+            } else {
+                NewWindowIntent::ReuseActiveTab
+            }));
+        }
+    }
+    1
+}
+
+/// How the user clicked the link that is navigating, for `on_navigation`. `None` for anything else, such as
+/// scripts, forms, redirects and frames that load by themselves.
+pub fn take_clicked_link() -> Option<NewWindowIntent> {
+    CLICKED_LINK.take()
+}
+
+/// Watches how links are clicked in a website: presses for links that ask for a new window, and the click
+/// itself for the others.
+pub fn attach_link_hook(wv: &Webview) {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    let _ = with_view(wv, |view| unsafe {
+        // One hook serves every web view.
+        HOOK.call_once(|| {
+            let signal = g_signal_lookup(c"decide-policy".as_ptr(), webkit_web_view_get_type());
+            g_signal_add_emission_hook(signal, 0, read_link_click, null_mut(), None);
+        });
+        connect_event(view, c"button-press-event", |_, event| {
+            let mut button = 0;
+            gdk_event_get_button(event, &mut button);
+            let button = match button {
+                1 => Button::Primary,
+                2 => Button::Middle,
+                3 => Button::Secondary,
+                _ => return false,
+            };
+            record_press(button, modifiers(event).0);
+            false
+        });
+        connect_event(view, c"key-press-event", |_, event| {
+            const ENTER: [c_uint; 2] = [0xff0d, 0xff8d];
+            let mut key = 0;
+            gdk_event_get_keyval(event, &mut key);
+            if ENTER.contains(&key) {
+                record_press(Button::Primary, modifiers(event).0);
+            }
+            false
         });
     });
 }

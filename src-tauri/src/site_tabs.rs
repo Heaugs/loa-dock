@@ -9,6 +9,7 @@
 use crate::{
     config::AppConfigEntry,
     hibernation::{is_keep_alive_state, AppState},
+    security::{decide_new_window, is_oauth_url, NewWindowDecision},
 };
 use serde::Serialize;
 use std::time::Instant;
@@ -68,6 +69,42 @@ pub fn new_window_site(apps: &[AppConfigEntry], opener: &str, url: &Url, routed:
     } else {
         routed
     }
+}
+
+/// How the user opened a link to a pinned site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWindowIntent {
+    /// Plain click: the site's current tab goes to the link, even with `target="_blank"`.
+    ReuseActiveTab,
+    /// Middle-click, `Ctrl+Click` or the context menu.
+    OpenNewTab,
+}
+
+impl NewWindowIntent {
+    pub fn tab_target(self) -> TabTarget<'static> {
+        match self {
+            Self::ReuseActiveTab => TabTarget::LastActive,
+            Self::OpenNewTab => TabTarget::New,
+        }
+    }
+}
+
+/// Other pinned site that takes over a plain link, so it behaves like the same link with `target="_blank"`.
+/// `None` lets the tab follow it. `current` is the page with the link.
+pub fn cross_site_link(
+    apps: &[AppConfigEntry],
+    opener: &str,
+    current: Option<&Url>,
+    url: &Url,
+) -> Option<String> {
+    let NewWindowDecision::RouteToApp(routed) = decide_new_window(apps, url, false) else {
+        return None;
+    };
+    // A sign-in that goes through another pinned site must finish in the tab where it started.
+    let signs_in = url.query_pairs().any(|(key, _)| key == "redirect_uri")
+        || current.is_some_and(|page| is_oauth_url(page) || page.origin() == url.origin());
+    let site = new_window_site(apps, opener, url, routed);
+    (!signs_in && site != site_of(opener)).then_some(site)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -495,7 +532,6 @@ mod tests {
         mark_minimized_active_tab, set_keep_alive_state, tests::make_test_state, SpawnedTab,
         TabPowerStatus,
     };
-    use crate::security::{decide_new_window, NewWindowDecision};
     use std::time::Duration;
 
     const SITE: &str = "maxroll";
@@ -638,21 +674,30 @@ mod tests {
     }
 
     /// What `on_new_window` does with a link, without the webview.
-    fn follow_new_window(st: &mut AppState, opener: &str, link: &str) -> Option<Result<String, String>> {
+    fn follow(
+        st: &mut AppState,
+        opener: &str,
+        link: &str,
+        intent: NewWindowIntent,
+    ) -> Option<Result<String, String>> {
         let link = url(link);
         let NewWindowDecision::RouteToApp(routed) = decide_new_window(&st.config.apps, &link, false)
         else {
             return None;
         };
         let site = new_window_site(&st.config.apps, opener, &link, routed);
-        Some(st.activate_tab(&site, TabTarget::New, Instant::now()).map(|opened| {
+        Some(st.activate_tab(&site, intent.tab_target(), Instant::now()).map(|opened| {
             st.record_url(&opened.tab, &link);
             opened.tab
         }))
     }
 
+    fn follow_new_window(st: &mut AppState, opener: &str, link: &str) -> Option<Result<String, String>> {
+        follow(st, opener, link, NewWindowIntent::OpenNewTab)
+    }
+
     #[test]
-    fn new_window_links_open_an_active_tab_and_keep_the_current_page() {
+    fn explicit_new_tab_links_open_an_active_tab_and_keep_the_current_page() {
         let mut st = state();
         let page = url("https://maxroll.gg/lost-ark/guide");
         st.record_url(SITE, &page);
@@ -668,6 +713,81 @@ mod tests {
         let opened = follow_new_window(&mut st, &opened, &other).unwrap().unwrap();
         assert_eq!((site_of(&opened), st.active_id.as_str()), ("loseii", "loseii"));
         assert_eq!((st.tab_count(SITE), st.tab_count("loseii")), (2, 2));
+    }
+
+    #[test]
+    fn plain_links_go_to_the_current_tab_of_their_site() {
+        let mut st = state();
+        let link = "https://maxroll.gg/lost-ark/upgrade-calculator";
+        let reuse = NewWindowIntent::ReuseActiveTab;
+        assert_eq!(follow(&mut st, SITE, link, reuse), Some(Ok(SITE.to_owned())));
+        assert_eq!((st.active_tab(), st.tab_count(SITE)), (SITE, 1));
+        assert_eq!(build_site_tabs(&st).tabs[0].url, link);
+
+        // Another site keeps its tabs and shows the link in the one it had open, even while asleep.
+        open(&mut st, "loseii");
+        let current = open(&mut st, "loseii");
+        st.take_live_tab(&current);
+        let first = st.last_urls.get("loseii").cloned();
+        st.activate_tab(SITE, TabTarget::LastActive, Instant::now()).unwrap();
+        let link = "https://www.loseii.com/tools?from=maxroll";
+        assert_eq!(follow(&mut st, SITE, link, reuse), Some(Ok(current.clone())));
+        assert_eq!((st.active_id.as_str(), st.active_tab()), ("loseii", current.as_str()));
+        assert_eq!((st.tab_count(SITE), st.tab_count("loseii")), (1, 3));
+        assert_eq!(st.last_urls.get(&current), Some(&url(link)));
+        assert_eq!(st.last_urls.get("loseii").cloned(), first);
+    }
+
+    #[test]
+    fn plain_links_still_work_at_the_tab_limit() {
+        let mut st = state();
+        while st.tab_count(SITE) < MAX_TABS_PER_SITE {
+            open(&mut st, SITE);
+        }
+        let last = st.active_tab().to_owned();
+        let link = "https://maxroll.gg/lost-ark/a";
+        assert_eq!(
+            follow(&mut st, SITE, link, NewWindowIntent::ReuseActiveTab),
+            Some(Ok(last))
+        );
+        assert_eq!(st.tab_count(SITE), MAX_TABS_PER_SITE);
+    }
+
+    #[test]
+    fn plain_links_leave_their_tab_only_for_another_pinned_site() {
+        let apps = state().config.apps;
+        let page = url("https://maxroll.gg/lost-ark");
+        let site = |opener: &str, page: &Url, link: &str| {
+            cross_site_link(&apps, opener, Some(page), &url(link))
+        };
+        let loseii = Some("loseii".to_owned());
+        assert_eq!(site(SITE, &page, "https://www.loseii.com/tools"), loseii);
+        assert_eq!(site("maxroll:7", &page, "https://www.loseii.com/tools"), loseii);
+        // A tab that wandered to an unpinned page still hands over links to pinned sites.
+        assert_eq!(site(SITE, &url("https://search.example/"), "https://www.loseii.com/"), loseii);
+        for link in [
+            "https://maxroll.gg/lost-ark/guide",
+            "https://search.example/",
+            // Only the exact HTTPS origin counts.
+            "http://www.loseii.com/tools",
+            "https://sub.loseii.com/",
+            "https://www.loseii.com:8443/",
+            "https://www.loseii.com.evil.example/",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,x",
+            "blob:https://www.loseii.com/550e8400-e29b-41d4-a716-446655440000",
+            "about:blank",
+            // Sign-in.
+            "https://discord.com/oauth2/authorize?client_id=1",
+            "https://www.loseii.com/authorize?client_id=1&redirect_uri=https%3A%2F%2Fmaxroll.gg%2F",
+        ] {
+            assert_eq!(site(SITE, &page, link), None, "{link}");
+        }
+        // Coming back from a sign-in, or moving inside a pinned site that this tab is visiting.
+        let sign_in = url("https://discord.com/oauth2/authorize?client_id=1");
+        assert_eq!(site(SITE, &sign_in, "https://www.loseii.com/callback"), None);
+        assert_eq!(site(SITE, &url("https://www.loseii.com/login"), "https://www.loseii.com/consent"), None);
     }
 
     #[test]
@@ -723,7 +843,9 @@ mod tests {
             "https://github.com/tauri-apps/tauri",
             "https://discord.com/oauth2/authorize?client_id=1",
         ] {
-            assert!(follow_new_window(&mut st, SITE, link).is_none(), "{link}");
+            for intent in [NewWindowIntent::ReuseActiveTab, NewWindowIntent::OpenNewTab] {
+                assert!(follow(&mut st, SITE, link, intent).is_none(), "{link}");
+            }
         }
         assert_eq!((st.tab_count(SITE), st.active_tab()), (1, SITE));
     }

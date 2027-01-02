@@ -43,11 +43,13 @@ use crate::{
         focus_visible_webview, hide_window_reliable, is_window_really_visible,
         open_folder_in_file_manager, open_in_system_browser, perform_webview_navigation,
         post_webview_message, resume_webview, set_keep_alive_low_memory, show_window_reliable,
-        suspend_webview, trim_process_working_set, corner_side, hairline, ClipRect, NavAction, ProcessFailedReport,
+        suspend_webview, take_new_window_intent, trim_process_working_set, corner_side, hairline, ClipRect,
+        NavAction, ProcessFailedReport,
     },
     security::{decide_new_window, evaluate_permission_request, NewWindowDecision},
     site_tabs::{
-        build_site_tabs, is_web_url, new_window_site, site_of, Activation, SiteTabsState, TabTarget,
+        build_site_tabs, cross_site_link, is_web_url, new_window_site, site_of, Activation, NewWindowIntent,
+        SiteTabsState, TabTarget,
     },
     tray::{refresh_tray_menu, setup_tray, TrayAction},
     updater::{
@@ -1156,8 +1158,22 @@ fn build_app_webview(
     let load_handle = app.clone();
     let title_id = tab_id.clone();
     let opener_id = tab_id.clone();
+    #[cfg(target_os = "linux")]
+    let (link_handle, link_id) = (app.clone(), tab_id.clone());
 
-    WebviewBuilder::new(label, WebviewUrl::External(url))
+    let builder = WebviewBuilder::new(label, WebviewUrl::External(url));
+    // Windows decides in `attach_link_hook`, which knows more about the navigation than this callback.
+    #[cfg(target_os = "linux")]
+    let builder = builder.on_navigation(move |url| match platform::take_clicked_link() {
+        Some(NewWindowIntent::ReuseActiveTab) => !take_over_link(&link_handle, &link_id, url),
+        // WebKitGTK would follow the link in the same tab, which is only right for a sign-in page.
+        Some(intent) => matches!(
+            open_new_window(&link_handle, &link_id, url.clone(), false, intent),
+            NewWindowResponse::Allow
+        ),
+        None => true,
+    });
+    builder
         .background_color(DARK_BG)
         .additional_browser_args(BROWSER_ARGS)
         .disable_drag_drop_handler()
@@ -1213,35 +1229,74 @@ fn build_app_webview(
             evaluate_permission_request(&st.config.apps, current_url.as_ref(), kind)
         })
         .on_new_window(move |url, features| {
-            let decision = {
-                let shared = new_window_handle.state::<SharedState>();
-                let st = lock_state(&shared);
-                match decide_new_window(&st.config.apps, &url, features.size().is_some()) {
-                    NewWindowDecision::RouteToApp(target) => NewWindowDecision::RouteToApp(
-                        new_window_site(&st.config.apps, &opener_id, &url, target),
-                    ),
-                    decision => decision,
-                }
-            };
-            match decision {
-                NewWindowDecision::AllowInAppPopup => NewWindowResponse::Allow,
-                NewWindowDecision::RouteToApp(site) => {
-                    let handle = new_window_handle.clone();
-                    // Creating a webview inside this callback would deadlock WebView2.
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(error) = open_new_tab(&handle, &site, Some(url)) {
-                            show_tab_error(&handle, error);
-                        }
-                    });
-                    NewWindowResponse::Deny
-                }
-                NewWindowDecision::OpenInSystemBrowser => {
-                    open_link(&url);
-                    NewWindowResponse::Deny
-                }
-                NewWindowDecision::Deny => NewWindowResponse::Deny,
-            }
+            let intent = take_new_window_intent();
+            open_new_window(&new_window_handle, &opener_id, url, features.size().is_some(), intent)
         })
+}
+
+/// Decides where a link that asks for a new window opens. `opener` is the tab that has it.
+fn open_new_window(
+    app: &AppHandle,
+    opener: &str,
+    url: Url,
+    has_explicit_size: bool,
+    intent: NewWindowIntent,
+) -> NewWindowResponse<tauri::Wry> {
+    let decision = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        match decide_new_window(&st.config.apps, &url, has_explicit_size) {
+            NewWindowDecision::RouteToApp(target) => NewWindowDecision::RouteToApp(
+                new_window_site(&st.config.apps, opener, &url, target),
+            ),
+            decision => decision,
+        }
+    };
+    match decision {
+        NewWindowDecision::AllowInAppPopup => NewWindowResponse::Allow,
+        NewWindowDecision::RouteToApp(site) => {
+            open_site_link(app, site, url, intent);
+            NewWindowResponse::Deny
+        }
+        NewWindowDecision::OpenInSystemBrowser => {
+            open_link(&url);
+            NewWindowResponse::Deny
+        }
+        NewWindowDecision::Deny => NewWindowResponse::Deny,
+    }
+}
+
+/// Opens a link in the current tab of a pinned site, or in a new one.
+fn open_site_link(app: &AppHandle, site: String, url: Url, intent: NewWindowIntent) {
+    let app = app.clone();
+    // Creating a webview inside the callback that reported the link would deadlock WebView2.
+    tauri::async_runtime::spawn(async move {
+        let opened = match intent.tab_target() {
+            TabTarget::New => open_new_tab(&app, &site, Some(url)),
+            target => activate_tab(&app, &site, target, Some(url), true),
+        };
+        if let Err(error) = opened {
+            show_tab_error(&app, error);
+        }
+    });
+}
+
+/// Moves a plain link to another pinned site into that site's current tab. False leaves it to the tab.
+fn take_over_link(app: &AppHandle, opener: &str, url: &Url) -> bool {
+    let site = {
+        let shared = app.state::<SharedState>();
+        let st = lock_state(&shared);
+        // Only the page on screen can be clicked.
+        if !st.is_active_tab(opener) {
+            return false;
+        }
+        cross_site_link(&st.config.apps, opener, st.last_urls.get(opener), url)
+    };
+    let Some(site) = site else {
+        return false;
+    };
+    open_site_link(app, site, url.clone(), NewWindowIntent::ReuseActiveTab);
+    true
 }
 
 /// Opens a link when there is nowhere to show a failure.
@@ -1271,6 +1326,13 @@ fn add_app_webview(
     )?;
     sync_content_corner(app);
     attach_app_hooks(app, id.to_owned(), &wv);
+    #[cfg(target_os = "linux")]
+    platform::attach_link_hook(&wv);
+    #[cfg(windows)]
+    {
+        let (link_app, opener) = (app.clone(), id.to_owned());
+        platform::attach_link_hook(&wv, move |url| take_over_link(&link_app, &opener, url));
+    }
     #[cfg(windows)]
     {
         let current_app = app.clone();

@@ -18,6 +18,8 @@ use tauri::{AppHandle, Url, Webview, Window};
 
 mod corner;
 pub use corner::*;
+mod links;
+pub use links::*;
 
 #[cfg(target_os = "linux")]
 mod linux;

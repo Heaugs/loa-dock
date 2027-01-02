@@ -171,16 +171,16 @@
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
-<!-- Home is centered on the 44px titlebar; the last action is as far from the bottom edge. -->
+<!-- Home and the line below it continue the 44px titlebar; the apps start below the page's rounded corner. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
-  class="bg-rail relative flex h-full w-16 flex-col items-center gap-2 pb-1"
+  class="bg-rail relative flex h-full w-16 flex-col items-center pb-1"
   aria-label={t("sidebar.navigation")}
   onmousedown={onMouseDown}
 >
   <!-- Only beside the page: above it, sidebar and titlebar are one surface. Outer edge of the 64px rail. -->
   <div class="pointer-events-none absolute top-[43px] bottom-0 left-0 w-16 border-r" aria-hidden="true"></div>
-  <div class="relative flex w-full justify-center pt-1">
+  <div class="relative flex h-11 w-full shrink-0 items-center justify-center">
     <span
       class={cn(
         "bg-dock-accent absolute top-3 left-0 h-5 w-[3px] rounded-r-full transition-opacity duration-200 ease-out forced-colors:bg-[Highlight]",
@@ -191,10 +191,10 @@
     <button
       type="button"
       class={cn(
-        "focus-visible:ring-ring flex size-9 items-center justify-center rounded-lg border transition-[transform,background-color,border-color,color] outline-none focus-visible:ring-2 active:scale-95",
+        "focus-visible:ring-ring flex size-9 items-center justify-center rounded-[9px] border transition-[transform,background-color,border-color,color] outline-none focus-visible:ring-2 active:scale-95",
         home
           ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
-          : "bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border-transparent",
+          : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent bg-transparent",
       )}
       title={t("home.title")}
       aria-label={t("home.title")}
@@ -203,12 +203,12 @@
     >
       <HomeIcon class="size-4.5" />
     </button>
+    <!-- Same row as the bottom line of the titlebar. -->
+    <Separator class="absolute bottom-0 left-0" />
   </div>
 
-  <Separator class="w-8!" />
-
-  <!-- The padding leaves room for the focus ring of the first app; the margin takes it back from the gap. -->
-  <div class="relative -mt-1.5 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
+  <!-- 16px above the first app. Part of it is padding, which leaves room for the focus ring. -->
+  <div class="relative mt-2.5 mb-2 min-h-0 w-full flex-1 overflow-y-auto pt-1.5 pb-1 [scrollbar-width:none]">
     <span
       class={cn(
         "bg-dock-accent absolute top-4 left-0 h-5 w-[3px] rounded-r-full transition-[transform,opacity] duration-200 ease-out forced-colors:bg-[Highlight]",
@@ -236,12 +236,12 @@
           <button
             type="button"
             class={cn(
-              "focus-visible:ring-ring relative flex size-10 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
+              "group/app focus-visible:ring-ring relative flex size-10 items-center justify-center rounded-lg border text-sm font-semibold transition-[transform,background-color,border-color,opacity] outline-none focus-visible:ring-2 active:scale-95",
               active
                 ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
                 : "bg-secondary/60 hover:bg-secondary border-transparent hover:scale-105",
               !active && tab.status === "awake" && "border-input",
-              !active && tab.status === "hibernated" && "border-border bg-transparent border-dashed",
+              !active && tab.status === "hibernated" && "bg-transparent",
               draggedId === tab.id && "opacity-40",
             )}
             draggable="true"
@@ -270,8 +270,10 @@
           >
             <span
               class={cn(
-                "flex transition-opacity",
-                !active && tab.status === "hibernated" && "opacity-55",
+                "flex transition-[opacity,filter]",
+                !active &&
+                  tab.status === "hibernated" &&
+                  "opacity-55 saturate-75 group-hover/app:opacity-100 group-hover/app:saturate-100 group-focus-visible/app:opacity-100 group-focus-visible/app:saturate-100",
                 !active && tab.status === "suspended" && "opacity-80",
               )}
             >
@@ -281,16 +283,9 @@
               <span class="bg-rail absolute -right-1 -bottom-1 rounded-full p-px">
                 <LoaderIcon class="text-dock-accent size-3 animate-spin" />
               </span>
-            {:else if tab.keepAlive || active || tab.status === "hibernated"}
+            {:else if tab.keepAlive}
               <span
-                class={cn(
-                  "ring-rail absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2",
-                  tab.keepAlive
-                    ? "bg-success"
-                    : active
-                      ? "bg-dock-accent"
-                      : "border-muted-foreground bg-rail border-[1.5px]",
-                )}
+                class="bg-success ring-rail absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2"
               ></span>
             {/if}
           </button>
@@ -307,7 +302,7 @@
     </ul>
   </div>
 
-  <Separator class="w-8!" />
+  <Separator class="mb-2 w-8!" />
 
   <div
     class="text-muted-foreground flex flex-col items-center gap-1"

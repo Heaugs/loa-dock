@@ -97,7 +97,7 @@ pub fn evaluate_file_permission(
     }
 }
 
-fn is_oauth_url(url: &Url) -> bool {
+pub fn is_oauth_url(url: &Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }

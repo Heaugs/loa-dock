@@ -32,8 +32,10 @@ live in `src-tauri/src/*.js`, not here.
 - **Sub-tabs:** `src-tauri/src/site_tabs.rs` owns them. `rail-state-changed` carries only each site's `tabCount`;
   `site-tabs-changed` sends the active site's strip to the titlebar. The titlebar commands act on the active site only.
   A tab shows `label`, the page title without the website's name; its tooltip shows the full `title`.
-- **New windows:** `decide_new_window` (`security.rs`) decides. A link to a pinned website opens a sub-tab there; at the
-  tab limit nothing opens and `tab-warning` shows the reason in the titlebar.
+- **Links to pinned websites:** a plain click navigates that website's current tab, even with `target="_blank"`. Middle-click,
+  `Ctrl+Click` and the context menu open a sub-tab there; at the tab limit nothing opens and `tab-warning` shows the reason.
+  `decide_new_window` (`security.rs`) decides which links qualify, and `src-tauri/src/platform/links.rs` tells the clicks apart.
+  Sign-in links, forms that post data and redirects stay in the tab where they started.
 - **Window dragging:** the titlebar and the empty area of the sidebar call `titlebar_action`; Rust lets the sidebar only
   drag and maximize. Do not add `data-tauri-drag-region`: Tauri's script for it needs
   window permissions that the capability does not grant.

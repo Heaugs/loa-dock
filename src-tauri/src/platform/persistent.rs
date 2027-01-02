@@ -304,6 +304,11 @@ impl Grant {
                     let Some(args) = args else {
                         return Ok(());
                     };
+                    // `attach_link_hook` runs first and may cancel a link, which leaves this page loaded.
+                    let mut cancelled = BOOL(0);
+                    if args.Cancel(&mut cancelled).is_ok() && cancelled.as_bool() {
+                        return Ok(());
+                    }
                     let mut navigation = 0;
                     args.NavigationId(&mut navigation)?;
                     starting.pending_navigation.set(Some(navigation));
