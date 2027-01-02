@@ -241,7 +241,10 @@
                 ? "border-dock-accent bg-[color-mix(in_srgb,var(--dock-accent)_20%,transparent)] hover:bg-[color-mix(in_srgb,var(--dock-accent)_28%,transparent)] forced-colors:border-[Highlight]"
                 : "bg-secondary/60 hover:bg-secondary border-transparent hover:scale-105",
               !active && tab.status === "awake" && "border-input",
-              !active && tab.status === "hibernated" && "bg-transparent",
+              // Recessed: darker than the rail in both themes, until the pointer lifts it.
+              !active &&
+                tab.status === "hibernated" &&
+                "border-border/45 hover:border-border hover:bg-accent bg-black/[0.03] dark:bg-black/25 dark:hover:bg-accent",
               draggedId === tab.id && "opacity-40",
             )}
             draggable="true"
@@ -270,10 +273,10 @@
           >
             <span
               class={cn(
-                "flex transition-[opacity,filter]",
+                "flex transition-opacity",
                 !active &&
                   tab.status === "hibernated" &&
-                  "opacity-55 saturate-75 group-hover/app:opacity-100 group-hover/app:saturate-100 group-focus-visible/app:opacity-100 group-focus-visible/app:saturate-100",
+                  "opacity-62 group-hover/app:opacity-100 group-focus-visible/app:opacity-100",
                 !active && tab.status === "suspended" && "opacity-80",
               )}
             >
