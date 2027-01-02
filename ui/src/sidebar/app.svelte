@@ -171,7 +171,7 @@
 
 <ModeWatcher defaultMode="dark" disableHeadScriptInjection disableTransitions={false} />
 
-<!-- Home and the line below it continue the 44px titlebar; the apps start below the page's rounded corner. -->
+<!-- Home is centered on the 44px titlebar; the apps start below the page's rounded corner. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
   class="bg-rail relative flex h-full w-16 flex-col items-center pb-1"
@@ -203,8 +203,8 @@
     >
       <HomeIcon class="size-4.5" />
     </button>
-    <!-- Same row as the bottom line of the titlebar. -->
-    <Separator class="absolute bottom-0 left-0" />
+    <!-- Same row as the bottom line of the titlebar, but short: it must not reach the page's rounded corner. -->
+    <Separator class="absolute inset-x-0 bottom-0 mx-auto w-7!" />
   </div>
 
   <!-- 16px above the first app. Part of it is padding, which leaves room for the focus ring. -->
